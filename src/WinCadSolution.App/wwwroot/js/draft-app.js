@@ -1,0 +1,13796 @@
+(function(){
+  const PX_PER_CM = 20;
+  const SNAP = 10;
+  let svg = document.getElementById('stage');
+  function getStage(){
+    if(!svg) svg = document.getElementById('stage');
+    return svg;
+  }
+  const SVGNS = 'http://www.w3.org/2000/svg';
+  const VIEW_W = 15000, VIEW_H = 10500;
+  let view = {x:0, y:0, w:VIEW_W, h:VIEW_H};
+  let undoStack = [], redoStack = [], lastSnapshot = null;
+  let documentName = 'Untitled.wcs';
+  let rightPanelTab = 'properties';
+  let workspaceScreen = 'hub';
+  let homeRecentSelectedId = null;
+  let homeRecentFilter = '';
+  function setDocumentTitle(name){
+    documentName = name;
+    const el = document.getElementById('appDocTitle');
+    if(el) el.textContent = name;
+  }
+  function syncZoomSlider(){
+    const pct = Math.max(25, Math.min(200, Math.round(100 * VIEW_W / view.w)));
+    const sl = document.getElementById('statusZoomSlider');
+    if(sl) sl.value = String(pct);
+  }
+  function setZoomFromPercent(pct){
+    const p = Math.max(25, Math.min(200, +pct || 100));
+    const scale = 100 / p;
+    const cx = view.x + view.w/2, cy = view.y + view.h/2;
+    const newW = VIEW_W * scale, newH = VIEW_H * scale;
+    view = {x: cx - newW/2, y: cy - newH/2, w: newW, h: newH};
+    applyView();
+  }
+  /** Union of all piece outlines (skips empty shapes and live mirror copies). */
+  function patternContentBoundsPx(){
+    if(!state.shapes.length) return null;
+    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    state.shapes.forEach(s=>{
+      if(!s.points || !s.points.length || s.mirrorOf) return;
+      s.points.forEach(p=>{
+        minX=Math.min(minX,p.x); minY=Math.min(minY,p.y);
+        maxX=Math.max(maxX,p.x); maxY=Math.max(maxY,p.y);
+      });
+    });
+    if(!Number.isFinite(minX)) return null;
+    if(state.traceImage){
+      minX = Math.min(minX, 0);
+      minY = Math.min(minY, 0);
+      maxX = Math.max(maxX, state.traceImage.w||0);
+      maxY = Math.max(maxY, state.traceImage.h||0);
+    }
+    return {minX,minY,maxX,maxY, w:maxX-minX, h:maxY-minY};
+  }
+
+  function viewportAspectRatio(){
+    const stage = getStage();
+    const rect = stage && stage.getBoundingClientRect ? stage.getBoundingClientRect() : null;
+    if(rect && rect.width > 2 && rect.height > 2) return rect.width / rect.height;
+    return VIEW_W / VIEW_H;
+  }
+
+  function zoomFitAll(){
+    const bb = patternContentBoundsPx();
+    if(!bb){ view={x:0,y:0,w:VIEW_W,h:VIEW_H}; applyView(); return; }
+    const pad = cmToPx(3);
+    const margin = cmToPx(2);
+    const contentW = Math.max(cmToPx(1), bb.w + pad*2);
+    const contentH = Math.max(cmToPx(1), bb.h + pad*2);
+    const vpAspect = viewportAspectRatio();
+    const contentAspect = contentW / contentH;
+    let fitW, fitH;
+    if(contentAspect >= vpAspect){
+      fitW = contentW;
+      fitH = contentW / vpAspect;
+    } else {
+      fitH = contentH;
+      fitW = contentH * vpAspect;
+    }
+    fitW = Math.min(VIEW_W, Math.max(150, fitW));
+    fitH = Math.min(VIEW_H, Math.max(105, fitH));
+    let x0 = bb.minX - pad;
+    let y0 = bb.minY - pad;
+    if(contentAspect >= vpAspect){
+      x0 = bb.minX - pad;
+      y0 = bb.minY - pad;
+    } else {
+      const cx = bb.minX + bb.w/2;
+      x0 = cx - fitW/2;
+      y0 = bb.minY - pad;
+    }
+    if(bb.minX >= margin && bb.minY >= margin){
+      x0 = Math.max(margin, x0);
+      y0 = Math.max(margin, y0);
+    }
+    view = {x:x0, y:y0, w:fitW, h:fitH};
+    applyView();
+  }
+  function newProject(){
+    if(state.shapes.length && !confirm('Start a new pattern? Unsaved changes will be lost.')) return false;
+    state.shapes = [];
+    state.guides = [];
+    state.traceImage = null;
+    state.selectedShapeId = null;
+    state.selectedPointIndex = null;
+    state.marker.placements = [];
+    view = {x:0,y:0,w:VIEW_W,h:VIEW_H};
+    setDocumentTitle('Untitled.wcs');
+    render();
+    return true;
+  }
+  function openBlankProjectWorkspace(){
+    if(!newProject()) return;
+    workspaceScreen = 'canvas';
+    ribbonTab = 'home';
+    applyWorkspaceScreen();
+    syncRibbonTabUi();
+    renderChrome();
+    render();
+  }
+  function addVerticalGuide(){
+    selectTool('guide');
+    let pos = view.x+view.w/2;
+    if(state.snapEnabled) pos = snapToGrid1D(pos);
+    const ng = {id:uid(), type:'v', pos};
+    state.guides.push(ng); state.selectedGuideId=ng.id; render();
+  }
+  function addHorizontalGuide(){
+    selectTool('guide');
+    let pos = view.y+view.h/2;
+    if(state.snapEnabled) pos = snapToGrid1D(pos);
+    const ng = {id:uid(), type:'h', pos};
+    state.guides.push(ng); state.selectedGuideId=ng.id; render();
+  }
+  function applyView(opts){
+    const stage = getStage();
+    if(!stage) return;
+    stage.setAttribute('viewBox', view.x+' '+view.y+' '+view.w+' '+view.h);
+    const pct = Math.max(1, Math.round(100 * VIEW_W / view.w));
+    document.querySelectorAll('[data-zoom-pct]').forEach(zr=>{ zr.textContent = pct + '%'; });
+    syncZoomSlider();
+    updateCanvasRulers();
+    if(!opts || opts.refreshCanvas !== false) scheduleRender();
+  }
+  function rulerCmLabel(pxCoord){
+    const unitPx = state.unit==='in' ? PX_PER_CM*CM_PER_INCH : PX_PER_CM;
+    return Math.round(pxCoord/unitPx)+state.unit;
+  }
+  /** Pan/zoom viewport with document origin (0,0) at top-left — ruler ticks align to 0, 5, 10… cm. */
+  function viewFromOriginCm(visibleWCm, visibleHCm){
+    view = {x:0, y:0, w:cmToPx(visibleWCm), h:cmToPx(visibleHCm)};
+    applyView();
+  }
+  function updateCanvasRulers(){
+    const top = document.getElementById('rulerTop');
+    const left = document.getElementById('rulerLeft');
+    const corner = document.getElementById('rulerCorner');
+    if(!top || !left) return;
+    if(corner) corner.textContent = '0'+state.unit;
+    const major = cmToPx(5);
+    const startX = Math.floor(view.x / major) * major;
+    const endX = view.x + view.w;
+    let tHtml = '';
+    for(let x = startX; x <= endX; x += major){
+      const pct = ((x - view.x) / view.w) * 100;
+      if(pct < -1 || pct > 101) continue;
+      const atOrigin = x <= 0.001;
+      tHtml += '<span class="ruler-tick'+(atOrigin?' ruler-tick--origin':'')+'" style="left:'+pct+'%">'+rulerCmLabel(x)+'</span>';
+    }
+    top.innerHTML = tHtml;
+    const startY = Math.floor(view.y / major) * major;
+    const endY = view.y + view.h;
+    let lHtml = '';
+    for(let y = startY; y <= endY; y += major){
+      const pct = ((y - view.y) / view.h) * 100;
+      if(pct < -1 || pct > 101) continue;
+      const atOrigin = y <= 0.001;
+      lHtml += '<span class="ruler-tick'+(atOrigin?' ruler-tick--origin':'')+'" style="top:'+pct+'%">'+rulerCmLabel(y)+'</span>';
+    }
+    left.innerHTML = lHtml;
+  }
+  function shapeInspectorHTML(shape){
+    if(!shape || !shape.closed) return '';
+    const bb = getBBox(shape.points);
+    const stroke = shape.color || '#1a2230';
+    const fill = shape.fillColor || '#c5e4ff';
+    const sw = shape.strokeWidth != null ? shape.strokeWidth : 1.4;
+    const op = shape.fillOpacity != null ? Math.round(shape.fillOpacity * 100) : 13;
+    const dash = shape.lineDash || 'solid';
+    const anchors = ['tl','tc','tr','ml','mc','mr','bl','bc','br'];
+    const anchorBtns = anchors.map(a=>'<button type="button" class="anchor-btn'+(state.inspector.anchor===a?' active':'')+'" data-anchor="'+a+'" title="'+a+'"></button>').join('');
+    return '<div class="panel-section"><div class="panel-section-head">Transform</div><div class="panel-section-body">'+
+      '<div class="field-row"><div class="field"><label>X ('+state.unit+')</label><input type="number" step="0.01" id="inspX" value="'+pxToCm(bb.x).toFixed(2)+'"></div>'+
+      '<div class="field"><label>Y ('+state.unit+')</label><input type="number" step="0.01" id="inspY" value="'+pxToCm(bb.y).toFixed(2)+'"></div></div>'+
+      '<div class="field-row"><div class="field"><label>Width</label><input type="number" step="0.01" id="inspW" value="'+pxToCm(bb.w).toFixed(2)+'"></div>'+
+      '<div class="field"><label>Height</label><input type="number" step="0.01" id="inspH" value="'+pxToCm(bb.h).toFixed(2)+'"></div></div>'+
+      '<div class="field"><label>Angle (°)</label><input type="number" step="0.1" id="inspAngle" value="0"></div>'+
+      '<div class="check-row"><input type="checkbox" id="inspMaintain" '+(state.inspector.maintainAspect?'checked':'')+'> Maintain proportion</div>'+
+      '<div class="field"><label>Anchor</label><div class="anchor-grid">'+anchorBtns+'</div></div>'+
+      '</div></div>'+
+      '<div class="panel-section"><div class="panel-section-head">Appearance</div><div class="panel-section-body">'+
+      '<div class="field"><label>Line color</label><div class="panel-swatch-row"><input type="color" id="inspStroke" value="'+stroke+'"></div></div>'+
+      '<div class="field"><label>Fill color</label><div class="panel-swatch-row"><input type="color" id="inspFill" value="'+fill+'"></div></div>'+
+      '<div class="field"><label>Line type</label><select id="inspLineType"><option value="solid"'+(dash==='solid'?' selected':'')+'>Solid</option><option value="dash"'+(dash==='dash'?' selected':'')+'>Dashed</option><option value="dot"'+(dash==='dot'?' selected':'')+'>Dotted</option></select></div>'+
+      '<div class="field"><label>Line width ('+state.unit+')</label><input type="number" step="0.01" min="0.01" id="inspLineWidth" value="'+pxToCmAbs(sw).toFixed(2)+'"></div>'+
+      '<div class="field"><label>Opacity</label><input type="range" id="inspOpacity" min="0" max="100" value="'+op+'"><div class="insp-opacity-val" style="font-size:10px;color:var(--muted);text-align:right">'+op+'%</div></div>'+
+      '</div></div>';
+  }
+  function uiColors(){
+    const s = getComputedStyle(document.documentElement);
+    return {
+      gridMajor: s.getPropertyValue('--grid-major').trim() || '#c5ced9',
+      gridMinor: s.getPropertyValue('--grid-minor').trim() || '#dde3ec',
+      gridLabel: s.getPropertyValue('--grid-label').trim() || '#6b7788',
+      canvasFill: s.getPropertyValue('--panel').trim() || '#f5f7fa',
+      strokeSel: s.getPropertyValue('--svg-stroke-sel').trim() || '#1a2230',
+      handleFill: s.getPropertyValue('--svg-handle-fill').trim() || '#ffffff',
+      handleStroke: s.getPropertyValue('--svg-handle-stroke').trim() || '#0e7490',
+      accent: s.getPropertyValue('--accent').trim() || '#0d9488',
+    };
+  }
+  function popupThemeCss(){
+    return ':root{--bg:#eef1f6;--panel:#f5f7fa;--panel-2:#e8ecf4;--line:#d4dae6;--text:#1a2230;--muted:#5c6778;--accent:#2171ed;--on-accent:#ffffff;}';
+  }
+  function recordHistoryIfChanged(){
+    // Dragging mutates geometry every mousemove — snapshotting then would freeze WebView2.
+    if(state.drag) return;
+    const current = JSON.stringify(state.shapes);
+    if(lastSnapshot !== null && current !== lastSnapshot){
+      undoStack.push(lastSnapshot);
+      if(undoStack.length>40) undoStack.shift();
+      redoStack = [];
+    }
+    lastSnapshot = current;
+  }
+  function commitDragHistory(){
+    if(state.drag) return;
+    recordHistoryIfChanged();
+  }
+  let renderRaf = 0;
+  function scheduleRender(){
+    if(renderRaf) return;
+    renderRaf = requestAnimationFrame(()=>{
+      renderRaf = 0;
+      render();
+    });
+  }
+  function undo(){
+    if(!undoStack.length) return;
+    redoStack.push(JSON.stringify(state.shapes));
+    state.shapes = JSON.parse(undoStack.pop());
+    lastSnapshot = JSON.stringify(state.shapes);
+    state.selectedShapeId=null; state.selectedPointIndex=null; state.selectedEdge=null; state.multiSelect=[];
+    syncMergePanelFromShapes();
+    render();
+  }
+  function redo(){
+    if(!redoStack.length) return;
+    undoStack.push(JSON.stringify(state.shapes));
+    state.shapes = JSON.parse(redoStack.pop());
+    lastSnapshot = JSON.stringify(state.shapes);
+    state.selectedShapeId=null; state.selectedPointIndex=null; state.selectedEdge=null; state.multiSelect=[];
+    syncMergePanelFromShapes();
+    render();
+  }
+
+  const state = {
+    tool: 'select',
+    ribbonToolId: 'select',
+    drawPreset: 'open', // 'open' | 'closed' — default finish for piece draw tools
+    shapeMenuPinnedTool: 'rectangle',
+    shapeMenuOpen: false,
+    markerMenuPinnedTool: 'marker',
+    markerMenuOpen: false,
+    exportMenuPinnedAct: 'print',
+    exportMenuOpen: false,
+    unit: 'cm',
+    shapes: [],
+    selectedShapeId: null,
+    selectedPointIndex: null,
+    selectedEdge: null, // {shapeId, index}
+    selectedCorner: null, // {shapeId, pointIndex} — for per-corner seam style
+    selectedCutline: null, // {shapeId, li} — for whole-line selection/drag
+    selectedCutlinePointIndex: null, // which point within that line is active for insert/delete
+    cutlineInsertForm: { distance: 2, dirRef: 'next' },
+    trace: {points:[], segCurve:[], segControl:[]},
+    trace2LastRef: null, // {shapeId, edgeIdx, t} — anchor for point-wise Trace 2
+    trace1LastCutlineRef: null, // {shapeId, lineIdx, seg, t} — point-wise Trace on cut lines
+    trace2IxList: [],
+    nextId: 1,
+    rectForm: { length: 30, width: 20 },
+    insertForm: { distance: 5, angle: 0, mode: 'line', dirRef: 'next' },
+    applyForm: { useX:true, useY:true, x:0, y:0 },
+    gradeSizes: [
+      {name:'44/46'}, {name:'48/50'}, {name:'52/54'}, {name:'56/58'}, {name:'60/62'}
+    ],
+    baseSizeIndex: 1,
+    selectedGradePoint: null, // index of point being edited in grade tool
+    selectedGradeButton: null,
+    selectedGradeCutline: null, // {li, pi}
+    selectedGradeNotch: null, // notch index on selectedShapeId — per-size slide along edge
+    gradeMultiCorners: [], // corner indices on selectedShapeId — box-select or shift-click for shared Step X/Y
+    gradeSelectedSizes: [], // size indices currently checked in the grade table (persists across points, for copy/paste)
+    gradeClipboard: null, // {si: {dx, dy}} — copied step values keyed by size index
+    measurePoints: [],
+    measurePopupPos: null, // {x,y} px within #canvas-viewport — user-draggable result box
+    measureEnabled: true, // point-to-point measure alongside Grade tool
+    measurePickArmed: false, // next canvas clicks add measure points (Grade tool)
+    mirrorTargetId: null,
+    mirrorAxis: [],
+    mirrorAxisLine: null, // {A:{x,y}, B:{x,y}} px — drawn mirror axis (alternative to two vertex picks)
+    mirrorAxisEditing: true, // false after Finish — axis stays visible until Edit axis
+    merge: {aShapeId:null, aIdx:[], bShapeId:null, bIdx:[], joined:false, movingBId:null, bUndoSnapshot:null},
+    foldSelection: {shapeId:null, indices:[]},
+    notchForm: {dist:2, depth:0.6, width:0.25, type:'v'},
+    editingNotch: null, // {shapeId, index} — set when a placed notch is clicked, to edit it in place
+    editingNotchGradeSize: null, // size index for distance edit — base size updates t; other sizes update distGrade only
+    hpglLayers: {cut:1, seam:2, notch:1, grain:1, text:1, internal:0, button:1}, // which HPGL pen number each element type is written on; pen 0 means "off / not exported"
+    blendSelection: {shapeId:null, indices:[]},
+    seamRange: {shapeId:null, indices:[]}, // two-point seam allowance range selection
+    slash: {shapeId:null, indices:[], amount:3},
+    foldCrop: {shapeId:null, indices:[], side:null},
+    split: {shapeId:null, startIdx:null, endIdx:null, midPoints:[], curveFlags:[], curveMode:false},
+    offsetSel: {shapeId:null, edgeAmounts:{}, rangeIndices:[]}, // per-edge offset amounts (px), plus a 2-point range selector like the Seam tool
+    transformSel: {shapeId:null, pivotIdx:null, angle:0, scale:100},
+    alignSel: {shapeId:null, edgeIndex:null, cutlineIndex:null, targetDeg:0},
+    distributeSel: {shapeId:null, indices:[], pointCount:5},
+    arrayForm: {pinCanvasOrigin:false, startXcm:0, startYcm:0, gapCm:2, rowWidthCm:200, rowGapCm:3, onlySelection:false},
+    lastEmptyPanClick: {t:0, x:0, y:0},
+    spacePanHeld: false,
+    filletSel: {shapeId:null, pointIdx:null, radius:1},
+    dartSel: {shapeId:null, tipIdx:null, newIdx:null, mode:'transfer', edgeIdx:null, distVal:2, intakeVal:2, lengthVal:8},
+    buttonSel: {shapeId:null, selectedIdx:null, refEdgeIdx:null, travelVal:2},
+    cutline: {shapeId:null, points:[], segCurve:[], curveMode:false},
+    multiSelect: [],
+    inspector: {maintainAspect:true, anchor:'mc'},
+    snapEnabled: true,
+    yieldResult: null,
+    draw: null, // {points:[], segCurve:[], curveMode:false}
+    drag: null,
+    guides: [], // {id, type:'v'|'h', pos} — pos in internal px, same space as shape points
+    selectedGuideId: null,
+    activeSnapGuideIds: [], // transient — guides currently being snapped to, for highlight
+    traceImage: null, // {href, w, h} — optional reference photo imported from a Pattern Tracer .wcs file
+    view: {
+      showRulers: true,
+      showGrid: true,
+      showGuides: true,
+      showSnap: true,
+      showAxis: false,
+      showPoints: false,
+      showLeftToolbar: true,
+      showRightPanel: true,
+      showStatusBar: true,
+    },
+    marker: {
+      widthCm: 150,          // fixed fabric width (always true cm, like PDF export — display converts to state.unit)
+      lengthMode: 'auto',    // 'auto' fits the length to whatever's placed; 'fixed' uses lengthCm and just warns on overflow
+      lengthCm: 300,
+      placements: [],        // {id, shapeId, x, y, rot, mirror} — x/y are the piece's centroid position in cm from the marker's top-left corner
+      selectedId: null,
+      originSet: false,
+      originPx: {x:0, y:0},  // where the marker's top-left corner sits in the shared canvas px space
+      packCursor: {x:0, y:0, rowH:0}, // shelf-packing cursor used when auto-placing newly added pieces
+    },
+  };
+
+  const COLORS = ['#5eead4','#8fa8ff','#f0a960','#e8617c','#c9a4ff','#7fd858'];
+  const CM_PER_INCH = 2.54;
+
+  function cmToPxAbs(cm){ return cm*PX_PER_CM; } // always true centimeters — for PDF export physical accuracy only
+  function pxToCmAbs(px){ return px/PX_PER_CM; }
+  function cmToPx(val){ // val is in the CURRENTLY SELECTED display unit; converts to internal px
+    const cm = state.unit==='in' ? val*CM_PER_INCH : val;
+    return cm*PX_PER_CM;
+  }
+  function pxToCm(px){ // returns a value in the CURRENTLY SELECTED display unit (name kept for compatibility with existing call sites)
+    const cm = px/PX_PER_CM;
+    return state.unit==='in' ? cm/CM_PER_INCH : cm;
+  }
+  function cmToDisplayUnit(cm){ return state.unit==='in' ? cm/CM_PER_INCH : cm; } // real cm -> value shown in the currently selected unit
+  function displayUnitToCm(v){ return state.unit==='in' ? v*CM_PER_INCH : v; }   // value typed in the currently selected unit -> real cm
+  function uid(){ return state.nextId++; }
+  function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+  // Returns a point `distance` px from `anchor` at `angleDeg` (0=right, 90=up, 180=left, 270=down).
+  function pointAtAngle(anchor, distance, angleDeg){
+    const rad = angleDeg*Math.PI/180;
+    return {x: anchor.x + distance*Math.cos(rad), y: anchor.y - distance*Math.sin(rad)};
+  }
+  /** Canvas degrees (same as pointAtAngle: 0=right, 90=up) for a unit vector. */
+  function unitVectorToAngleDeg(vx, vy){
+    return Math.atan2(-vy, vx)*180/Math.PI;
+  }
+  /** Reference direction for curve handle angle buttons: the straight boundary edge meeting at that anchor (not the curve chord or other handle). */
+  function curveHandleNearbyEdgeAngleDeg(shape, edgeIdx, handleIdx){
+    const n = shape.points.length;
+    const startVtx = edgeIdx;
+    const endVtx = shape.closed ? (edgeIdx+1)%n : edgeIdx+1;
+    let dx=1, dy=0;
+    if(handleIdx===0){
+      const cur = shape.points[startVtx];
+      const prev = shape.closed ? shape.points[(startVtx-1+n)%n] : (startVtx>0 ? shape.points[startVtx-1] : null);
+      if(prev){ dx = cur.x-prev.x; dy = cur.y-prev.y; }
+      else { const [ea,eb]=edgeEndpoints(shape, edgeIdx); dx = eb.x-ea.x; dy = eb.y-ea.y; }
+    } else {
+      const cur = shape.points[endVtx];
+      const next = shape.closed ? shape.points[(endVtx+1)%n] : (endVtx<n-1 ? shape.points[endVtx+1] : null);
+      if(next){ dx = next.x-cur.x; dy = next.y-cur.y; }
+      else if(endVtx>0){ const prev = shape.points[endVtx-1]; dx = cur.x-prev.x; dy = cur.y-prev.y; }
+    }
+    const len = Math.hypot(dx,dy)||1;
+    return unitVectorToAngleDeg(dx/len, dy/len);
+  }
+  function centroid(points){ let x=0,y=0; points.forEach(p=>{x+=p.x;y+=p.y;}); return {x:x/points.length,y:y/points.length}; }
+  function getBBox(points){
+    const xs=points.map(p=>p.x), ys=points.map(p=>p.y);
+    const x=Math.min(...xs), y=Math.min(...ys);
+    return {x,y,w:Math.max(...xs)-x, h:Math.max(...ys)-y};
+  }
+  function bboxAnchorPoint(bb, anchor){
+    const ax = {tl:0, tc:.5, tr:1, ml:0, mc:.5, mr:1, bl:0, bc:.5, br:1}[anchor] ?? .5;
+    const ay = {tl:0, tc:0, tr:0, ml:.5, mc:.5, mr:.5, bl:1, bc:1, br:1}[anchor] ?? .5;
+    return {x: bb.x + bb.w * ax, y: bb.y + bb.h * ay};
+  }
+  function translateShape(shape, dx, dy){
+    if(!shape || (!dx && !dy)) return;
+    shape.points = shape.points.map(p=>({x:p.x+dx, y:p.y+dy}));
+    if(shape.grainline){
+      shape.grainline.a = {x:shape.grainline.a.x+dx, y:shape.grainline.a.y+dy};
+      shape.grainline.b = {x:shape.grainline.b.x+dx, y:shape.grainline.b.y+dy};
+    }
+    if(shape.mergeHalves){
+      shape.mergeHalves.forEach(h=>{
+        h.points = h.points.map(p=>({x:p.x+dx, y:p.y+dy}));
+        h.segControl = (h.segControl||[]).map(c=>{
+          if(!c) return null;
+          if(Array.isArray(c)) return [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}];
+          return {x:c.x+dx, y:c.y+dy};
+        });
+        if(h.grainline){
+          h.grainline.a = {x:h.grainline.a.x+dx, y:h.grainline.a.y+dy};
+          h.grainline.b = {x:h.grainline.b.x+dx, y:h.grainline.b.y+dy};
+        }
+      });
+    }
+    shape.segControl = (shape.segControl||[]).map(c=>{
+      if(!c) return null;
+      if(Array.isArray(c)) return [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}];
+      return {x:c.x+dx, y:c.y+dy};
+    });
+    (shape.internalLines||[]).forEach(l=>{
+      l.points = l.points.map(p=>({x:p.x+dx,y:p.y+dy}));
+      if(l.segControl) l.segControl = l.segControl.map(c=>{
+        if(!c) return null;
+        return Array.isArray(c) ? [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}] : {x:c.x+dx,y:c.y+dy};
+      });
+    });
+    (shape.buttonPoints||[]).forEach(bp=>{ bp.x += dx; bp.y += dy; });
+  }
+  function scaleShapeToBBox(shape, targetBb, anchor, maintainAspect){
+    const bb = getBBox(shape.points);
+    if(bb.w < 1e-6 || bb.h < 1e-6) return;
+    let sx = targetBb.w / bb.w;
+    let sy = targetBb.h / bb.h;
+    if(maintainAspect){ const s = Math.min(sx, sy); sx = sy = s; }
+    const origin = bboxAnchorPoint(bb, anchor);
+    const newW = bb.w * sx;
+    const newH = bb.h * sy;
+    const destOrigin = bboxAnchorPoint({x:targetBb.x, y:targetBb.y, w:newW, h:newH}, anchor);
+    const mapPt = p=>({
+      x: destOrigin.x + (p.x - origin.x) * sx,
+      y: destOrigin.y + (p.y - origin.y) * sy,
+    });
+    shape.points = shape.points.map(mapPt);
+    shape.segControl = (shape.segControl||[]).map(c=>{
+      if(!c) return null;
+      if(Array.isArray(c)) return [mapPt(c[0]), mapPt(c[1])];
+      return mapPt(c);
+    });
+    if(shape.grainline){
+      shape.grainline.a = mapPt(shape.grainline.a);
+      shape.grainline.b = mapPt(shape.grainline.b);
+    }
+    (shape.internalLines||[]).forEach(l=>{
+      l.points = l.points.map(mapPt);
+      if(l.segControl) l.segControl = l.segControl.map(c=>{
+        if(!c) return null;
+        return Array.isArray(c) ? [mapPt(c[0]), mapPt(c[1])] : mapPt(c);
+      });
+    });
+    (shape.buttonPoints||[]).forEach(bp=>{ const m = mapPt(bp); bp.x = m.x; bp.y = m.y; });
+  }
+  function segCount(shape){ return shape.closed ? shape.points.length : shape.points.length-1; }
+  // The two possible interior point sets on either side of a fold line through i1/i2 (the axis
+  // points themselves are excluded — they sit on the line and never move either way).
+  function foldSets(shape, i1, i2){
+    const n = shape.points.length;
+    const forward = []; for(let k=(i1+1)%n; k!==i2; k=(k+1)%n) forward.push(k);
+    const backward = []; for(let k=(i2+1)%n; k!==i1; k=(k+1)%n) backward.push(k);
+    return {forward, backward};
+  }
+  function shapeWithFoldInfo(preferredShapeId){
+    const pick = (id)=>{
+      if(id==null) return null;
+      const s = shapeById(id);
+      return (s && s.foldInfo) ? s : null;
+    };
+    return pick(preferredShapeId) || pick(state.foldCrop.shapeId) || pick(state.selectedShapeId)
+      || state.shapes.find(sh=>sh.foldInfo) || null;
+  }
+  function unfoldFoldedShape(shape){
+    if(!shape || !shape.foldInfo) return false;
+    const fi = shape.foldInfo;
+    const A = shape.points[fi.axisA], B = shape.points[fi.axisB];
+    if(!A || !B) return false;
+    const pathSet = new Set(fi.indices);
+    const n = shape.points.length;
+    // Lay the folded flap flat again by mirroring it back across the fold line (same as fold, applied
+    // once more). Uses current point/handle positions so edits made while folded carry into the flat piece.
+    fi.indices.forEach(idx=>{
+      shape.points[idx] = reflectPoint(shape.points[idx], A, B);
+    });
+    const sc = segCount(shape);
+    for(let i=0;i<sc;i++){
+      const startF = pathSet.has(i), endF = pathSet.has((i+1)%n);
+      if(!startF && !endF) continue;
+      const c = shape.segControl[i];
+      if(!c) continue;
+      shape.segControl[i] = Array.isArray(c)
+        ? [reflectPoint(c[0], A, B), reflectPoint(c[1], A, B)]
+        : reflectPoint(c, A, B);
+    }
+    delete shape.foldInfo;
+    return true;
+  }
+  // Returns the list of edge indices walking from point i1 to point i2 along the piece's own
+  // perimeter, always going forward in point order (i.e. clockwise, the direction pieces are
+  // normally drawn in) — never the shorter side. Each edge keeps whatever straight/curve nature
+  // it already has; only which edges are included changes here.
+  function seamRangeEdgeIndices(shape, i1, i2){
+    const n = shape.points.length;
+    if(!shape.closed){
+      let a=i1, b=i2; if(a>b){ const t=a; a=b; b=t; }
+      const arr=[]; for(let i=a;i<b;i++) arr.push(i);
+      return arr;
+    }
+    const arr=[]; for(let i=i1;i!==i2;i=(i+1)%n) arr.push(i);
+    return arr;
+  }
+  function cumulativeGrade(pointGradeArr, sizeIndex, baseIndex){
+    let dx=0, dy=0;
+    if(sizeIndex > baseIndex){
+      for(let k=baseIndex+1; k<=sizeIndex; k++){ const g=pointGradeArr[k]||{dx:0,dy:0}; dx+=g.dx; dy+=g.dy; }
+    } else if(sizeIndex < baseIndex){
+      for(let k=sizeIndex; k<baseIndex; k++){ const g=pointGradeArr[k]||{dx:0,dy:0}; dx-=g.dx; dy-=g.dy; }
+    }
+    return {dx,dy};
+  }
+  function emptyNotchDistGrade(){ return state.gradeSizes.map(()=>({dd:0})); }
+  function ensureNotchDistGradeArray(arr){
+    if(!arr || !arr.length) return emptyNotchDistGrade();
+    while(arr.length < state.gradeSizes.length) arr.push({dd:0});
+    return arr;
+  }
+  function ensureNotchDistGrades(nt){
+    if(!nt) return;
+    nt.distGrade = ensureNotchDistGradeArray(nt.distGrade);
+  }
+  function notchDistGradeHasRules(arr){
+    const pg = arr || [];
+    for(let si=0; si<state.gradeSizes.length; si++){
+      if(si === state.baseSizeIndex) continue;
+      if(Math.abs((pg[si]||{dd:0}).dd) > 1e-6) return true;
+    }
+    return false;
+  }
+  function edgeBezierControl(shape, edgeIdx){
+    const [a,b] = edgeEndpoints(shape, edgeIdx);
+    if(!shape.segCurve[edgeIdx]) return null;
+    return shape.segControl[edgeIdx] || defaultControl(a,b);
+  }
+  /** Arc length from edge start to bezier parameter t (not chord × t on curves). */
+  function arcLengthPxAtT(shape, idx, targetT, steps=64){
+    const [a,b] = edgeEndpoints(shape, idx);
+    const tClamped = Math.max(0, Math.min(1, targetT));
+    if(!shape.segCurve[idx]) return dist(a,b) * tClamped;
+    const ctrl = edgeBezierControl(shape, idx);
+    let prev=a, acc=0;
+    for(let k=1;k<=steps;k++){
+      const t=k/steps;
+      const p=bezierPoint(a,b,ctrl,t);
+      const segLen=dist(prev,p);
+      if(t>=tClamped){
+        const tPrev=(k-1)/steps;
+        if(t>tClamped && k>0){
+          const frac = (tClamped-tPrev)/(t-tPrev);
+          return acc + frac*segLen;
+        }
+        return acc + segLen;
+      }
+      acc+=segLen; prev=p;
+    }
+    return acc;
+  }
+  function arcLengthPxAtTGraded(shape, idx, targetT, sizeIndex, steps=64){
+    const {a,b,ctrl} = gradedEdgeEndpointsAndControl(shape, idx, sizeIndex);
+    const tClamped = Math.max(0, Math.min(1, targetT));
+    if(!shape.segCurve[idx]) return dist(a,b) * tClamped;
+    let prev=a, acc=0;
+    for(let k=1;k<=steps;k++){
+      const t=k/steps;
+      const p=bezierPoint(a,b,ctrl,t);
+      const segLen=dist(prev,p);
+      if(t>=tClamped){
+        const tPrev=(k-1)/steps;
+        if(t>tClamped && k>0){
+          const frac = (tClamped-tPrev)/(t-tPrev);
+          return acc + frac*segLen;
+        }
+        return acc + segLen;
+      }
+      acc+=segLen; prev=p;
+    }
+    return acc;
+  }
+  /** Default arc distance from edge start at a size (same arc-length proportion as base, after corner grade). */
+  function notchProportionalDistPx(shape, nt, sizeIndex){
+    const baseLen = edgeArcLengthPx(shape, nt.edgeIndex);
+    if(baseLen < 1e-9) return 0;
+    const proportion = arcLengthPxAtT(shape, nt.edgeIndex, nt.t) / baseLen;
+    return proportion * gradedEdgeArcLengthPx(shape, nt.edgeIndex, sizeIndex);
+  }
+  /** Extra slide along the edge for one size only — does not affect other sizes. */
+  function notchSizeOnlyAdjustPx(nt, sizeIndex){
+    if(sizeIndex === state.baseSizeIndex) return 0;
+    return (nt.distGrade && nt.distGrade[sizeIndex]) ? nt.distGrade[sizeIndex].dd : 0;
+  }
+  function notchDistAlongEdgePx(shape, nt, sizeIndex){
+    return notchProportionalDistPx(shape, nt, sizeIndex) + notchSizeOnlyAdjustPx(nt, sizeIndex);
+  }
+  /** Set notch distance along edge for one size — base size changes t; others only change that size's distGrade. */
+  function applyNotchDistanceForSize(shape, nt, sizeIndex, distCm){
+    ensureNotchDistGrades(nt);
+    const edgeLenPx = gradedEdgeArcLengthPx(shape, nt.edgeIndex, sizeIndex);
+    const targetPx = Math.max(0, Math.min(edgeLenPx, cmToPx(distCm)));
+    if(sizeIndex === state.baseSizeIndex || sizeIndex == null){
+      nt.t = edgeLenPx > 0 ? tFromArcLengthPx(shape, nt.edgeIndex, targetPx) : 0;
+      return;
+    }
+    const propPx = notchProportionalDistPx(shape, nt, sizeIndex);
+    if(!nt.distGrade[sizeIndex]) nt.distGrade[sizeIndex] = {dd:0};
+    nt.distGrade[sizeIndex].dd = targetPx - propPx;
+  }
+  function syncNotchFormForEditTarget(shape, nt){
+    const gsi = state.editingNotchGradeSize;
+    const sizeIdx = gsi != null ? gsi : state.baseSizeIndex;
+    const distCm = pxToCm(notchDistAlongEdgePx(shape, nt, sizeIdx));
+    state.notchForm.dist = +distCm.toFixed(2);
+    state.notchForm.depth = pxToCm(nt.depth);
+    state.notchForm.width = pxToCm(nt.width||cmToPx(0.25));
+    state.notchForm.type = nt.type||'v';
+  }
+  function ensureGradePointExcluded(shape){
+    if(!shape) return [];
+    if(!shape.pointGradeExcluded || shape.pointGradeExcluded.length !== shape.points.length){
+      const prev = shape.pointGradeExcluded || [];
+      shape.pointGradeExcluded = shape.points.map((_,i)=> !!prev[i]);
+    }
+    return shape.pointGradeExcluded;
+  }
+  function isCornerGradeExcluded(shape, pIdx){
+    const ex = ensureGradePointExcluded(shape);
+    return !!ex[pIdx];
+  }
+  function isCutlinePointGradeExcluded(line, pi){
+    const p = line && line.points && line.points[pi];
+    return !!(p && p.gradeExcluded);
+  }
+  function isButtonGradeExcluded(bp){
+    return !!(bp && bp.gradeExcluded);
+  }
+  function gradeEditIsExcluded(shape, opts){
+    opts = opts || {};
+    if(opts.buttonIdx != null) return isButtonGradeExcluded(shape.buttonPoints && shape.buttonPoints[opts.buttonIdx]);
+    if(opts.cutline){
+      const line = shape.internalLines && shape.internalLines[opts.cutline.li];
+      return line ? isCutlinePointGradeExcluded(line, opts.cutline.pi) : false;
+    }
+    if(opts.pIdx != null) return isCornerGradeExcluded(shape, opts.pIdx);
+    return false;
+  }
+  function gradeExcludePanelHTML(shape, opts){
+    opts = opts || {};
+    const inputId = opts.inputId || 'gradeExcludePoint';
+    const excluded = gradeEditIsExcluded(shape, opts);
+    return '<div class="field" style="margin-bottom:10px">'+
+      '<label style="display:flex;gap:8px;align-items:flex-start;font-weight:500;cursor:pointer">'+
+      '<input type="checkbox" id="'+inputId+'" '+(excluded?'checked':'')+' style="margin-top:2px"'+
+      (opts.pIdx!=null ? ' data-grade-exclude-corner="'+opts.pIdx+'"' : '')+
+      (opts.cutline ? ' data-grade-exclude-cutline="'+opts.cutline.li+'" data-grade-exclude-cpt="'+opts.cutline.pi+'"' : '')+
+      (opts.buttonIdx!=null ? ' data-grade-exclude-button="'+opts.buttonIdx+'"' : '')+
+      '>'+
+      '<span><b>Exclude from grading</b> — keep this point at the base/sample position on every size (other points still grade).</span></label>'+
+      (excluded ? '<div class="empty-hint" style="margin-top:6px;color:#8fa8ff">Fixed anchor: size previews <b>skip</b> this point — dashed lines run straight between the next corners on each side (as if this point were not on the outline).</div>' : '')+
+      '</div>';
+  }
+  function gradedPoints(shape, sizeIndex){
+    const excl = ensureGradePointExcluded(shape);
+    return shape.points.map((p,pi)=>{
+      if(excl[pi]) return {x:p.x, y:p.y};
+      const g = cumulativeGrade(shape.pointGrades[pi], sizeIndex, state.baseSizeIndex);
+      return {x: p.x+g.dx, y: p.y+g.dy};
+    });
+  }
+  /** Vertex indices used in grade preview — excluded interior points are omitted (ends kept on open lines). */
+  function gradedOutlineVertexIndices(shape){
+    const n = shape.points.length;
+    const excl = ensureGradePointExcluded(shape);
+    const vis = [];
+    for(let i=0;i<n;i++){
+      if(excl[i]){
+        if(!shape.closed && (i===0 || i===n-1)) vis.push(i);
+        continue;
+      }
+      vis.push(i);
+    }
+    if(vis.length < 2 && n >= 2) return [0, n-1];
+    return vis;
+  }
+  /** Edge index from i→j when they are adjacent on the boundary; else −1 (bridge over excluded points). */
+  function boundaryEdgeIndexBetween(shape, i, j){
+    const n = shape.points.length;
+    if(!shape.closed){
+      return (j === i+1) ? i : -1;
+    }
+    return (j === (i+1)%n) ? i : -1;
+  }
+  function appendGradedBoundaryEdge(d, shape, pts, edgeIdx){
+    const n = pts.length;
+    const j = (edgeIdx+1)%n;
+    const b = pts[j];
+    if(shape.segCurve[edgeIdx]){
+      const ctrl = shape.segControl[edgeIdx];
+      if(Array.isArray(ctrl)){
+        const da = {x:pts[edgeIdx].x-shape.points[edgeIdx].x, y:pts[edgeIdx].y-shape.points[edgeIdx].y};
+        const db = {x:b.x-shape.points[j].x, y:b.y-shape.points[j].y};
+        const c1={x:ctrl[0].x+da.x, y:ctrl[0].y+da.y};
+        const c2={x:ctrl[1].x+db.x, y:ctrl[1].y+db.y};
+        d += 'C '+c1.x+' '+c1.y+' '+c2.x+' '+c2.y+' '+b.x+' '+b.y+' ';
+      } else {
+        const c = ctrl || defaultControl(shape.points[edgeIdx], shape.points[j]);
+        const da = {x:pts[edgeIdx].x-shape.points[edgeIdx].x, y:pts[edgeIdx].y-shape.points[edgeIdx].y};
+        d += 'Q '+(c.x+da.x)+' '+(c.y+da.y)+' '+b.x+' '+b.y+' ';
+      }
+    } else {
+      d += 'L '+b.x+' '+b.y+' ';
+    }
+    return d;
+  }
+  /** Grade preview path: skip excluded points — connect the next active corners across them. */
+  function buildGradedOutlinePathD(shape, pts, closed){
+    const vis = gradedOutlineVertexIndices(shape);
+    if(vis.length < 2) return '';
+    let d = 'M '+pts[vis[0]].x+' '+pts[vis[0]].y+' ';
+    const m = vis.length;
+    const loopCount = closed ? m : m-1;
+    for(let k=0;k<loopCount;k++){
+      const i = vis[k];
+      const j = vis[(k+1)%m];
+      const edgeIdx = boundaryEdgeIndexBetween(shape, i, j);
+      if(edgeIdx >= 0 && shape.segCurve[edgeIdx]){
+        d = appendGradedBoundaryEdge(d, shape, pts, edgeIdx);
+      } else {
+        d += 'L '+pts[j].x+' '+pts[j].y+' ';
+      }
+    }
+    if(closed && m > 2) d += 'Z';
+    return d;
+  }
+  function buildGradedPolylinePathD(line, gpts){
+    if(!gpts || gpts.length<2) return '';
+    const n = gpts.length;
+    const vis = [];
+    for(let i=0;i<n;i++){
+      const ex = line.points[i] && line.points[i].gradeExcluded;
+      if(ex && i!==0 && i!==n-1) continue;
+      vis.push(i);
+    }
+    if(vis.length < 2) return 'M '+gpts[0].x+' '+gpts[0].y;
+    let ld = 'M '+gpts[vis[0]].x+' '+gpts[vis[0]].y;
+    for(let k=1;k<vis.length;k++){
+      ld += ' L '+gpts[vis[k]].x+' '+gpts[vis[k]].y;
+    }
+    return ld;
+  }
+  function nearestPieceVertexIndex(shape, p, maxPx){
+    const tol = maxPx != null ? maxPx : cmToPxAbs(0.55);
+    let bestI = null, bestD = tol;
+    shape.points.forEach((v, i)=>{
+      const d = dist(v, p);
+      if(d <= bestD){ bestD = d; bestI = i; }
+    });
+    return bestI;
+  }
+  function markerGradeHasOwnRules(pointGradeArr){
+    const pg = pointGradeArr || [];
+    for(let si=0; si<state.gradeSizes.length; si++){
+      if(si === state.baseSizeIndex) continue;
+      const g = pg[si] || {dx:0,dy:0};
+      if(Math.abs(g.dx) > 1e-6 || Math.abs(g.dy) > 1e-6) return true;
+    }
+    return false;
+  }
+  /** Markers use their own pointGrade when any step is non-zero; otherwise follow the nearest corner's cumulative shift. */
+  function gradedMarkerPoint(shape, p, pointGradeArr, sizeIndex, gradeExcluded){
+    if(gradeExcluded == null) gradeExcluded = !!(p && p.gradeExcluded);
+    if(gradeExcluded) return {x:p.x, y:p.y};
+    const pg = ensurePointGradeArray(pointGradeArr);
+    if(!markerGradeHasOwnRules(pg)){
+      const vi = nearestPieceVertexIndex(shape, p);
+      if(vi != null){
+        if(isCornerGradeExcluded(shape, vi)) return {x:p.x, y:p.y};
+        const g = cumulativeGrade(shape.pointGrades[vi], sizeIndex, state.baseSizeIndex);
+        return {x: p.x + g.dx, y: p.y + g.dy};
+      }
+    }
+    const g = cumulativeGrade(pg, sizeIndex, state.baseSizeIndex);
+    return {x: p.x + g.dx, y: p.y + g.dy};
+  }
+  /** Graded cut-line geometry for one size — one graded point moves the whole line rigidly until a second point is graded. */
+  function gradedInternalLinePoints(shape, line, sizeIndex){
+    if(!line || !line.points || !line.points.length) return [];
+    line.points.forEach(p=> ensurePointGradeArray(p.pointGrade));
+    const ownIdxs = [];
+    line.points.forEach((p,i)=>{
+      if(p.gradeExcluded) return;
+      if(markerGradeHasOwnRules(p.pointGrade)) ownIdxs.push(i);
+    });
+    const hasPinned = line.points.some(p=>p.gradeExcluded);
+    if(ownIdxs.length === 1 && !hasPinned){
+      const anchor = line.points[ownIdxs[0]];
+      const gpos = gradedMarkerPoint(shape, anchor, anchor.pointGrade, sizeIndex, false);
+      const dx = gpos.x - anchor.x, dy = gpos.y - anchor.y;
+      return line.points.map(p=> p.gradeExcluded ? {x:p.x, y:p.y} : {x:p.x+dx, y:p.y+dy});
+    }
+    return line.points.map(p=> gradedMarkerPoint(shape, p, p.pointGrade, sizeIndex, p.gradeExcluded));
+  }
+  /** Piece to draw nested grade outlines for (Grade tool, or Measure while measuring a piece). */
+  function measurePreviewShapeIdFromPoints(){
+    for(let i=0;i<state.measurePoints.length;i++){
+      const p = state.measurePoints[i];
+      if(p.shapeId !== undefined) return p.shapeId;
+    }
+    return null;
+  }
+  function toolIsGradeFamily(){
+    return state.tool==='grade' || state.tool==='measure';
+  }
+  function nestedGradePreviewShapeId(){
+    if(state.tool==='grade'){
+      if(state.selectedShapeId) return state.selectedShapeId;
+      if(state.measureEnabled) return measurePreviewShapeIdFromPoints();
+    }
+    if(state.tool==='measure'){
+      if(state.selectedShapeId) return state.selectedShapeId;
+      return measurePreviewShapeIdFromPoints();
+    }
+    if(state.tool==='notch' && state.selectedShapeId) return state.selectedShapeId;
+    return null;
+  }
+  function notchGradeEditTarget(){
+    if(state.tool==='notch' && state.editingNotch){
+      const s = shapeById(state.editingNotch.shapeId);
+      if(s && s.notches[state.editingNotch.index]) return {shape:s, ni:state.editingNotch.index};
+    }
+    if(state.tool==='grade' && state.selectedGradeNotch!=null && state.selectedShapeId!=null){
+      const s = shapeById(state.selectedShapeId);
+      if(s && s.notches[state.selectedGradeNotch]) return {shape:s, ni:state.selectedGradeNotch};
+    }
+    return null;
+  }
+  function activeNotchGradeIndex(shape){
+    if(!shape) return null;
+    const t = notchGradeEditTarget();
+    if(!t || t.shape.id!==shape.id) return null;
+    return t.ni;
+  }
+  /** Yellow highlight on exactly one notch — the size line you clicked (base or one grade outline). */
+  function notchHighlightOnSize(shape, ni, sizeIndex){
+    const t = notchGradeEditTarget();
+    if(!t || t.shape.id !== shape.id || t.ni !== ni) return false;
+    const gsi = state.editingNotchGradeSize != null ? state.editingNotchGradeSize : state.baseSizeIndex;
+    return gsi === sizeIndex;
+  }
+  const NEST_COLORS = ['#5eead4','#8fa8ff','#f0a960','#e8617c','#c9a4ff','#7fd858','#ffd166','#06d6a0'];
+
+  function offsetPolygon(points, distancePx){
+    const c = centroid(points);
+    const n = points.length;
+    const edgeNormals = [];
+    for(let i=0;i<n;i++){
+      const a=points[i], b=points[(i+1)%n];
+      const ex=b.x-a.x, ey=b.y-a.y;
+      let nx=ey, ny=-ex;
+      const len=Math.hypot(nx,ny)||1; nx/=len; ny/=len;
+      const mid={x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+      const dot=(mid.x-c.x)*nx+(mid.y-c.y)*ny;
+      if(dot<0){nx=-nx;ny=-ny;}
+      edgeNormals.push({x:nx,y:ny});
+    }
+    const out=[];
+    for(let i=0;i<n;i++){
+      const n1=edgeNormals[(i-1+n)%n], n2=edgeNormals[i];
+      let bx=n1.x+n2.x, by=n1.y+n2.y;
+      const blen=Math.hypot(bx,by);
+      let px_,py_;
+      if(blen<1e-6){px_=n2.x;py_=n2.y;} else {bx/=blen;by/=blen;px_=bx;py_=by;}
+      const cosHalf=Math.max(0.35, n1.x*px_+n1.y*py_);
+      const offLen=distancePx/cosHalf;
+      out.push({x:points[i].x+px_*offLen, y:points[i].y+py_*offLen});
+    }
+    return out;
+  }
+
+  function reflectPoint(p, A, B){
+    const dx=B.x-A.x, dy=B.y-A.y;
+    const d=dx*dx+dy*dy;
+    if(d===0) return {...p};
+    const t=((p.x-A.x)*dx+(p.y-A.y)*dy)/d;
+    const proj={x:A.x+t*dx, y:A.y+t*dy};
+    return {x:2*proj.x-p.x, y:2*proj.y-p.y};
+  }
+  function mirrorAxisEndpointsFromMeta(src, meta){
+    if(!meta) return null;
+    if(meta.axisLine) return [{...meta.axisLine.A}, {...meta.axisLine.B}];
+    if(meta.axisA!=null && meta.axisB!=null && src && src.points){
+      const A = src.points[meta.axisA], B = src.points[meta.axisB];
+      if(A && B) return [{...A},{...B}];
+    }
+    return null;
+  }
+  function activeMirrorAxisLine(){
+    if(state.mirrorAxisLine) return state.mirrorAxisLine;
+    const s = state.mirrorTargetId ? shapeById(state.mirrorTargetId) : null;
+    if(s && s.mirrorDraftAxis) return s.mirrorDraftAxis;
+    if(s){
+      const linked = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===s.id);
+      if(linked && linked.mirrorOf && linked.mirrorOf.axisLine) return linked.mirrorOf.axisLine;
+    }
+    return null;
+  }
+  function persistMirrorAxisOnShape(shape){
+    if(!shape) return;
+    const line = state.mirrorAxisLine || activeMirrorAxisLine();
+    if(line) shape.mirrorDraftAxis = {A:{...line.A}, B:{...line.B}};
+    else if(!state.mirrorAxis.length) shape.mirrorDraftAxis = null;
+  }
+  function mirrorDraftDragSnapshot(shape){
+    const snap = {draft:null, partners:[]};
+    if(shape.mirrorDraftAxis) snap.draft = {A:{...shape.mirrorDraftAxis.A}, B:{...shape.mirrorDraftAxis.B}};
+    state.shapes.forEach(ms=>{
+      if(ms.mirrorOf && ms.mirrorOf.sourceId===shape.id && ms.mirrorOf.axisLine){
+        snap.partners.push({mirrorId:ms.id, axis:{A:{...ms.mirrorOf.axisLine.A}, B:{...ms.mirrorOf.axisLine.B}}});
+      }
+    });
+    return snap;
+  }
+  function applyMirrorDraftDrag(shape, sdx, sdy, snap){
+    if(!snap) return;
+    if(snap.draft){
+      shape.mirrorDraftAxis = {A:{x:snap.draft.A.x+sdx, y:snap.draft.A.y+sdy}, B:{x:snap.draft.B.x+sdx, y:snap.draft.B.y+sdy}};
+      if(state.mirrorTargetId===shape.id) state.mirrorAxisLine = {A:{...shape.mirrorDraftAxis.A}, B:{...shape.mirrorDraftAxis.B}};
+    }
+    snap.partners.forEach(p=>{
+      const ms = shapeById(p.mirrorId);
+      if(ms && ms.mirrorOf){
+        ms.mirrorOf.axisLine = {A:{x:p.axis.A.x+sdx, y:p.axis.A.y+sdy}, B:{x:p.axis.B.x+sdx, y:p.axis.B.y+sdy}};
+      }
+    });
+  }
+  function restoreMirrorAxisForTarget(shapeId){
+    const s = shapeById(shapeId);
+    state.mirrorAxis = [];
+    if(!s){ state.mirrorAxisLine = null; state.mirrorAxisEditing = true; return; }
+    state.mirrorAxisEditing = !s.mirrorAxisFinished;
+    if(s.mirrorAxisCorner && s.mirrorAxisCorner.length===2) state.mirrorAxis = s.mirrorAxisCorner.slice();
+    if(s.mirrorDraftAxis){
+      state.mirrorAxisLine = {A:{...s.mirrorDraftAxis.A}, B:{...s.mirrorDraftAxis.B}};
+      return;
+    }
+    const linked = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===s.id);
+    if(linked && linked.mirrorOf && linked.mirrorOf.axisLine){
+      state.mirrorAxisLine = {A:{...linked.mirrorOf.axisLine.A}, B:{...linked.mirrorOf.axisLine.B}};
+      s.mirrorDraftAxis = {A:{...state.mirrorAxisLine.A}, B:{...state.mirrorAxisLine.B}};
+      return;
+    }
+    state.mirrorAxisLine = null;
+  }
+  function mirrorRepresentationEndpoints(shape){
+    if(!shape || shape.mirrorOf) return null;
+    if(shape.mirrorAxisCorner && shape.mirrorAxisCorner.length===2){
+      const A = shape.points[shape.mirrorAxisCorner[0]], B = shape.points[shape.mirrorAxisCorner[1]];
+      if(A && B) return [{...A},{...B}];
+    }
+    if(shape.mirrorDraftAxis) return [{...shape.mirrorDraftAxis.A},{...shape.mirrorDraftAxis.B}];
+    return null;
+  }
+  function finishMirrorAxisOnShape(shape){
+    if(!shape) return false;
+    const ends = currentMirrorToolAxisEndpoints(shape);
+    if(!ends){
+      alert('Draw the mirror axis line on the piece first (drag across it), then click Finish.');
+      return false;
+    }
+    state.mirrorAxisLine = {A:{...ends[0]}, B:{...ends[1]}};
+    shape.mirrorDraftAxis = {A:{...ends[0]}, B:{...ends[1]}};
+    if(state.mirrorAxis.length===2) shape.mirrorAxisCorner = state.mirrorAxis.slice();
+    shape.mirrorAxisFinished = true;
+    state.mirrorAxisEditing = false;
+    return true;
+  }
+  function runFinishMirrorAxis(){
+    const tid = state.mirrorTargetId || state.selectedShapeId;
+    const s = shapeById(tid);
+    if(!s || s.mirrorOf){
+      alert('Select the piece to mirror first.');
+      return;
+    }
+    state.mirrorTargetId = s.id;
+    if(!finishMirrorAxisOnShape(s)) return;
+    commitDragHistory();
+    render();
+  }
+  function runEditMirrorAxis(){
+    const s = shapeById(state.mirrorTargetId || state.selectedShapeId);
+    if(!s) return;
+    state.mirrorTargetId = s.id;
+    s.mirrorAxisFinished = false;
+    state.mirrorAxisEditing = true;
+    restoreMirrorAxisForTarget(s.id);
+    render();
+  }
+  const MIRROR_VIOLET = '#c084fc';
+  const MIRROR_DIVISION_STROKE = '#c084fc';
+  const MIRROR_AXIS_OUTSIDE_EXT_CM = 10;
+  /**
+   * Patternmaster mirror mark: solid violet between the two axis corners,
+   * dashed violet extensions past the piece (like Gerber/Lectra fold/mirror line).
+   * Stays on the piece after Finish so it is always readable as a mirror axis.
+   */
+  function appendMirrorAxisDivisionLine(parent, A, B, opts){
+    opts = opts || {};
+    const stroke = opts.stroke || MIRROR_DIVISION_STROKE;
+    const sw = opts.strokeWidth != null ? opts.strokeWidth : 2.2;
+    const opacity = opts.opacity != null ? opts.opacity : 1;
+    const r = opts.r != null ? opts.r : 5.5;
+    const handleStroke = (opts.handleStroke != null) ? opts.handleStroke : '#ffffff';
+    // Dash in screen px → user units so dots stay visible at every zoom.
+    const dashOn = svgScreenPxToUser(opts.dashOnPx != null ? opts.dashOnPx : 9);
+    const dashOff = svgScreenPxToUser(opts.dashOffPx != null ? opts.dashOffPx : 7);
+    const dash = dashOn + ',' + dashOff;
+    const dx = B.x - A.x, dy = B.y - A.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len, uy = dy / len;
+    const pe = {'pointer-events':'none'};
+    const extCm = opts.outsideExtCm != null ? opts.outsideExtCm : MIRROR_AXIS_OUTSIDE_EXT_CM;
+    const extPx = cmToPxAbs(extCm);
+    const leftFar = {x: A.x - ux * extPx, y: A.y - uy * extPx};
+    const rightFar = {x: B.x + ux * extPx, y: B.y + uy * extPx};
+    // Draw dashed outsides first, solid span on top between corners.
+    parent.appendChild(svgEl('line', Object.assign({
+      x1:leftFar.x, y1:leftFar.y, x2:A.x, y2:A.y,
+      stroke, 'stroke-width':sw, opacity, 'stroke-dasharray':dash, 'stroke-linecap':'butt'
+    }, pe)));
+    parent.appendChild(svgEl('line', Object.assign({
+      x1:B.x, y1:B.y, x2:rightFar.x, y2:rightFar.y,
+      stroke, 'stroke-width':sw, opacity, 'stroke-dasharray':dash, 'stroke-linecap':'butt'
+    }, pe)));
+    parent.appendChild(svgEl('line', Object.assign({
+      x1:A.x, y1:A.y, x2:B.x, y2:B.y, stroke, 'stroke-width':sw, opacity, 'stroke-linecap':'butt'
+    }, pe)));
+    if(opts.endpoints !== false){
+      parent.appendChild(svgEl('circle',{cx:A.x,cy:A.y,r,fill:stroke,stroke:handleStroke,'stroke-width':1.2,opacity,'pointer-events':'none'}));
+      parent.appendChild(svgEl('circle',{cx:B.x,cy:B.y,r,fill:stroke,stroke:handleStroke,'stroke-width':1.2,opacity,'pointer-events':'none'}));
+    }
+  }
+  function appendMirrorAxisLineGraphic(parent, A, B, opts){
+    opts = opts || {};
+    const ext = opts.ext != null ? opts.ext : 400;
+    const stroke = opts.stroke || '#c9a4ff';
+    const opacity = opts.opacity != null ? opts.opacity : 0.85;
+    const sw = opts.strokeWidth != null ? opts.strokeWidth : 1.4;
+    const handleStroke = (opts.handleStroke != null) ? opts.handleStroke : '#ffffff';
+    const dx=B.x-A.x, dy=B.y-A.y, len=Math.hypot(dx,dy)||1;
+    const ux=dx/len, uy=dy/len;
+    const lineAttrs = {x1:A.x-ux*ext,y1:A.y-uy*ext,x2:B.x+ux*ext,y2:B.y+uy*ext,stroke,'stroke-width':sw,opacity};
+    if(opts.dashed !== false) lineAttrs['stroke-dasharray'] = opts.dash || '6,4';
+    parent.appendChild(svgEl('line', lineAttrs));
+    if(opts.endpoints !== false){
+      const r = opts.r != null ? opts.r : 5;
+      parent.appendChild(svgEl('circle',{cx:A.x,cy:A.y,r,fill:stroke,stroke:handleStroke,'stroke-width':1,opacity}));
+      parent.appendChild(svgEl('circle',{cx:B.x,cy:B.y,r,fill:stroke,stroke:handleStroke,'stroke-width':1,opacity}));
+    }
+  }
+  function currentMirrorToolAxisEndpoints(shape){
+    const line = activeMirrorAxisLine();
+    if(line) return [{...line.A}, {...line.B}];
+    if(shape && state.mirrorTargetId===shape.id && state.mirrorAxis.length===2){
+      const A = shape.points[state.mirrorAxis[0]], B = shape.points[state.mirrorAxis[1]];
+      if(A && B) return [{...A},{...B}];
+    }
+    return null;
+  }
+  function mirrorToolAxisReady(){ return state.mirrorAxis.length===2 || !!activeMirrorAxisLine(); }
+  /** Best edge parallel to a drawn axis — used to open full pattern from a freehand fold line. */
+  function nearestAdjacentAxisFromLine(shape, LA, LB){
+    const sc = segCount(shape);
+    const n = shape.points.length;
+    const ux = LB.x-LA.x, uy = LB.y-LA.y, ulen = Math.hypot(ux,uy);
+    if(ulen < 1e-6) return null;
+    const nx = -uy/ulen, ny = ux/ulen;
+    let best = null, bestDist = Infinity;
+    for(let i=0; i<sc; i++){
+      if(!shape.closed && i>=n-1) break;
+      const [a,b] = edgeEndpoints(shape,i);
+      const edgeLen = Math.hypot(b.x-a.x, b.y-a.y);
+      if(edgeLen < 1e-6) continue;
+      const edx = b.x-a.x, edy = b.y-a.y;
+      const parallel = Math.abs(edx*ux + edy*uy) / (edgeLen*ulen);
+      if(parallel < 0.82) continue;
+      const mx = (a.x+b.x)/2, my = (a.y+b.y)/2;
+      const distToLine = Math.abs((mx-LA.x)*nx + (my-LA.y)*ny);
+      const edgeMatch = Math.max(distToLine, Math.min(dist(a,LA), dist(b,LA), dist(a,LB), dist(b,LB)));
+      if(edgeMatch < bestDist){ bestDist = edgeMatch; best = [i, (i+1)%n]; }
+    }
+    const tol = cmToPx(2.5);
+    return bestDist <= tol ? best : null;
+  }
+  function resolveOpenPatternAxisVertices(source, mirror){
+    const mo = mirror && mirror.mirrorOf;
+    if(!mo) return null;
+    if(mo.axisA!=null && mo.axisB!=null){
+      if(adjacentEdgeIndex(source, mo.axisA, mo.axisB)!==null) return [mo.axisA, mo.axisB];
+    }
+    if(mo.axisLine){
+      const hit = nearestAdjacentAxisFromLine(source, mo.axisLine.A, mo.axisLine.B);
+      if(hit) return hit;
+    }
+    return null;
+  }
+
+  function syncMirroredShapes(){
+    state.shapes.forEach(s=>{
+      if(!s.mirrorOf) return;
+      const src = shapeById(s.mirrorOf.sourceId);
+      if(!src) return;
+      const ends = mirrorAxisEndpointsFromMeta(src, s.mirrorOf);
+      if(!ends) return;
+      const A = ends[0], B = ends[1];
+      s.points = src.points.map(p=>reflectPoint(p,A,B));
+      s.closed = src.closed;
+      s.segCurve = [...src.segCurve];
+      s.edgeSeam = [...src.edgeSeam];
+      s.segControl = src.segControl.map(c=> c ? (Array.isArray(c) ? [reflectPoint(c[0],A,B), reflectPoint(c[1],A,B)] : reflectPoint(c,A,B)) : null);
+      s.buttonPoints = (src.buttonPoints||[]).map(bp=>{
+        const r = reflectPoint({x:bp.x,y:bp.y}, A, B);
+        return {id:bp.id, x:r.x, y:r.y, label:bp.label, pointGrade:bp.pointGrade.map(g=>({...g})), gradeExcluded:!!bp.gradeExcluded};
+      });
+      s.pointGrades = src.pointGrades.map(pg=>pg.map(g=>({...g})));
+      const n = src.points.length;
+      s.pointGradeExcluded = (src.pointGradeExcluded && src.pointGradeExcluded.length===n)
+        ? src.pointGradeExcluded.slice().reverse()
+        : src.points.map(()=>false);
+    });
+  }
+
+  // ---------- shape creation ----------
+  function emptyPointGrade(){ return state.gradeSizes.map(()=>({dx:0,dy:0})); }
+  function ensurePointGradeArray(arr){
+    if(!arr || !arr.length) return emptyPointGrade();
+    while(arr.length < state.gradeSizes.length) arr.push({dx:0, dy:0});
+    return arr;
+  }
+  function ensureButtonPointGrades(bp){
+    if(!bp) return;
+    bp.pointGrade = ensurePointGradeArray(bp.pointGrade);
+  }
+  function ensureCutlinePointGrades(line){
+    if(!line || !line.points) return;
+    line.points.forEach(p=>{ p.pointGrade = ensurePointGradeArray(p.pointGrade); });
+  }
+  function ensureShapeFeatureGrades(shape){
+    if(!shape) return;
+    ensureGradePointExcluded(shape);
+    (shape.buttonPoints||[]).forEach(ensureButtonPointGrades);
+    (shape.internalLines||[]).forEach(ensureCutlinePointGrades);
+    (shape.notches||[]).forEach(ensureNotchDistGrades);
+  }
+  function insertGradeSizeAt(insertAt){
+    const at = Math.max(0, Math.min(state.gradeSizes.length, insertAt));
+    state.gradeSizes.splice(at, 0, {name:'New'});
+    state.shapes.forEach(s=>{
+      s.pointGrades.forEach(pg=>pg.splice(at, 0, {dx:0, dy:0}));
+      (s.buttonPoints||[]).forEach(bp=>bp.pointGrade.splice(at, 0, {dx:0, dy:0}));
+      (s.internalLines||[]).forEach(l=>{
+        l.points.forEach(p=>{
+          if(!p.pointGrade) p.pointGrade = emptyPointGrade();
+          p.pointGrade.splice(at, 0, {dx:0, dy:0});
+        });
+      });
+      (s.notches||[]).forEach(nt=>{
+        ensureNotchDistGrades(nt);
+        nt.distGrade.splice(at, 0, {dd:0});
+      });
+    });
+    if(at <= state.baseSizeIndex) state.baseSizeIndex += 1;
+    state.gradeSelectedSizes = state.gradeSelectedSizes.map(i=> i>=at ? i+1 : i);
+  }
+  function defaultGrainline(points){
+    const bb = getBBox(points);
+    const cx = bb.x + bb.w/2;
+    const pad = bb.h*0.15;
+    return {a:{x:cx, y:bb.y+pad}, b:{x:cx, y:bb.y+bb.h-pad}};
+  }
+  function defaultGrainlineHorizontal(points){
+    const bb = getBBox(points);
+    const cy = bb.y + bb.h/2;
+    const pad = bb.w*0.15;
+    return {a:{x:bb.x+pad, y:cy}, b:{x:bb.x+bb.w-pad, y:cy}};
+  }
+  function pathDForMergeHalf(half){
+    if(!half || !half.points.length) return '';
+    const n = half.points.length;
+    const sub = {
+      points: half.points,
+      closed: true,
+      segCurve: half.segCurve || new Array(n).fill(false),
+      segControl: half.segControl || new Array(n).fill(null)
+    };
+    return buildPathD(sub);
+  }
+  function cloneMergeHalves(halves){
+    if(!halves || !halves.length) return null;
+    return halves.map(h=>({
+      label: h.label,
+      color: h.color,
+      fillColor: h.fillColor,
+      fillOpacity: h.fillOpacity,
+      strokeWidth: h.strokeWidth,
+      points: h.points.map(p=>({...p})),
+      segCurve: (h.segCurve||[]).slice(),
+      segControl: (h.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null),
+      grainline: h.grainline ? {a:{...h.grainline.a}, b:{...h.grainline.b}} : null
+    }));
+  }
+  function shiftMergeHalvesFromSnapshot(halves, startHalves, dx, dy){
+    if(!halves || !startHalves) return;
+    halves.forEach((h, i)=>{
+      const s = startHalves[i];
+      if(!s) return;
+      h.points = s.points.map(p=>({x:p.x+dx, y:p.y+dy}));
+      h.segControl = (s.segControl||[]).map(c=>{
+        if(!c) return null;
+        if(Array.isArray(c)) return [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}];
+        return {x:c.x+dx, y:c.y+dy};
+      });
+      h.grainline = s.grainline ? {
+        a:{x:s.grainline.a.x+dx, y:s.grainline.a.y+dy},
+        b:{x:s.grainline.b.x+dx, y:s.grainline.b.y+dy}
+      } : null;
+    });
+  }
+  function buildMergeHalvesFromPieces(A, B, Bpts, BsegCurve, BsegControl, alignPt){
+    const ident = p=>({...p});
+    function pack(sh, points, segCurve, segControl, mapPt){
+      const gl = sh.grainline ? {a: mapPt(sh.grainline.a), b: mapPt(sh.grainline.b)} : null;
+      return {
+        label: sh.label,
+        color: sh.color,
+        fillColor: sh.fillColor,
+        fillOpacity: sh.fillOpacity,
+        strokeWidth: sh.strokeWidth,
+        points: points.map(mapPt),
+        segCurve: segCurve.slice(),
+        segControl: (segControl||[]).map(c=>{
+          if(!c) return null;
+          return Array.isArray(c) ? [mapPt(c[0]), mapPt(c[1])] : mapPt(c);
+        }),
+        grainline: gl
+      };
+    }
+    return [
+      pack(A, A.points, A.segCurve, A.segControl, ident),
+      pack(B, Bpts, BsegCurve, BsegControl, alignPt)
+    ];
+  }
+  function grainlinesForShape(shape){
+    if(shape.mergeHalves && shape.mergeHalves.length){
+      return shape.mergeHalves.map(h=>h.grainline).filter(Boolean);
+    }
+    return shape.grainline ? [shape.grainline] : [];
+  }
+  function copyMirrorMarkOntoMerged(merged, A, B, alignPt){
+    function draftFrom(sh, mapPt){
+      if(!sh || !sh.mirrorAxisFinished || !sh.mirrorDraftAxis) return null;
+      const d = sh.mirrorDraftAxis;
+      return {A: mapPt(d.A), B: mapPt(d.B)};
+    }
+    const ident = p=>({...p});
+    const draft = draftFrom(A, ident) || draftFrom(B, alignPt);
+    if(!draft) return;
+    merged.mirrorAxisFinished = true;
+    merged.mirrorDraftAxis = draft;
+    merged.mirrorAxisCorner = null;
+  }
+  function ensureShapeGrainline(shape){
+    if(shape && shape.closed && !shape.grainline) shape.grainline = defaultGrainline(shape.points);
+  }
+  function transformPivotForShape(shape, pivotIdx){
+    if(pivotIdx!==null && shape.points[pivotIdx]) return shape.points[pivotIdx];
+    return centroid(shape.points);
+  }
+  function rotatePointFn(pivot, angleDeg, scalePct){
+    const rad = angleDeg*Math.PI/180, cos=Math.cos(rad), sin=Math.sin(rad), sc=(scalePct != null ? scalePct : 100)/100;
+    return (p)=>{
+      const dx=(p.x-pivot.x)*sc, dy=(p.y-pivot.y)*sc;
+      return {x: pivot.x + dx*cos - dy*sin, y: pivot.y + dx*sin + dy*cos};
+    };
+  }
+  function edgeDirectionDegFromPoints(a, b){
+    return Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI;
+  }
+  function edgeDirectionDeg(shape, edgeIndex){
+    const [a, b] = edgeEndpoints(shape, edgeIndex);
+    return edgeDirectionDegFromPoints(a, b);
+  }
+  function rotateShapeAroundPivot(shape, pivot, angleDeg){
+    if(!shape || !angleDeg) return;
+    const xf = rotatePointFn(pivot, angleDeg, 100);
+    applyRotateScaleToShape(shape, pivot, angleDeg, 100);
+    if(shape.mergeHalves){
+      shape.mergeHalves.forEach(h=>{
+        h.points = h.points.map(xf);
+        h.segControl = (h.segControl||[]).map(c=>{
+          if(!c) return null;
+          return Array.isArray(c) ? [xf(c[0]), xf(c[1])] : xf(c);
+        });
+        if(h.grainline) h.grainline = {a: xf(h.grainline.a), b: xf(h.grainline.b)};
+      });
+    }
+    if(shape.mirrorDraftAxis){
+      shape.mirrorDraftAxis = {A: xf(shape.mirrorDraftAxis.A), B: xf(shape.mirrorDraftAxis.B)};
+    }
+  }
+  /** Rotate the piece so the chosen edge lies at targetDeg (0° = right, 90° = down). Pivot = edge midpoint. */
+  function applyAlignEdgeToDegrees(shape, edgeIndex, targetDeg){
+    if(!shape || edgeIndex == null) return false;
+    const [a, b] = edgeEndpoints(shape, edgeIndex);
+    const pivot = {x:(a.x + b.x) / 2, y:(a.y + b.y) / 2};
+    let cur = edgeDirectionDegFromPoints(a, b);
+    let delta = targetDeg - cur;
+    while(delta > 180) delta -= 360;
+    while(delta < -180) delta += 360;
+    if(Math.abs(delta) < 1e-4) return false;
+    rotateShapeAroundPivot(shape, pivot, delta);
+    syncMirroredShapes();
+    return true;
+  }
+  function cutlineDirectionDeg(line){
+    if(!line || line.points.length < 2) return 0;
+    const a = line.points[0], b = line.points[line.points.length - 1];
+    return edgeDirectionDegFromPoints(a, b);
+  }
+  function applyAlignCutlineToDegrees(shape, lineIndex, targetDeg){
+    const line = shape && shape.internalLines && shape.internalLines[lineIndex];
+    if(!line || line.points.length < 2) return false;
+    const a = line.points[0], b = line.points[line.points.length - 1];
+    const pivot = {x:(a.x + b.x) / 2, y:(a.y + b.y) / 2};
+    let cur = edgeDirectionDegFromPoints(a, b);
+    let delta = targetDeg - cur;
+    while(delta > 180) delta -= 360;
+    while(delta < -180) delta += 360;
+    if(Math.abs(delta) < 1e-4) return false;
+    const xf = rotatePointFn(pivot, delta, 100);
+    line.points = line.points.map(xf);
+    if(line.segControl) line.segControl = line.segControl.map(c=>{
+      if(!c) return null;
+      return Array.isArray(c) ? [xf(c[0]), xf(c[1])] : xf(c);
+    });
+  return true;
+  }
+  function currentAlignLineDeg(shape, al){
+    if(!shape || !al) return 0;
+    if(al.cutlineIndex != null){
+      const line = shape.internalLines && shape.internalLines[al.cutlineIndex];
+      return line ? cutlineDirectionDeg(line) : 0;
+    }
+    if(al.edgeIndex != null) return edgeDirectionDeg(shape, al.edgeIndex);
+    return 0;
+  }
+  function applyRotateScaleToShape(shape, pivot, angleDeg, scalePct){
+    const xf = rotatePointFn(pivot, angleDeg, scalePct);
+    applyPointMapToShape(shape, xf);
+  }
+  function applyPointMapToShape(shape, mapPt){
+    if(!shape || !mapPt) return;
+    shape.points = shape.points.map(mapPt);
+    shape.grainline = shape.grainline ? {a: mapPt(shape.grainline.a), b: mapPt(shape.grainline.b)} : null;
+    shape.segControl = (shape.segControl||[]).map(c=>{
+      if(!c) return null;
+      return Array.isArray(c) ? [mapPt(c[0]), mapPt(c[1])] : mapPt(c);
+    });
+    if(shape.internalLines) shape.internalLines.forEach(l=>{
+      l.points = l.points.map(p=>({...p, x:mapPt(p).x, y:mapPt(p).y}));
+      if(l.segControl) l.segControl = l.segControl.map(c=>{
+        if(!c) return null;
+        return Array.isArray(c) ? [mapPt(c[0]), mapPt(c[1])] : mapPt(c);
+      });
+    });
+    if(shape.buttonPoints) shape.buttonPoints.forEach(bp=>{ const p = mapPt(bp); bp.x=p.x; bp.y=p.y; });
+    if(shape.mirrorDraftAxis) shape.mirrorDraftAxis = {A: mapPt(shape.mirrorDraftAxis.A), B: mapPt(shape.mirrorDraftAxis.B)};
+  }
+  function mergePanelReady(m){
+    if(!m) return false;
+    if(m.joined && m.aShapeId!=null && m.bShapeId!=null) return true;
+    return m.aIdx.length===2 && m.bIdx.length===2;
+  }
+  function snapshotShapeForMergeRestore(shape){
+    return JSON.parse(JSON.stringify({
+      id: shape.id,
+      label: shape.label,
+      color: shape.color,
+      fillColor: shape.fillColor,
+      fillOpacity: shape.fillOpacity,
+      strokeWidth: shape.strokeWidth,
+      closed: shape.closed,
+      points: shape.points,
+      segCurve: shape.segCurve,
+      segControl: shape.segControl,
+      edgeSeam: shape.edgeSeam,
+      pointGrades: shape.pointGrades,
+      cornerStyles: shape.cornerStyles,
+      grainline: shape.grainline,
+      internalLines: shape.internalLines,
+      buttonPoints: shape.buttonPoints,
+      pieceInfo: shape.pieceInfo,
+      lineDash: shape.lineDash,
+      independentSelect: shape.independentSelect
+    }));
+  }
+  function restoreShapeFromMergeSnapshot(shape, snap){
+    if(!shape || !snap) return false;
+    shape.points = snap.points.map(p=>({x:p.x,y:p.y}));
+    shape.segCurve = (snap.segCurve||[]).slice();
+    shape.segControl = (snap.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null);
+    shape.edgeSeam = (snap.edgeSeam||[]).slice();
+    shape.pointGrades = (snap.pointGrades||[]).map(pg=> pg.map(g=>({...g})));
+    shape.cornerStyles = (snap.cornerStyles||[]).slice();
+    shape.grainline = snap.grainline ? {a:{...snap.grainline.a}, b:{...snap.grainline.b}} : null;
+    shape.internalLines = snap.internalLines ? JSON.parse(JSON.stringify(snap.internalLines)) : [];
+    shape.buttonPoints = snap.buttonPoints ? JSON.parse(JSON.stringify(snap.buttonPoints)) : [];
+    return true;
+  }
+  function reifyShapeFromMergeSnapshot(snap){
+    const s = newShape(snap.points.map(p=>({x:p.x,y:p.y})), !!snap.closed);
+    s.id = snap.id;
+    s.label = snap.label;
+    s.color = snap.color;
+    s.fillColor = snap.fillColor;
+    s.fillOpacity = snap.fillOpacity;
+    s.strokeWidth = snap.strokeWidth;
+    s.independentSelect = snap.independentSelect;
+    s.pieceInfo = snap.pieceInfo ? {...snap.pieceInfo} : s.pieceInfo;
+    s.lineDash = snap.lineDash || s.lineDash;
+    restoreShapeFromMergeSnapshot(s, snap);
+    return s;
+  }
+  function findJoinedMergePair(preferShapeId){
+    const pairs = [];
+    const seen = new Set();
+    for(const s of state.shapes){
+      if(!s.mergePartnerId || seen.has(s.id)) continue;
+      const b = shapeById(s.mergePartnerId);
+      if(!b) continue;
+      const A = s.id < b.id ? s : b;
+      const B = s.id < b.id ? b : s;
+      if(seen.has(A.id)) continue;
+      seen.add(A.id); seen.add(B.id);
+      pairs.push({A, B});
+    }
+    if(!pairs.length) return null;
+    if(preferShapeId!=null){
+      const hit = pairs.find(p=>p.A.id===preferShapeId || p.B.id===preferShapeId);
+      if(hit) return hit;
+    }
+    return pairs[0];
+  }
+  function syncMergePanelFromShapes(){
+    if(state.tool!=='merge') return;
+    const m = state.merge;
+    const pair = findJoinedMergePair(state.selectedShapeId);
+    if(!pair){
+      if(m.joined){
+        m.joined = false;
+        m.aShapeId = null;
+        m.bShapeId = null;
+        m.aIdx = [];
+        m.bIdx = [];
+      }
+      return;
+    }
+    const {A, B} = pair;
+    const aIdx = A.mergeSeamCorners && A.mergeSeamCorners.length===2 ? A.mergeSeamCorners.slice() : m.aIdx;
+    const bIdx = B.mergeSeamCorners && B.mergeSeamCorners.length===2 ? B.mergeSeamCorners.slice() : m.bIdx;
+    let movingBId = m.movingBId;
+    if(movingBId == null){
+      if(B.mergeJoinIsMovingPiece) movingBId = B.id;
+      else if(A.mergeJoinIsMovingPiece) movingBId = A.id;
+      else if(B.mergeJoinBeforeSnapshot) movingBId = B.id;
+      else if(A.mergeJoinBeforeSnapshot) movingBId = A.id;
+    }
+    state.merge = {
+      aShapeId: A.id,
+      aIdx,
+      bShapeId: B.id,
+      bIdx,
+      joined: true,
+      mergeError: null,
+      movingBId,
+      bUndoSnapshot: m.bUndoSnapshot || null
+    };
+  }
+  function clearMergePartnership(A, B){
+    const wipe = s=>{
+      if(!s) return;
+      delete s.mergePartnerId;
+      delete s.mergeSeamCorners;
+      delete s.mergeCrissCross;
+      delete s.mergeJoinBeforeSnapshot;
+      delete s.mergeJoinRigidUndo;
+      delete s.mergeJoinHadReflect;
+      delete s.mergeJoinIsMovingPiece;
+      delete s.mergeJoinAnchor;
+    };
+    wipe(A);
+    wipe(B);
+  }
+  function resolveMergePairForUnmerge(){
+    const m = state.merge;
+    if(m.movingBId != null){
+      const moving = shapeById(m.movingBId);
+      if(moving && moving.mergePartnerId){
+        const anchor = shapeById(moving.mergePartnerId);
+        if(anchor && anchor.mergePartnerId === moving.id) return {A: anchor, B: moving};
+      }
+    }
+    if(m.aShapeId != null && m.bShapeId != null){
+      const pickA = shapeById(m.aShapeId), pickB = shapeById(m.bShapeId);
+      if(pickA && pickB && pickA.mergePartnerId === pickB.id && pickB.mergePartnerId === pickA.id){
+        return {A: pickA, B: pickB};
+      }
+    }
+    return findJoinedMergePair(m.aShapeId || state.selectedShapeId);
+  }
+  function restoreMergeJoinMovingPiece(moving){
+    if(!moving) return false;
+    const um = state.merge;
+    const snap = moving.mergeJoinBeforeSnapshot
+      || (um.bUndoSnapshot && (um.movingBId == null || um.movingBId === moving.id) ? um.bUndoSnapshot : null);
+    if(snap) return restoreShapeFromMergeSnapshot(moving, snap);
+    const u = moving.mergeJoinRigidUndo;
+    if(!u) return false;
+    let map = rigidAlignTransform(u.dstA, u.dstB, u.srcA, u.srcB);
+    if(moving.mergeJoinHadReflect){
+      const inner = map;
+      map = (p)=> reflectAcrossLinePoint(inner(p), u.dstA, u.dstB);
+    }
+    applyPointMapToShape(moving, map);
+    return true;
+  }
+  function mergeMovingPieceFromPair(pair){
+    if(!pair) return null;
+    const {A, B} = pair;
+    if(B.mergeJoinIsMovingPiece) return B;
+    if(A.mergeJoinIsMovingPiece) return A;
+    const m = state.merge;
+    if(m.movingBId != null){
+      const pick = shapeById(m.movingBId);
+      if(pick && (pick.id === A.id || pick.id === B.id)) return pick;
+    }
+    if(m.bShapeId != null){
+      const b = shapeById(m.bShapeId);
+      if(b && (b.id === A.id || b.id === B.id)) return b;
+    }
+    if(B.mergeJoinBeforeSnapshot) return B;
+    if(A.mergeJoinBeforeSnapshot) return A;
+    if(B.mergePartnerId === A.id) return B;
+    return A;
+  }
+  function unmergeJoinedPair(A, B){
+    if(!A || !B) return false;
+    const moving = mergeMovingPieceFromPair({A, B});
+    if(!moving) return false;
+    if(!restoreMergeJoinMovingPiece(moving)) return false;
+    delete moving.mergeJoinBeforeSnapshot;
+    delete moving.mergeJoinRigidUndo;
+    delete moving.mergeJoinHadReflect;
+    delete moving.mergeJoinIsMovingPiece;
+    const anchor = moving.id === A.id ? B : A;
+    delete anchor.mergeJoinIsMovingPiece;
+    clearMergePartnership(A, B);
+    return true;
+  }
+  function runDoUnmerge(){
+    const m = state.merge;
+    m.mergeError = null;
+    const pair = resolveMergePairForUnmerge();
+    if(!pair){ m.mergeError = 'No joined pair to unmerge.'; render(); return; }
+    const anchor = pair.B.mergeJoinIsMovingPiece ? pair.A : pair.A.mergeJoinIsMovingPiece ? pair.B
+      : (pair.A.mergeJoinAnchor ? pair.A : pair.B.mergeJoinAnchor ? pair.B : pair.A);
+    if(!unmergeJoinedPair(pair.A, pair.B)){
+      m.mergeError = 'Cannot unmerge — try Combine, then Uncombine, or Reset and Merge again.';
+      render();
+      return;
+    }
+    state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null};
+    state.selectedShapeId = anchor.id;
+    render();
+  }
+  function runDoMergeJoin(){
+    const m = state.merge;
+    if(m.joined){ m.mergeError='Already aligned — use Unmerge or Combine.'; render(); return; }
+    if(m.aIdx.length!==2 || m.bIdx.length!==2){ m.mergeError='Pick two corners on each piece (shared edge), then Merge.'; render(); return; }
+    m.mergeError = null;
+    const Bpre = shapeById(m.bShapeId);
+    if(Bpre) Bpre.mergeJoinBeforeSnapshot = snapshotShapeForMergeRestore(Bpre);
+    const ctx = computeMergeAlignFromPicks(m);
+    if(ctx.error){ m.mergeError = ctx.error; render(); return; }
+    mergeJoinPiecesInPlace(ctx);
+    const undoSnap = ctx.B.mergeJoinBeforeSnapshot
+      ? JSON.parse(JSON.stringify(ctx.B.mergeJoinBeforeSnapshot)) : null;
+    state.selectedShapeId = ctx.A.id;
+    state.merge = {
+      aShapeId: ctx.A.id,
+      aIdx: [ctx.a0, ctx.a1],
+      bShapeId: ctx.B.id,
+      bIdx: [ctx.b0, ctx.b1],
+      joined: true,
+      mergeError: null,
+      movingBId: ctx.B.id,
+      bUndoSnapshot: undoSnap
+    };
+    render();
+  }
+  function runDoMergeCombine(){
+    const m = state.merge;
+    if(!mergePanelReady(m)){ m.mergeError='Pick two corners on each piece (shared edge), then Combine.'; render(); return; }
+    m.mergeError = null;
+    const ctx = computeMergeAlignFromPicks(m);
+    if(ctx.error){ m.mergeError = ctx.error; render(); return; }
+    if(!m.joined) mergeJoinPiecesInPlace(ctx);
+    const merged = mergeCombineIntoOnePiece(ctx);
+    state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null};
+    state.selectedShapeId = merged.id;
+    render();
+  }
+  function runResetMerge(){
+    const m = state.merge;
+    const pair = resolveMergePairForUnmerge();
+    if(pair) clearMergePartnership(pair.A, pair.B);
+    state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null};
+    render();
+  }
+  function runDoUncombine(){
+    let merged = shapeById(state.selectedShapeId);
+    if(!merged || !merged.uncombinePair) merged = state.shapes.find(s=>s.uncombinePair);
+    if(!merged || !merged.uncombinePair){
+      state.merge.mergeError = 'Select the combined piece, then click Uncombine.';
+      render();
+      return;
+    }
+    const A = uncombineMergedShape(merged);
+    state.selectedShapeId = A ? A.id : null;
+    render();
+  }
+  function uncombineMergedShape(merged){
+    if(!merged || !merged.uncombinePair) return null;
+    const u = merged.uncombinePair;
+    const A = reifyShapeFromMergeSnapshot(u.a);
+    const B = reifyShapeFromMergeSnapshot(u.b);
+    A.mergePartnerId = B.id;
+    B.mergePartnerId = A.id;
+    A.mergeSeamCorners = u.aSeam ? u.aSeam.slice() : null;
+    B.mergeSeamCorners = u.bSeam ? u.bSeam.slice() : null;
+    A.mergeCrissCross = !!u.crissCross;
+    B.mergeCrissCross = !!u.crissCross;
+    if(u.bPreMerge){
+      B.mergeJoinBeforeSnapshot = JSON.parse(JSON.stringify(u.bPreMerge));
+      B.mergeJoinIsMovingPiece = true;
+      A.mergeJoinAnchor = true;
+    }
+    state.shapes = state.shapes.filter(s=>s.id!==merged.id);
+    state.shapes.push(A, B);
+    const movingBId = B.id;
+    const bUndo = u.bPreMerge
+      ? JSON.parse(JSON.stringify(u.bPreMerge))
+      : (B.mergeJoinBeforeSnapshot ? JSON.parse(JSON.stringify(B.mergeJoinBeforeSnapshot)) : null);
+    state.merge = {
+      aShapeId: A.id,
+      aIdx: (A.mergeSeamCorners||[]).slice(),
+      bShapeId: B.id,
+      bIdx: (B.mergeSeamCorners||[]).slice(),
+      joined: true,
+      mergeError: null,
+      movingBId,
+      bUndoSnapshot: bUndo
+    };
+    return A;
+  }
+  /** Shared merge math from the merge tool corner picks. */
+  function computeMergeAlignFromPicks(m){
+    const A = shapeById(m.aShapeId), B = shapeById(m.bShapeId);
+    if(!A || !B) return {error:'Pieces not found.'};
+    if(m.joined && A.mergePartnerId===B.id && B.mergePartnerId===A.id
+      && A.mergeSeamCorners && B.mergeSeamCorners){
+      const a0 = A.mergeSeamCorners[0], a1 = A.mergeSeamCorners[1];
+      const b0 = B.mergeSeamCorners[0], b1 = B.mergeSeamCorners[1];
+      const Pa1 = A.points[a0], Pa2 = A.points[a1];
+      const lenA = Math.hypot(Pa2.x - Pa1.x, Pa2.y - Pa1.y);
+      const lenB = Math.hypot(B.points[b1].x - B.points[b0].x, B.points[b1].y - B.points[b0].y);
+      const unmatchedEdge = Math.abs(lenA - lenB) > cmToPxAbs(0.08);
+      const crissCross = !!(A.mergeCrissCross || B.mergeCrissCross);
+      return {A, B, a0, a1, b0, b1, Pa1, Pa2, alignPt: p=>({x:p.x,y:p.y}), crissCross, unmatchedEdge};
+    }
+    const a0 = m.aIdx[0], a1 = m.aIdx[1];
+    let b0 = m.bIdx[0], b1 = m.bIdx[1];
+    if(adjacentEdgeIndex(A, a0, a1)===null) return {error:'Selected points must be adjacent (form a single edge) on piece A.'};
+    if(Math.sign(signedArea(A.points)) !== Math.sign(signedArea(B.points))){
+      const rev = reversedShapeData(B);
+      B.points = rev.points;
+      B.segCurve = rev.segCurve;
+      B.segControl = rev.segControl;
+      B.edgeSeam = rev.edgeSeam;
+      B.pointGrades = rev.pointGrades;
+      B.cornerStyles = rev.cornerStyles;
+      const n = B.points.length;
+      b0 = (n - 1) - m.bIdx[0];
+      b1 = (n - 1) - m.bIdx[1];
+    }
+    if(adjacentEdgeIndex(B, b0, b1)===null) return {error:'Selected points must be adjacent (form a single edge) on piece B.'};
+    const Pa1 = A.points[a0], Pa2 = A.points[a1];
+    const Pb1 = B.points[b0], Pb2 = B.points[b1];
+    const lenA = Math.hypot(Pa2.x - Pa1.x, Pa2.y - Pa1.y);
+    const lenB = Math.hypot(Pb2.x - Pb1.x, Pb2.y - Pb1.y);
+    const unmatchedEdge = Math.abs(lenA - lenB) > cmToPxAbs(0.08);
+    const baseAlign = pickMergeAlignTransform(Pb1, Pb2, Pa1, Pa2);
+    const alignPt = mergeAlignWithOutwardPlacement(baseAlign, Pa1, Pa2, A.points, B.points);
+    const crissCross = mergeEdgeClickOpposite(A, a0, a1, B, b0, b1);
+    return {A, B, a0, a1, b0, b1, Pa1, Pa2, alignPt, crissCross, unmatchedEdge};
+  }
+  function mergeJoinPiecesInPlace(ctx){
+    const b0 = ctx.b0, b1 = ctx.b1;
+    const Pb1 = ctx.B.points[b0], Pb2 = ctx.B.points[b1];
+    const baseAlign = pickMergeAlignTransform(Pb1, Pb2, ctx.Pa1, ctx.Pa2);
+    const cA = polygonCentroid(ctx.A.points);
+    const cB = polygonCentroid(ctx.B.points.map(baseAlign));
+    ctx.B.mergeJoinHadReflect = lineSide(cA, ctx.Pa1, ctx.Pa2) * lineSide(cB, ctx.Pa1, ctx.Pa2) > 0;
+    ctx.B.mergeJoinBeforeSnapshot = snapshotShapeForMergeRestore(ctx.B);
+    ctx.B.mergeJoinRigidUndo = {
+      srcA: {x:Pb1.x, y:Pb1.y},
+      srcB: {x:Pb2.x, y:Pb2.y},
+      dstA: {x:ctx.Pa1.x, y:ctx.Pa1.y},
+      dstB: {x:ctx.Pa2.x, y:ctx.Pa2.y}
+    };
+    ctx.B.mergeJoinIsMovingPiece = true;
+    ctx.A.mergeJoinAnchor = true;
+    const undoSnap = JSON.parse(JSON.stringify(ctx.B.mergeJoinBeforeSnapshot));
+    if(state.merge){
+      state.merge.movingBId = ctx.B.id;
+      state.merge.bUndoSnapshot = undoSnap;
+    }
+    applyPointMapToShape(ctx.B, ctx.alignPt);
+    ctx.A.mergePartnerId = ctx.B.id;
+    ctx.B.mergePartnerId = ctx.A.id;
+    ctx.A.mergeSeamCorners = [ctx.a0, ctx.a1];
+    ctx.B.mergeSeamCorners = [ctx.b0, ctx.b1];
+    ctx.A.mergeCrissCross = ctx.crissCross;
+    ctx.B.mergeCrissCross = ctx.crissCross;
+  }
+  function mergeCombineIntoOnePiece(ctx){
+    const A = ctx.A, B = ctx.B;
+    const a0 = ctx.a0, a1 = ctx.a1, b0 = ctx.b0, b1 = ctx.b1;
+    const mapB = (p)=>({x:p.x, y:p.y});
+    const pathA = longBoundaryPathIndices(A, a1, a0);
+    const dataA = extractMergePathData(A, pathA);
+    const dataB = extractMergePathData(B, longBoundaryPathIndices(B, b0, b1), mapB);
+    const Tb2 = B.points[b1];
+    let mergedPoints, extraSeamSteps = 0;
+    if(ctx.unmatchedEdge){
+      mergedPoints = buildUnmatchedMergePoints(dataA.points, dataB.points, ctx.Pa1, ctx.Pa2, Tb2);
+      const eps = cmToPxAbs(0.05);
+      if(dist(Tb2, ctx.Pa1) > eps) extraSeamSteps++;
+      if(dist(ctx.Pa2, Tb2) > eps && dist(ctx.Pa2, ctx.Pa1) > eps) extraSeamSteps++;
+    } else {
+      mergedPoints = dataA.points.concat(dataB.points.slice(1, dataB.points.length - 1));
+    }
+    const merged = newShape(mergedPoints, true);
+    let mSegCurve = dataA.segCurve.slice();
+    let mSegControl = dataA.segControl.slice();
+    let mEdgeSeam = dataA.edgeSeam.slice();
+    let mPointGrades = dataA.pointGrades.slice();
+    let mCornerStyles = dataA.cornerStyles.slice();
+    for(let si=0; si<extraSeamSteps; si++){
+      mSegCurve.push(false);
+      mSegControl.push(null);
+      mEdgeSeam.push(null);
+      mPointGrades.push(emptyPointGrade());
+      mCornerStyles.push('miter');
+    }
+    const bInnerSeg = Math.max(0, dataB.segCurve.length - 1);
+    merged.segCurve = mSegCurve.concat(dataB.segCurve.slice(0, bInnerSeg));
+    merged.segControl = mSegControl.concat(dataB.segControl.slice(0, bInnerSeg));
+    merged.edgeSeam = mEdgeSeam.concat(dataB.edgeSeam.slice(0, bInnerSeg));
+    merged.pointGrades = mPointGrades.concat(dataB.pointGrades.slice(1, dataB.pointGrades.length - 1));
+    merged.cornerStyles = mCornerStyles.concat(dataB.cornerStyles.slice(1, dataB.cornerStyles.length - 1));
+    const Bpts = B.points, BsegCurve = B.segCurve, BsegControl = B.segControl;
+    const transformedBsegControl = BsegControl.map(c=>{
+      if(!c) return null;
+      return Array.isArray(c) ? [mapB(c[0]), mapB(c[1])] : mapB(c);
+    });
+    const mergePreviewHalves = buildMergeHalvesFromPieces(A, B, Bpts, BsegCurve, transformedBsegControl, mapB);
+    merged.mergeUnmatchedEdge = ctx.unmatchedEdge;
+    merged.mergeCrissCross = ctx.crissCross;
+    merged.grainline = mergePreviewHalves[0].grainline || mergePreviewHalves[1].grainline || defaultGrainline(mergedPoints);
+    merged.mergedFromLabels = mergePreviewHalves.map(h=>h.label).filter(Boolean);
+    merged.mergeHalves = null;
+    copyMirrorMarkOntoMerged(merged, A, B, mapB);
+    merged.label = 'Merged '+merged.id;
+    merged.color = A.color;
+    const bPreMerge = B.mergeJoinBeforeSnapshot
+      ? JSON.parse(JSON.stringify(B.mergeJoinBeforeSnapshot))
+      : (state.merge && state.merge.bUndoSnapshot ? JSON.parse(JSON.stringify(state.merge.bUndoSnapshot)) : null);
+    merged.uncombinePair = {
+      a: snapshotShapeForMergeRestore(A),
+      b: snapshotShapeForMergeRestore(B),
+      bPreMerge,
+      aSeam: [a0, a1],
+      bSeam: [b0, b1],
+      crissCross: !!ctx.crissCross
+    };
+    state.shapes = state.shapes.filter(s=>s.id!==A.id && s.id!==B.id);
+    state.shapes.push(merged);
+    return merged;
+  }
+
+  function grainlinePanelHTML(){
+    return '<div class="panel-grainline-block">'+
+      panelH2('Grainline', 'Drag either end of the grainline arrow directly on the canvas to rotate or reposition it.')+
+      '<div class="btn-row"><button type="button" class="btn primary" id="resetGrainline">Reset to vertical</button><button type="button" class="btn" id="resetGrainlineH">Reset to horizontal</button></div>'+
+      panelHintIcon('Click a vertex to edit its position and insert points, click a line to convert it between straight and curved (or double‑click an edge), or drag the shape body to move the whole piece.')+
+      '</div>';
+  }
+  function toggleShapeEdgeCurve(shape, edgeIndex){
+    if(!shape || edgeIndex == null) return;
+    const [ea, eb] = edgeEndpoints(shape, edgeIndex);
+    const turningOn = !shape.segCurve[edgeIndex];
+    shape.segCurve[edgeIndex] = turningOn;
+    if(turningOn) shape.segControl[edgeIndex] = straightCubicControls(ea, eb);
+    else shape.segControl[edgeIndex] = null;
+  }
+  function newShape(points, closed){
+    const id = uid();
+    const n = points.length;
+    const sc = closed ? n : n-1;
+    return {
+      id, label:'Piece '+id, color: COLORS[(id-1)%COLORS.length], closed,
+      // Open reference/drawn lines must not chain-move with pieces they sit on.
+      independentSelect: !closed,
+      points, segCurve: new Array(sc).fill(false),
+      segControl: new Array(sc).fill(null),
+      edgeSeam: new Array(sc).fill(null),
+      pointGrades: points.map(()=>emptyPointGrade()),
+      pointGradeExcluded: points.map(()=>false),
+      notches: [],
+      internalLines: [],
+      buttonPoints: [], // internal marker points (e.g. button placement) — each has its own per-size grade like a boundary point
+      grainline: closed ? defaultGrainline(points) : null,
+      pieceInfo: {fabric:'', ply:1, cutQty:1},
+      fillColor: '#c5e4ff',
+      strokeWidth: 1.4,
+      fillOpacity: 0.13,
+      lineDash: 'solid',
+      cornerStyles: points.map(()=>'miter'), // per corner-point: 'miter' | 'bevel' | 'round' | ...
+      foldEdge: null, // edge index marked "place on fold" — that edge gets no seam allowance and no mirror copy needed
+    };
+  }
+  function addRectangle(xCm, yCm, lengthCm, widthCm){
+    const x=cmToPx(xCm), y=cmToPx(yCm), w=cmToPx(lengthCm), h=cmToPx(widthCm);
+    const shape = newShape([{x,y},{x:x+w,y},{x:x+w,y:y+h},{x,y:y+h}], true);
+    shape.independentSelect = true;
+    state.shapes.push(shape);
+    state.selectedShapeId = shape.id; state.selectedPointIndex=null;
+    return shape;
+  }
+  function pointsFromCircle(cx, cy, rPx, segments){
+    const n = segments || 36;
+    const pts = [];
+    for(let i=0;i<n;i++){
+      const a = (i/n)*Math.PI*2 - Math.PI/2;
+      pts.push({x: cx + Math.cos(a)*rPx, y: cy + Math.sin(a)*rPx});
+    }
+    return pts;
+  }
+  function pointsFromEllipse(cx, cy, rx, ry, segments){
+    const n = segments || 36;
+    const pts = [];
+    for(let i=0;i<n;i++){
+      const a = (i/n)*Math.PI*2 - Math.PI/2;
+      pts.push({x: cx + Math.cos(a)*rx, y: cy + Math.sin(a)*ry});
+    }
+    return pts;
+  }
+  function addCircleFromDrag(cx, cy, rPx){
+    if(rPx < 6) return null;
+    const shape = newShape(pointsFromCircle(cx, cy, rPx), true);
+    shape.label = 'Circle '+shape.id;
+    shape.independentSelect = true;
+    state.shapes.push(shape);
+    state.selectedShapeId = shape.id;
+    state.selectedPointIndex = null;
+    return shape;
+  }
+  function addEllipseFromDrag(x0, y0, x1, y1){
+    const cx = (x0+x1)/2, cy = (y0+y1)/2;
+    const rx = Math.abs(x1-x0)/2, ry = Math.abs(y1-y0)/2;
+    if(rx < 6 || ry < 6) return null;
+    const shape = newShape(pointsFromEllipse(cx, cy, rx, ry), true);
+    shape.label = 'Ellipse '+shape.id;
+    shape.independentSelect = true;
+    state.shapes.push(shape);
+    state.selectedShapeId = shape.id;
+    state.selectedPointIndex = null;
+    return shape;
+  }
+  function pathFromPoints(pts, closed){
+    if(!pts.length) return '';
+    let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+    for(let i=1;i<pts.length;i++) d += 'L '+pts[i].x+' '+pts[i].y+' ';
+    if(closed && pts.length>2) d += 'Z';
+    return d;
+  }
+  function shapeById(id){ return state.shapes.find(s=>s.id===id); }
+  function hasLiveMirror(id){ return state.shapes.some(s=>s.mirrorOf && s.mirrorOf.sourceId===id); }
+
+  function insertPointAfter(shape, index, newPt, curveSplit){
+    const wasCurved = shape.segCurve[index];
+    const n = shape.points.length;
+    const nextIdx = shape.closed ? (index+1)%n : index+1;
+    const ga = shape.pointGrades[index];
+    // interpolate the new point's per-size grade from its two neighbours (weighted by where it falls
+    // along the original edge) so it grades smoothly with the rest of the piece instead of staying
+    // frozen at its base-size position whenever a different size is previewed
+    let newGrade;
+    if(nextIdx < shape.points.length && shape.pointGrades[nextIdx]){
+      const a = shape.points[index], b = shape.points[nextIdx];
+      const abLen = dist(a,b) || 1;
+      const t = Math.max(0, Math.min(1, dist(a,newPt)/abLen));
+      const gb = shape.pointGrades[nextIdx];
+      newGrade = ga.map((g,si)=>({dx: g.dx+(gb[si].dx-g.dx)*t, dy: g.dy+(gb[si].dy-g.dy)*t}));
+    } else {
+      newGrade = ga.map(g=>({...g}));
+    }
+    shape.points.splice(index+1, 0, newPt);
+    shape.segCurve.splice(index+1, 0, wasCurved && !!curveSplit);
+    shape.segControl.splice(index+1, 0, curveSplit ? curveSplit.rightCtrl : null);
+    shape.edgeSeam.splice(index+1, 0, null);
+    shape.pointGrades.splice(index+1, 0, newGrade);
+    ensureGradePointExcluded(shape);
+    shape.pointGradeExcluded.splice(index+1, 0, false);
+    if(shape.cornerStyles) shape.cornerStyles.splice(index+1, 0, 'miter');
+    if(wasCurved){
+      if(curveSplit){
+        // De Casteljau split — each half is itself an exact Bezier segment of the original curve,
+        // so the visible outline doesn't change shape at all, it just gains a vertex on the curve.
+        shape.segControl[index] = curveSplit.leftCtrl;
+      } else {
+        // no split info available — the original control point doesn't match either shortened half,
+        // so flatten both new segments to straight rather than leaving a warped curve.
+        shape.segCurve[index] = false;
+        shape.segControl[index] = null;
+      }
+    }
+  }
+  // Cut lines are always an open polyline (no wraparound), so inserting/deleting a point is
+  // simpler than the main-shape version — no closed-loop rotation needed — but reuses the exact
+  // same curve-split math so a curved cut line keeps its shape when a point is added.
+  function insertCutlinePointNear(cl, pi, dirRef, distPx){
+    const n = cl.points.length;
+    if(!cl.segControl) cl.segControl = (cl.segCurve||[]).map(()=>null);
+    if(dirRef==='next'){
+      if(pi>=n-1) return;
+      const a = cl.points[pi], b = cl.points[pi+1];
+      let np, curveSplit;
+      if(cl.segCurve[pi]){
+        const ctrl = cl.segControl[pi] || defaultControl(a,b);
+        const t = curveParamForDistance(a, ctrl, b, distPx, false);
+        curveSplit = deCasteljauSplit(a, ctrl, b, t);
+        np = curveSplit.point;
+      } else {
+        const len = dist(a,b) || 1;
+        const t = Math.max(0, Math.min(1, distPx/len));
+        np = lerpPt(a,b,t);
+      }
+      cl.points.splice(pi+1, 0, np);
+      cl.segCurve.splice(pi+1, 0, !!(cl.segCurve[pi] && curveSplit));
+      cl.segControl.splice(pi+1, 0, curveSplit ? curveSplit.rightCtrl : null);
+      if(cl.segCurve[pi] && curveSplit) cl.segControl[pi] = curveSplit.leftCtrl;
+      state.selectedCutlinePointIndex = pi+1;
+    } else {
+      if(pi<=0) return;
+      const a = cl.points[pi-1], b = cl.points[pi];
+      let np, curveSplit;
+      if(cl.segCurve[pi-1]){
+        const ctrl = cl.segControl[pi-1] || defaultControl(a,b);
+        const t = curveParamForDistance(a, ctrl, b, distPx, true);
+        curveSplit = deCasteljauSplit(a, ctrl, b, t);
+        np = curveSplit.point;
+      } else {
+        const len = dist(a,b) || 1;
+        const t = Math.max(0, Math.min(1, distPx/len));
+        np = lerpPt(b,a,t);
+      }
+      cl.points.splice(pi, 0, np);
+      cl.segCurve.splice(pi, 0, !!(cl.segCurve[pi-1] && curveSplit));
+      cl.segControl.splice(pi, 0, curveSplit ? curveSplit.rightCtrl : null);
+      if(cl.segCurve[pi-1] && curveSplit) cl.segControl[pi-1] = curveSplit.leftCtrl;
+      // pi itself shifted up by one; leave selection on the newly inserted point
+    }
+  }
+  function deleteCutlinePoint(cl, pi){
+    const n = cl.points.length;
+    if(n<=2) return; // use "Delete this cut line" to remove the whole line instead
+    if(pi===0){
+      cl.points = cl.points.slice(1);
+      cl.segCurve = cl.segCurve.slice(1);
+      cl.segControl = cl.segControl.slice(1);
+    } else if(pi===n-1){
+      cl.points = cl.points.slice(0, n-1);
+      cl.segCurve = cl.segCurve.slice(0, n-2);
+      cl.segControl = cl.segControl.slice(0, n-2);
+    } else {
+      // an interior point's two adjacent segments merge into one straight segment, same
+      // straight-line fallback the main shape uses when it can't preserve a curve through a
+      // point that's being removed.
+      cl.points.splice(pi,1);
+      cl.segCurve = cl.segCurve.slice(0,pi-1).concat([false]).concat(cl.segCurve.slice(pi+1));
+      cl.segControl = cl.segControl.slice(0,pi-1).concat([null]).concat(cl.segControl.slice(pi+1));
+    }
+    state.selectedCutlinePointIndex = null;
+  }
+  function deletePointAt(shape, index){
+    if(shape.points.length<=2){ state.shapes = state.shapes.filter(s=>s.id!==shape.id); state.selectedShapeId=null; state.selectedPointIndex=null; return; }
+    const n = shape.points.length;
+    const rot = (arr, offset)=> arr.slice(offset).concat(arr.slice(0, offset));
+
+    if(shape.closed){
+      // Rotate every array so the deleted point lands at the very end, merge its two adjacent
+      // edges into one new straight edge, then drop the trailing point/edge. This keeps every
+      // other edge's curve/control/seam data attached to the correct pair of points.
+      const off = (index+1)%n;
+      const rp = rot(shape.points, off), rpg = rot(shape.pointGrades, off);
+      ensureGradePointExcluded(shape);
+      const rpgx = rot(shape.pointGradeExcluded, off);
+      const rcs = shape.cornerStyles ? rot(shape.cornerStyles, off) : null;
+      const rsc = rot(shape.segCurve, off), rsco = rot(shape.segControl, off), res = rot(shape.edgeSeam, off);
+      shape.points = rp.slice(0, n-1);
+      shape.pointGrades = rpg.slice(0, n-1);
+      shape.pointGradeExcluded = rpgx.slice(0, n-1);
+      if(rcs) shape.cornerStyles = rcs.slice(0, n-1);
+      shape.segCurve = rsc.slice(0, n-2).concat([false]);
+      shape.segControl = rsco.slice(0, n-2).concat([null]);
+      shape.edgeSeam = res.slice(0, n-2).concat([null]);
+    } else if(index===0){
+      shape.points = shape.points.slice(1);
+      shape.pointGrades = shape.pointGrades.slice(1);
+      ensureGradePointExcluded(shape);
+      shape.pointGradeExcluded = shape.pointGradeExcluded.slice(1);
+      if(shape.cornerStyles) shape.cornerStyles = shape.cornerStyles.slice(1);
+      shape.segCurve = shape.segCurve.slice(1);
+      shape.segControl = shape.segControl.slice(1);
+      shape.edgeSeam = shape.edgeSeam.slice(1);
+    } else if(index===n-1){
+      shape.points = shape.points.slice(0, n-1);
+      shape.pointGrades = shape.pointGrades.slice(0, n-1);
+      ensureGradePointExcluded(shape);
+      shape.pointGradeExcluded = shape.pointGradeExcluded.slice(0, n-1);
+      if(shape.cornerStyles) shape.cornerStyles = shape.cornerStyles.slice(0, n-1);
+      shape.segCurve = shape.segCurve.slice(0, n-2);
+      shape.segControl = shape.segControl.slice(0, n-2);
+      shape.edgeSeam = shape.edgeSeam.slice(0, n-2);
+    } else {
+      shape.points.splice(index,1);
+      shape.pointGrades.splice(index,1);
+      ensureGradePointExcluded(shape);
+      shape.pointGradeExcluded.splice(index,1);
+      if(shape.cornerStyles) shape.cornerStyles.splice(index,1);
+      shape.segCurve = shape.segCurve.slice(0,index-1).concat([false]).concat(shape.segCurve.slice(index+1));
+      shape.segControl = shape.segControl.slice(0,index-1).concat([null]).concat(shape.segControl.slice(index+1));
+      shape.edgeSeam = shape.edgeSeam.slice(0,index-1).concat([null]).concat(shape.edgeSeam.slice(index+1));
+    }
+    state.selectedPointIndex = null;
+  }
+  function filletCorner(shape, idx, radiusCm){
+    const n = shape.points.length;
+    const prevIdx = shape.closed ? (idx-1+n)%n : idx-1;
+    const nextIdx = shape.closed ? (idx+1)%n : idx+1;
+    if(prevIdx<0 || nextIdx>=n || prevIdx===nextIdx) return false;
+    const P = {...shape.points[idx]}, prevP = shape.points[prevIdx], nextP = shape.points[nextIdx];
+    const d1 = dist(P,prevP), d2 = dist(P,nextP);
+    let len = cmToPx(radiusCm);
+    len = Math.min(len, d1*0.45, d2*0.45);
+    if(len<1) return false;
+    const t1 = {x:P.x+(prevP.x-P.x)/d1*len, y:P.y+(prevP.y-P.y)/d1*len};
+    const t2 = {x:P.x+(nextP.x-P.x)/d2*len, y:P.y+(nextP.y-P.y)/d2*len};
+    shape.points.splice(idx, 1, t1, t2);
+    shape.segCurve.splice(idx, 0, true);
+    shape.segControl.splice(idx, 0, P);
+    shape.edgeSeam.splice(idx, 0, null);
+    shape.pointGrades.splice(idx, 1, emptyPointGrade(), emptyPointGrade());
+    if(shape.cornerStyles) shape.cornerStyles.splice(idx, 1, 'miter', 'miter');
+    return true;
+  }
+
+  function pathDirection(shape, idx){
+    const n = shape.points.length;
+    const cur = shape.points[idx];
+    const prev = shape.closed ? shape.points[(idx-1+n)%n] : (idx>0 ? shape.points[idx-1] : null);
+    const next = shape.closed ? shape.points[(idx+1)%n] : (idx<n-1 ? shape.points[idx+1] : null);
+    let dx=0, dy=1;
+    if(next){ dx = next.x-cur.x; dy = next.y-cur.y; }
+    else if(prev){ dx = cur.x-prev.x; dy = cur.y-prev.y; }
+    const len = Math.hypot(dx,dy) || 1;
+    return {x: dx/len, y: dy/len};
+  }
+  function pathDirectionRef(shape, idx, ref){
+    const n = shape.points.length;
+    const cur = shape.points[idx];
+    const prev = shape.closed ? shape.points[(idx-1+n)%n] : (idx>0 ? shape.points[idx-1] : null);
+    const next = shape.closed ? shape.points[(idx+1)%n] : (idx<n-1 ? shape.points[idx+1] : null);
+    const target = ref==='prev' ? (prev||next) : (next||prev);
+    if(!target) return {x:0,y:1};
+    const dx=target.x-cur.x, dy=target.y-cur.y;
+    const len = Math.hypot(dx,dy) || 1;
+    return {x:dx/len, y:dy/len};
+  }
+
+  function lerpPt(p,q,t){ return {x:p.x+(q.x-p.x)*t, y:p.y+(q.y-p.y)*t}; }
+
+  // Splits a curved edge (quadratic or cubic) at parameter t using De Casteljau's algorithm.
+  // Returns the point on the curve at t, plus the control point(s) for the two resulting sub-curves —
+  // together they retrace the original curve exactly, so inserting a point this way never changes the outline.
+  function deCasteljauSplit(a, ctrl, b, t){
+    if(Array.isArray(ctrl)){
+      const p0=a, p1=ctrl[0], p2=ctrl[1], p3=b;
+      const q0=lerpPt(p0,p1,t), q1=lerpPt(p1,p2,t), q2=lerpPt(p2,p3,t);
+      const r0=lerpPt(q0,q1,t), r1=lerpPt(q1,q2,t);
+      const s=lerpPt(r0,r1,t);
+      return {point:s, leftCtrl:[q0,r0], rightCtrl:[r1,q2]};
+    } else {
+      const p0=a, p1=ctrl, p2=b;
+      const q0=lerpPt(p0,p1,t), q1=lerpPt(p1,p2,t);
+      const r=lerpPt(q0,q1,t);
+      return {point:r, leftCtrl:q0, rightCtrl:q1};
+    }
+  }
+
+  /** Exact sub-curve on [t0,t1] with controls so the trace follows the source edge. */
+  function traceBezierSubspan(a, ctrl, b, t0, t1){
+    if(t0 > t1){ const tmp=t0; t0=t1; t1=tmp; }
+    if(t1 - t0 < 1e-9) return null;
+    let start = a, end = b, c = ctrl;
+    let u0 = t0, u1 = t1;
+    if(u0 > 1e-9){
+      const s0 = deCasteljauSplit(start, c, end, u0);
+      start = s0.point;
+      c = Array.isArray(c) ? [s0.rightCtrl[0], s0.rightCtrl[1]] : s0.rightCtrl;
+      u1 = (u1 - u0) / (1 - u0);
+      u0 = 0;
+    }
+    if(u1 < 1 - 1e-9){
+      const s1 = deCasteljauSplit(start, c, end, u1);
+      end = s1.point;
+      c = Array.isArray(c) ? [s1.leftCtrl[0], s1.leftCtrl[1]] : s1.leftCtrl;
+    }
+    return {p0:start, p1:end, ctrl:c};
+  }
+
+  // Finds the curve parameter t whose arc-length distance from one end matches distPx, by sampling
+  // the curve. fromEnd=false measures forward from a (t=0); fromEnd=true measures backward from b (t=1).
+  function curveParamForDistance(a, ctrl, b, distPx, fromEnd){
+    const SAMPLES = 64;
+    const pts = [a];
+    for(let i=1;i<=SAMPLES;i++){
+      const t = i/SAMPLES;
+      pts.push(deCasteljauSplit(a,ctrl,b,t).point);
+    }
+    const order = fromEnd ? pts.slice().reverse() : pts;
+    let acc = 0;
+    for(let i=1;i<order.length;i++){
+      const seg = dist(order[i-1], order[i]);
+      if(acc+seg >= distPx){
+        const local = seg>0 ? (distPx-acc)/seg : 0;
+        const idx = i-1+local;
+        const tRaw = idx/SAMPLES;
+        return fromEnd ? 1-tRaw : tRaw;
+      }
+      acc += seg;
+    }
+    return fromEnd ? 0 : 1; // distance overshoots the whole curve — clamp to the far end
+  }
+
+  function snapToGrid1D(v){
+    const gridPx = cmToPx(0.5);
+    return Math.round(v/gridPx)*gridPx;
+  }
+  function snapToGrid(p){
+    // snaps to nearest 0.5 of the current display unit
+    return {x: snapToGrid1D(p.x), y: snapToGrid1D(p.y)};
+  }
+  const GUIDE_SNAP = 10; // px — how close a point has to get to a guide line before it sticks
+  // Pulls a point onto the nearest vertical guide (x) and nearest horizontal guide (y) independently,
+  // if either is within GUIDE_SNAP px. Records which guides caught it in state.activeSnapGuideIds so
+  // the caught guide(s) can be highlighted on canvas.
+  function snapToGuides(p){
+    let x=p.x, y=p.y, bestV=GUIDE_SNAP, bestH=GUIDE_SNAP, vId=null, hId=null;
+    state.guides.forEach(g=>{
+      if(g.type==='v'){ const d=Math.abs(p.x-g.pos); if(d<bestV){ bestV=d; x=g.pos; vId=g.id; } }
+      else { const d=Math.abs(p.y-g.pos); if(d<bestH){ bestH=d; y=g.pos; hId=g.id; } }
+    });
+    state.activeSnapGuideIds = [vId,hId].filter(id=>id!==null);
+    return {x,y};
+  }
+  function angleSnapPoint(shape, idx, p){
+    const n = shape.points.length;
+    const refIdx = shape.closed ? (idx-1+n)%n : (idx>0 ? idx-1 : (idx<n-1 ? idx+1 : null));
+    if(refIdx===null || refIdx===idx) return p;
+    const ref = shape.points[refIdx];
+    const dx=p.x-ref.x, dy=p.y-ref.y;
+    const d = Math.hypot(dx,dy);
+    if(d<1) return p;
+    const step = Math.PI/12; // 15 degree increments
+    const ang = Math.round(Math.atan2(dy,dx)/step)*step;
+    return {x: ref.x+Math.cos(ang)*d, y: ref.y+Math.sin(ang)*d};
+  }
+
+  function rigidAlignTransform(srcA, srcB, dstA, dstB){
+    const srcVec = {x:srcB.x-srcA.x, y:srcB.y-srcA.y};
+    const dstVec = {x:dstB.x-dstA.x, y:dstB.y-dstA.y};
+    const srcLen = Math.hypot(srcVec.x,srcVec.y)||1;
+    const dstLen = Math.hypot(dstVec.x,dstVec.y)||1;
+    const scale = dstLen/srcLen;
+    const rot = Math.atan2(dstVec.y,dstVec.x) - Math.atan2(srcVec.y,srcVec.x);
+    const cos=Math.cos(rot), sin=Math.sin(rot);
+    return (p)=>{
+      const dx=(p.x-srcA.x)*scale, dy=(p.y-srcA.y)*scale;
+      return {x: dstA.x + dx*cos - dy*sin, y: dstA.y + dx*sin + dy*cos};
+    };
+  }
+  /** Rotate + translate only — keeps each piece’s true size when join edges differ in length. */
+  function rigidAlignTransformNoScale(srcA, srcB, dstA, dstB){
+    const srcVec = {x:srcB.x-srcA.x, y:srcB.y-srcA.y};
+    const dstVec = {x:dstB.x-dstA.x, y:dstB.y-dstA.y};
+    const rot = Math.atan2(dstVec.y,dstVec.x) - Math.atan2(srcVec.y,srcVec.x);
+    const cos=Math.cos(rot), sin=Math.sin(rot);
+    return (p)=>{
+      const dx = p.x - srcA.x, dy = p.y - srcA.y;
+      const rx = dx*cos - dy*sin, ry = dx*sin + dy*cos;
+      return {x: dstA.x + rx, y: dstA.y + ry};
+    };
+  }
+  function pickMergeAlignTransform(Pb1, Pb2, Pa1, Pa2){
+    const lenA = Math.hypot(Pa2.x - Pa1.x, Pa2.y - Pa1.y);
+    const lenB = Math.hypot(Pb2.x - Pb1.x, Pb2.y - Pb1.y);
+    if(Math.abs(lenA - lenB) <= cmToPxAbs(0.08)) return rigidAlignTransform(Pb1, Pb2, Pa1, Pa2);
+    return rigidAlignTransformNoScale(Pb1, Pb2, Pa1, Pa2);
+  }
+  function polygonCentroid(pts){
+    if(!pts.length) return {x:0,y:0};
+    let x=0,y=0;
+    for(const p of pts){ x+=p.x; y+=p.y; }
+    return {x:x/pts.length, y:y/pts.length};
+  }
+  function lineSide(P, A, B){
+    return (B.x-A.x)*(P.y-A.y) - (B.y-A.y)*(P.x-A.x);
+  }
+  function reflectAcrossLinePoint(p, A, B){
+    const dx=B.x-A.x, dy=B.y-A.y;
+    const len2=dx*dx+dy*dy||1;
+    const t=((p.x-A.x)*dx+(p.y-A.y)*dy)/len2;
+    const qx=A.x+t*dx, qy=A.y+t*dy;
+    return {x:2*qx-p.x, y:2*qy-p.y};
+  }
+  /** True when 1st→2nd click runs opposite ways along each piece’s shared edge (criss-cross / flip merge). */
+  function mergeEdgeClickOpposite(A, a0, a1, B, b0, b1){
+    const nA=A.points.length, nB=B.points.length;
+    return ((a0+1)%nA===a1) !== ((b0+1)%nB===b1);
+  }
+  /** After rigid edge match, mirror B across the seam if its body would overlap A instead of sitting beside it. */
+  function mergeAlignWithOutwardPlacement(baseAlign, Pa1, Pa2, Apts, Bpts){
+    let alignPt = baseAlign;
+    const cA = polygonCentroid(Apts);
+    const cB = polygonCentroid(Bpts.map(alignPt));
+    if(lineSide(cA, Pa1, Pa2) * lineSide(cB, Pa1, Pa2) > 0){
+      const prev = alignPt;
+      alignPt = (p)=> reflectAcrossLinePoint(prev(p), Pa1, Pa2);
+    }
+    return alignPt;
+  }
+  /** When join edges differ in length: first corners coincide; walk the rest of A’s edge to its 2nd corner, then B. */
+  function buildUnmatchedMergePoints(pathA_pts, pathB_pts, Pa1, Pa2, T_b1){
+    const out = pathA_pts.slice();
+    const eps = cmToPxAbs(0.05);
+    if(dist(T_b1, Pa1) > eps) out.push({x:T_b1.x, y:T_b1.y});
+    if(dist(Pa2, T_b1) > eps && dist(Pa2, Pa1) > eps) out.push({x:Pa2.x, y:Pa2.y});
+    return out.concat(pathB_pts.slice(1, pathB_pts.length - 1));
+  }
+  function rigidAlign(points, srcA, srcB, dstA, dstB){
+    return points.map(rigidAlignTransform(srcA, srcB, dstA, dstB));
+  }
+  function adjacentEdgeIndex(shape, i1, i2){
+    const n = shape.points.length;
+    if((i1+1)%n===i2) return i1;
+    if((i2+1)%n===i1) return i2;
+    return null;
+  }
+  /** Long boundary walk between two adjacent corners (skips the short shared edge). */
+  function longBoundaryPathIndices(shape, fromIdx, toIdx){
+    const n = shape.points.length;
+    const fwd = []; let k = fromIdx;
+    for(let i=0;i<=n;i++){ fwd.push(k); if(k===toIdx) break; k=(k+1)%n; }
+    const bwd = []; k = fromIdx;
+    for(let i=0;i<=n;i++){ bwd.push(k); if(k===toIdx) break; k=(k-1+n)%n; }
+    return fwd.length > bwd.length ? fwd : bwd;
+  }
+  function cloneSegControl(c){
+    if(!c) return null;
+    return Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c};
+  }
+  function extractMergePathData(shape, indices, pointMap){
+    pointMap = pointMap || (p=>({...p}));
+    const vtx = indices.map(i=> pointMap(shape.points[i]));
+    const n = indices.length;
+    const segCurve = [], segControl = [], edgeSeam = [];
+    const pointGrades = indices.map(i=> shape.pointGrades[i].map(g=>({...g})));
+    const cornerStyles = indices.map(i=> shape.cornerStyles[i]);
+    for(let j=0;j<n-1;j++){
+      const ei = adjacentEdgeIndex(shape, indices[j], indices[j+1]);
+      if(ei===null) continue;
+      segCurve.push(!!shape.segCurve[ei]);
+      const c = shape.segControl[ei];
+      if(!c) segControl.push(null);
+      else if(Array.isArray(c)){
+        segControl.push([pointMap(c[0]), pointMap(c[1])]);
+      } else segControl.push(pointMap(c));
+      edgeSeam.push(shape.edgeSeam[ei]);
+    }
+    return {points:vtx, segCurve, segControl, edgeSeam, pointGrades, cornerStyles};
+  }
+  function signedArea(pts){
+    let a=0, n=pts.length;
+    for(let i=0;i<n;i++){ const p=pts[i], q=pts[(i+1)%n]; a += p.x*q.y - q.x*p.y; }
+    return a/2;
+  }
+  // Returns a reversed-winding copy of a shape's point/edge/vertex data (points, segCurve, segControl,
+  // edgeSeam, pointGrades, cornerStyles), correctly remapping edge-indexed arrays to the new order.
+  // Needed because reflecting a piece (e.g. a mirrored copy) flips its winding direction, and merging
+  // two pieces only closes up properly when both have the same winding sense.
+  function reversedShapeData(shape){
+    const n = shape.points.length;
+    const points = shape.points.slice().reverse();
+    const remapEdge = (arr)=>{
+      const out = new Array(n);
+      for(let j=0;j<n-1;j++) out[j] = arr[n-2-j];
+      out[n-1] = arr[n-1];
+      return out;
+    };
+    const segCurve = remapEdge(shape.segCurve);
+    const segControl = remapEdge(shape.segControl).map(c=> Array.isArray(c) ? [c[1],c[0]] : c);
+    const edgeSeam = remapEdge(shape.edgeSeam);
+    const pointGrades = shape.pointGrades.slice().reverse();
+    const cornerStyles = shape.cornerStyles.slice().reverse();
+    return {points, segCurve, segControl, edgeSeam, pointGrades, cornerStyles};
+  }
+  function flipShapeAxis(shape, axis){
+    if(!shape) return;
+    const bb = getBBox(shape.points);
+    const fx = p => axis==='h' ? {x: 2*(bb.x+bb.w/2)-p.x, y:p.y} : {x:p.x, y: 2*(bb.y+bb.h/2)-p.y};
+    shape.points = shape.points.map(fx);
+    shape.grainline = shape.grainline ? {a: fx(shape.grainline.a), b: fx(shape.grainline.b)} : null;
+    shape.segControl = shape.segControl.map(c=>{
+      if(!c) return null;
+      return Array.isArray(c) ? [fx(c[0]),fx(c[1])] : fx(c);
+    });
+    if(shape.internalLines) shape.internalLines.forEach(l=>{
+      l.points = l.points.map(fx);
+      if(l.segControl) l.segControl = l.segControl.map(c=>{
+        if(!c) return null;
+        return Array.isArray(c) ? [fx(c[0]),fx(c[1])] : fx(c);
+      });
+    });
+    const n = shape.points.length, sc = segCount(shape);
+    const oldSegCurve=shape.segCurve, oldSegControl=shape.segControl, oldEdgeSeam=shape.edgeSeam, oldPointGrades=shape.pointGrades;
+    shape.points.reverse();
+    shape.pointGrades = oldPointGrades.slice().reverse();
+    if(shape.cornerStyles) shape.cornerStyles = shape.cornerStyles.slice().reverse();
+    if(shape.closed){
+      const remap = (arr)=>{ const out=new Array(sc); for(let k=0;k<sc;k++) out[k]=arr[((n-2-k)%n+n)%n]; return out; };
+      shape.segCurve = remap(oldSegCurve);
+      shape.segControl = remap(oldSegControl).map(c=> Array.isArray(c) ? [c[1],c[0]] : c);
+      shape.edgeSeam = remap(oldEdgeSeam);
+    } else {
+      shape.segCurve = oldSegCurve.slice(0,sc).reverse();
+      shape.segControl = oldSegControl.slice(0,sc).reverse().map(c=> Array.isArray(c) ? [c[1],c[0]] : c);
+      shape.edgeSeam = oldEdgeSeam.slice(0,sc).reverse();
+    }
+  }
+  function duplicateSelectedShape(){
+    const shape = shapeById(state.selectedShapeId);
+    if(!shape) return;
+    const clone = JSON.parse(JSON.stringify(shape));
+    clone.id = uid();
+    clone.label = shape.label+' copy';
+    const offset = cmToPx(2);
+    clone.points = clone.points.map(p=>({x:p.x+offset,y:p.y+offset}));
+    clone.grainline = clone.grainline ? {a:{x:clone.grainline.a.x+offset,y:clone.grainline.a.y+offset}, b:{x:clone.grainline.b.x+offset,y:clone.grainline.b.y+offset}} : null;
+    clone.segControl = clone.segControl.map(c=>{
+      if(!c) return null;
+      return Array.isArray(c) ? [{x:c[0].x+offset,y:c[0].y+offset},{x:c[1].x+offset,y:c[1].y+offset}] : {x:c.x+offset,y:c.y+offset};
+    });
+    if(clone.internalLines) clone.internalLines.forEach(l=>{
+      l.points = l.points.map(p=>({x:p.x+offset,y:p.y+offset}));
+      if(l.segControl) l.segControl = l.segControl.map(c=>{
+        if(!c) return null;
+        return Array.isArray(c) ? [{x:c[0].x+offset,y:c[0].y+offset},{x:c[1].x+offset,y:c[1].y+offset}] : {x:c.x+offset,y:c.y+offset};
+      });
+    });
+    delete clone.mirrorOf;
+    state.shapes.push(clone);
+    state.selectedShapeId = clone.id;
+    render();
+  }
+  function clearCanvasSelection(){
+    state.selectedShapeId = null;
+    state.selectedPointIndex = null;
+    state.selectedGuideId = null;
+    state.selectedEdge = null;
+    state.selectedCorner = null;
+    state.selectedCutline = null;
+    state.multiSelect = [];
+    render();
+  }
+  function reverseSelectedPieceWinding(){
+    const shape = shapeById(state.selectedShapeId);
+    if(!shape || !shape.closed) return;
+    const rev = reversedShapeData(shape);
+    shape.points = rev.points;
+    shape.segCurve = rev.segCurve;
+    shape.segControl = rev.segControl;
+    shape.edgeSeam = rev.edgeSeam;
+    shape.pointGrades = rev.pointGrades;
+    shape.cornerStyles = rev.cornerStyles;
+    render();
+  }
+  function modifyRibbonStub(label){
+    const el = document.getElementById('statSel');
+    if(el) el.textContent = label+' (coming soon)';
+  }
+
+  function edgeEndpoints(shape, idx){
+    const n=shape.points.length;
+    return [shape.points[idx], shape.points[(idx+1)%n]];
+  }
+  function defaultControl(a,b){
+    const mx=(a.x+b.x)/2, my=(a.y+b.y)/2;
+    const dx=b.x-a.x, dy=b.y-a.y; const len=Math.hypot(dx,dy)||1;
+    const nx=-dy/len, ny=dx/len;
+    const bow = len*0.22;
+    return {x:mx+nx*bow, y:my+ny*bow};
+  }
+  /** Quadratic control on the chord — curve stays visually straight until the handle is moved. */
+  function straightQuadraticControl(a,b){
+    return {x:(a.x+b.x)/2, y:(a.y+b.y)/2};
+  }
+  /** Cubic handles at 1/3 and 2/3 along the edge — straight line until the user drags handles. */
+  function straightCubicControls(a,b){
+    return [
+      {x:a.x+(b.x-a.x)/3, y:a.y+(b.y-a.y)/3},
+      {x:a.x+2*(b.x-a.x)/3, y:a.y+2*(b.y-a.y)/3}
+    ];
+  }
+  function ensureEdgeCubicControl(shape, edgeIdx){
+    const [ea,eb] = edgeEndpoints(shape, edgeIdx);
+    let ctrl = shape.segControl[edgeIdx];
+    if(!Array.isArray(ctrl)){
+      const q = (ctrl && typeof ctrl.x==='number') ? ctrl : straightQuadraticControl(ea,eb);
+      ctrl = [
+        {x: ea.x+2/3*(q.x-ea.x), y: ea.y+2/3*(q.y-ea.y)},
+        {x: eb.x+2/3*(q.x-eb.x), y: eb.y+2/3*(q.y-eb.y)}
+      ];
+      shape.segControl[edgeIdx] = ctrl;
+    }
+    return ctrl;
+  }
+  function applyCurveHandleRelativeAngle(shape, edgeIdx, handleIdx, angleDeg){
+    const [ea,eb] = edgeEndpoints(shape, edgeIdx);
+    const ctrl = ensureEdgeCubicControl(shape, edgeIdx);
+    const anchor = handleIdx===0 ? ea : eb;
+    const current = ctrl[handleIdx];
+    const edgeLen = dist(ea,eb) || 1;
+    let distance = dist(anchor, current);
+    if(!distance || distance < 0.5) distance = edgeLen/3;
+    const baseDeg = curveHandleNearbyEdgeAngleDeg(shape, edgeIdx, handleIdx);
+    ctrl[handleIdx] = pointAtAngle(anchor, distance, baseDeg + angleDeg);
+  }
+  /** UI labels 90°/270° were swapped vs user expectation for perpendicular — map before applying. */
+  function curveHandleRelativeAngleFromButton(labelDeg){
+    if(labelDeg === 90) return 270;
+    if(labelDeg === 270) return 90;
+    return labelDeg;
+  }
+  function applyBothCurveHandleRelativeAngles(shape, edgeIdx, angleDeg){
+    const rel = curveHandleRelativeAngleFromButton(angleDeg);
+    applyCurveHandleRelativeAngle(shape, edgeIdx, 0, rel);
+    applyCurveHandleRelativeAngle(shape, edgeIdx, 1, rel);
+  }
+  /** Relative angle shown in the panel (matches 0/90/180/270 button labels). */
+  function curveHandleRelativeUiAngle(shape, edgeIdx, handleIdx){
+    const [ea,eb] = edgeEndpoints(shape, edgeIdx);
+    const ctrl = ensureEdgeCubicControl(shape, edgeIdx);
+    const anchor = handleIdx===0 ? ea : eb;
+    const h = ctrl[handleIdx];
+    if(dist(anchor, h) < 0.5) return 0;
+    const baseDeg = curveHandleNearbyEdgeAngleDeg(shape, edgeIdx, handleIdx);
+    let rel = unitVectorToAngleDeg(h.x - anchor.x, h.y - anchor.y) - baseDeg;
+    while(rel < -180) rel += 360;
+    while(rel > 180) rel -= 360;
+    const r = Math.round(rel * 10) / 10;
+    if(Math.abs(r - 270) < 0.05 || Math.abs(r + 90) < 0.05) return 90;
+    if(Math.abs(r - 90) < 0.05 || Math.abs(r + 270) < 0.05) return 270;
+    return r;
+  }
+  function applyCurveHandleRelativeUiAngle(shape, edgeIdx, handleIdx, uiAngleDeg){
+    applyCurveHandleRelativeAngle(shape, edgeIdx, handleIdx, curveHandleRelativeAngleFromButton(Number(uiAngleDeg) || 0));
+  }
+  function handleAngleMatchesPreset(uiAngleDeg, presetDeg){
+    let a = Number(uiAngleDeg) || 0;
+    while(a <= -180) a += 360;
+    while(a > 180) a -= 360;
+    const presets = {0:[0], 90:[90,-270], 180:[180,-180], 270:[270,-90]};
+    const aliases = presets[presetDeg];
+    if(!aliases) return false;
+    return aliases.some(v=> Math.abs(a - v) < 0.06);
+  }
+
+  function offsetEdge(a,b,distPx){
+    const dx=b.x-a.x, dy=b.y-a.y; const len=Math.hypot(dx,dy)||1;
+    let nx=dy/len, ny=-dx/len;
+    return [{x:a.x+nx*distPx, y:a.y+ny*distPx}, {x:b.x+nx*distPx, y:b.y+ny*distPx}];
+  }
+  function bezierPoint(a,b,ctrl,t){
+    const mt=1-t;
+    if(Array.isArray(ctrl)){
+      const c1=ctrl[0], c2=ctrl[1];
+      return {
+        x: mt*mt*mt*a.x + 3*mt*mt*t*c1.x + 3*mt*t*t*c2.x + t*t*t*b.x,
+        y: mt*mt*mt*a.y + 3*mt*mt*t*c1.y + 3*mt*t*t*c2.y + t*t*t*b.y
+      };
+    }
+    return { x: mt*mt*a.x + 2*mt*t*ctrl.x + t*t*b.x, y: mt*mt*a.y + 2*mt*t*ctrl.y + t*t*b.y };
+  }
+  function bezierDerivative(a,b,ctrl,t){
+    const mt=1-t;
+    if(Array.isArray(ctrl)){
+      const c1=ctrl[0], c2=ctrl[1];
+      return {
+        x: 3*mt*mt*(c1.x-a.x) + 6*mt*t*(c2.x-c1.x) + 3*t*t*(b.x-c2.x),
+        y: 3*mt*mt*(c1.y-a.y) + 6*mt*t*(c2.y-c1.y) + 3*t*t*(b.y-c2.y)
+      };
+    }
+    return { x: 2*mt*(ctrl.x-a.x) + 2*t*(b.x-ctrl.x), y: 2*mt*(ctrl.y-a.y) + 2*t*(b.y-ctrl.y) };
+  }
+  // Offsets a curved edge by sampling it and pushing each sample out along its local normal —
+  // so the seam allowance traces the same curve as the piece, instead of a straight chord.
+  function offsetCurve(a,b,ctrl,distPx,steps){
+    const pts=[];
+    for(let k=0;k<=steps;k++){
+      const t=k/steps;
+      const p = bezierPoint(a,b,ctrl,t);
+      const d = bezierDerivative(a,b,ctrl,t);
+      const len = Math.hypot(d.x,d.y)||1;
+      const nx = d.y/len, ny = -d.x/len;
+      pts.push({x:p.x+nx*distPx, y:p.y+ny*distPx});
+    }
+    return pts;
+  }
+  // True length along an edge (sampled for curves) rather than the straight chord between its endpoints.
+  function edgeArcLengthPx(shape, idx, steps=24){
+    const [a,b] = edgeEndpoints(shape, idx);
+    if(!shape.segCurve[idx]) return dist(a,b);
+    const ctrl = shape.segControl[idx]||defaultControl(a,b);
+    let len=0, prev=a;
+    for(let k=1;k<=steps;k++){ const p=bezierPoint(a,b,ctrl,k/steps); len+=dist(prev,p); prev=p; }
+    return len;
+  }
+  // Graded outline uses the same control-point shift as the nested grade preview on canvas.
+  function gradedEdgeEndpointsAndControl(shape, idx, sizeIndex){
+    const pts = gradedPoints(shape, sizeIndex);
+    const n = pts.length;
+    const a = pts[idx];
+    const b = pts[(idx+1)%n];
+    if(!shape.segCurve[idx]) return {a, b, ctrl: null};
+    const ctrl0 = shape.segControl[idx];
+    if(Array.isArray(ctrl0)){
+      return {
+        a, b,
+        ctrl: [
+          {x: ctrl0[0].x+(a.x-shape.points[idx].x), y: ctrl0[0].y+(a.y-shape.points[idx].y)},
+          {x: ctrl0[1].x+(b.x-shape.points[(idx+1)%n].x), y: ctrl0[1].y+(b.y-shape.points[(idx+1)%n].y)},
+        ],
+      };
+    }
+    const c = ctrl0 || defaultControl(shape.points[idx], shape.points[(idx+1)%n]);
+    return {a, b, ctrl: {x: c.x+(a.x-shape.points[idx].x), y: c.y+(a.y-shape.points[idx].y)}};
+  }
+  function gradedEdgeArcLengthPx(shape, idx, sizeIndex, steps=24){
+    const {a, b, ctrl} = gradedEdgeEndpointsAndControl(shape, idx, sizeIndex);
+    if(!shape.segCurve[idx]) return dist(a,b);
+    let len=0, prev=a;
+    for(let k=1;k<=steps;k++){ const p=bezierPoint(a,b,ctrl,k/steps); len+=dist(prev,p); prev=p; }
+    return len;
+  }
+  function segmentArcLengthPx(a, b, isCurve, ctrl, steps=24){
+    if(!isCurve) return dist(a,b);
+    const c = ctrl || defaultControl(a,b);
+    let len=0, prev=a;
+    for(let k=1;k<=steps;k++){ const p=bezierPoint(a,b,c,k/steps); len+=dist(prev,p); prev=p; }
+    return len;
+  }
+  function cutlinePolylineLengthPx(cline){
+    if(!cline || cline.points.length<2) return 0;
+    let total=0;
+    for(let si=0; si<cline.points.length-1; si++){
+      const a=cline.points[si], b=cline.points[si+1];
+      const curved=!!(cline.segCurve && cline.segCurve[si]);
+      const ctrl = cline.segControl && cline.segControl[si];
+      total+=segmentArcLengthPx(a,b,curved,ctrl);
+    }
+    return total;
+  }
+  function formatLengthInDisplayUnit(cm){
+    return cmToDisplayUnit(cm).toFixed(2)+' '+state.unit;
+  }
+  function edgeLengthResultBoxHTML(shape, idx, title){
+    const isCurve = shape.segCurve[idx];
+    let inner = '';
+    if(state.gradeSizes.length>1){
+      inner += '<div class="metric"><span class="k">'+(title||'Edge length')+'</span><span class="v" style="font-size:10px;color:var(--muted)">all sizes</span></div>';
+      state.gradeSizes.forEach((sz,si)=>{
+        const lenCm = pxToCm(gradedEdgeArcLengthPx(shape, idx, si));
+        const isBase = si===state.baseSizeIndex;
+        inner += '<div class="metric"><span class="k">'+sz.name+(isBase?' (base)':'')+'</span><span class="v">'+formatLengthInDisplayUnit(lenCm)+'</span></div>';
+      });
+      if(isCurve){
+        inner += '<div class="metric"><span class="k">Chord (straight)</span><span class="v" style="font-size:10px;color:var(--muted)">per size</span></div>';
+        state.gradeSizes.forEach((sz,si)=>{
+          const {a,b} = gradedEdgeEndpointsAndControl(shape, idx, si);
+          const isBase = si===state.baseSizeIndex;
+          inner += '<div class="metric"><span class="k">'+sz.name+(isBase?' (base)':'')+'</span><span class="v">'+formatLengthInDisplayUnit(pxToCm(dist(a,b)))+'</span></div>';
+        });
+      }
+    } else {
+      const alongCm = pxToCm(edgeArcLengthPx(shape, idx));
+      inner = '<div class="metric"><span class="k">'+(title||'Line length')+'</span><span class="v">'+formatLengthInDisplayUnit(alongCm)+'</span></div>';
+      if(isCurve){
+        const [a,b]=edgeEndpoints(shape,idx);
+        inner += '<div class="metric"><span class="k">Chord (straight)</span><span class="v">'+formatLengthInDisplayUnit(pxToCm(dist(a,b)))+'</span></div>';
+      }
+    }
+    return '<div class="result-box" style="margin-bottom:12px">'+inner+'</div>';
+  }
+  function gradeStepInputId(pIdx, opts, si, axis){
+    opts = opts || {};
+    if(opts.buttonIdx != null) return 'gs-b'+opts.buttonIdx+'-'+axis+'-'+si;
+    if(opts.cutline) return 'gs-cl'+opts.cutline.li+'-p'+opts.cutline.pi+'-'+axis+'-'+si;
+    return 'gs-c'+pIdx+'-'+axis+'-'+si;
+  }
+  function pointGradeArrayFromStepInput(el, shape){
+    if(!shape) return null;
+    const kind = el.getAttribute('data-grade-target') || 'corner';
+    let arr;
+    if(kind==='button'){
+      const bi = +el.getAttribute('data-grade-button');
+      if(!shape.buttonPoints || !shape.buttonPoints[bi]) return null;
+      ensureButtonPointGrades(shape.buttonPoints[bi]);
+      arr = shape.buttonPoints[bi].pointGrade;
+    } else if(kind==='cutline'){
+      const li = +el.getAttribute('data-grade-line'), pi = +el.getAttribute('data-grade-cpt');
+      const line = shape.internalLines && shape.internalLines[li];
+      if(!line || !line.points[pi]) return null;
+      ensureCutlinePointGrades(line);
+      arr = line.points[pi].pointGrade;
+    } else {
+      const pIdx = el.hasAttribute('data-pg-point') ? +el.getAttribute('data-pg-point') : state.selectedPointIndex;
+      if(pIdx===null || pIdx===undefined || !shape.pointGrades[pIdx]) return null;
+      arr = shape.pointGrades[pIdx];
+    }
+    return arr;
+  }
+  function applyPointGradeStepFromInput(el, axis){
+    const shape = shapeById(state.selectedShapeId);
+    if(!shape) return false;
+    const si = +(axis==='dx' ? el.getAttribute('data-pg-dx') : el.getAttribute('data-pg-dy'));
+    const kind = el.getAttribute('data-grade-target') || 'corner';
+    if(kind==='corner'){
+      const indices = gradeCornerEditIndices(shape).filter(i=> !isCornerGradeExcluded(shape, i));
+      if(!indices.length || si===state.baseSizeIndex) return false;
+      const val = parseFloat(el.value)||0;
+      applyGradeStepToCornerIndices(shape, indices, si, axis, val);
+      return true;
+    }
+    if(kind==='cutline'){
+      const li = +el.getAttribute('data-grade-line'), pi = +el.getAttribute('data-grade-cpt');
+      const line = shape.internalLines && shape.internalLines[li];
+      if(line && isCutlinePointGradeExcluded(line, pi)) return false;
+    } else if(kind==='button'){
+      const bi = +el.getAttribute('data-grade-button');
+      if(isButtonGradeExcluded(shape.buttonPoints && shape.buttonPoints[bi])) return false;
+    }
+    const arr = pointGradeArrayFromStepInput(el, shape);
+    if(!arr || si===state.baseSizeIndex) return false;
+    if(!arr[si]) arr[si] = {dx:0,dy:0};
+    if(axis==='dx') arr[si].dx = cmToPx(parseFloat(el.value)||0);
+    else arr[si].dy = -cmToPx(parseFloat(el.value)||0);
+    return true;
+  }
+  function bindPointGradeStepInput(el, axis){
+    el.addEventListener('input', ()=>{
+      if(!applyPointGradeStepFromInput(el, axis)) return;
+      renderPreserveFocus({skipHistory:true});
+    });
+    el.addEventListener('change', ()=>{
+      if(!applyPointGradeStepFromInput(el, axis)) return;
+      renderPreserveFocus();
+    });
+  }
+  function gradePointRuleTableHTML(shape, pIdx, opts){
+    opts = opts || {};
+    let pointGradeArr, targetAttrs = '';
+    if(opts.buttonIdx != null){
+      ensureButtonPointGrades(shape.buttonPoints[opts.buttonIdx]);
+      pointGradeArr = shape.buttonPoints[opts.buttonIdx].pointGrade;
+      targetAttrs = ' data-grade-target="button" data-grade-button="'+opts.buttonIdx+'"';
+    } else if(opts.cutline){
+      ensureCutlinePointGrades(shape.internalLines[opts.cutline.li]);
+      pointGradeArr = shape.internalLines[opts.cutline.li].points[opts.cutline.pi].pointGrade;
+      targetAttrs = ' data-grade-target="cutline" data-grade-line="'+opts.cutline.li+'" data-grade-cpt="'+opts.cutline.pi+'"';
+    } else {
+      pointGradeArr = shape.pointGrades[pIdx];
+      targetAttrs = ' data-grade-target="corner" data-pg-point="'+pIdx+'"';
+    }
+    const gradeExcluded = gradeEditIsExcluded(shape, {pIdx, buttonIdx: opts.buttonIdx, cutline: opts.cutline});
+    const withCopy = !opts || opts.withCopy !== false;
+    const cornerOnlyCopy = withCopy && !opts.buttonIdx && !opts.cutline;
+    const allChecked = cornerOnlyCopy && state.gradeSizes.length>0 && state.gradeSizes.every((sz,si)=>state.gradeSelectedSizes.includes(si));
+    let html = gradeExcludePanelHTML(shape, {
+      pIdx: opts.cutline || opts.buttonIdx != null ? null : pIdx,
+      cutline: opts.cutline,
+      buttonIdx: opts.buttonIdx,
+      inputId: opts.cutline ? 'gradeExcludeCut'+opts.cutline.li+'-'+opts.cutline.pi
+        : (opts.buttonIdx!=null ? 'gradeExcludeBtn'+opts.buttonIdx : 'gradeExcludeCorner'+(pIdx!=null?pIdx:''))
+    });
+    html += '<table class="grade-table"><thead><tr>';
+    if(cornerOnlyCopy) html += '<th><input type="checkbox" id="gradeSelectAll" '+(allChecked?'checked':'')+'></th>';
+    html += '<th>Size</th><th>Step X</th><th>Step Y</th><th>Total</th></tr></thead><tbody>';
+    state.gradeSizes.forEach((sz,si)=>{
+      const g = pointGradeArr[si] || {dx:0,dy:0};
+      const isBase = si===state.baseSizeIndex;
+      const total = cumulativeGrade(pointGradeArr, si, state.baseSizeIndex);
+      const checked = state.gradeSelectedSizes.includes(si);
+      html += '<tr style="'+(isBase?'opacity:.55':'')+'">';
+      if(cornerOnlyCopy) html += '<td><input type="checkbox" data-pg-sel="'+si+'" '+(checked?'checked':'')+'></td>';
+      html += '<td style="font-size:11px">'+sz.name+(isBase?' (base)':'')+'</td>'+
+        '<td><input type="number" step="0.1" id="'+gradeStepInputId(pIdx, opts, si, 'dx')+'" data-pg-dx="'+si+'"'+targetAttrs+' value="'+(isBase?0:pxToCm(g.dx).toFixed(2))+'" style="width:50px" '+(isBase||gradeExcluded?'disabled':'')+'></td>'+
+        '<td><input type="number" step="0.1" id="'+gradeStepInputId(pIdx, opts, si, 'dy')+'" data-pg-dy="'+si+'"'+targetAttrs+' value="'+(isBase?0:pxToCm(-g.dy).toFixed(2))+'" style="width:50px" '+(isBase||gradeExcluded?'disabled':'')+'></td>'+
+        '<td style="font-size:10px;color:var(--muted)">'+pxToCm(total.dx).toFixed(1)+', '+pxToCm(-total.dy).toFixed(1)+'</td></tr>';
+    });
+    html += '</tbody></table>';
+    if(cornerOnlyCopy){
+      html += '<div class="empty-hint">Step X/Y is the increment from the <b>neighbouring size</b> in the list (not from base). The Total column is cumulative from base. Nested outlines update as you type.</div>'+
+        '<div class="btn-row"><button class="btn" id="gradeCopyXY">Copy X &amp; Y ('+(state.gradeSelectedSizes.length||'none')+' selected)</button></div>'+
+        '<div class="empty-hint">Tick sizes above (or select all), Copy, click another point, then Paste.</div>'+
+        '<div class="btn-row"><button class="btn" id="gradePasteX" '+(state.gradeClipboard?'':'disabled')+'>Paste X</button>'+
+        '<button class="btn" id="gradePasteY" '+(state.gradeClipboard?'':'disabled')+'>Paste Y</button>'+
+        '<button class="btn primary" id="gradePasteXY" '+(state.gradeClipboard?'':'disabled')+'>Paste XY</button></div>'+
+        (state.gradeClipboard?'<div class="empty-hint">Clipboard holds '+Object.keys(state.gradeClipboard).length+' size(s).</div>':'')+
+        '<div class="divider"></div>'+
+        '<button class="btn" id="applyToAllPoints">Copy this rule to every corner on the piece</button>';
+    } else if(opts.buttonIdx != null){
+      html += '<div class="empty-hint">Same Step X/Y convention as corner grading. With all steps at <b>0</b>, this button follows the nearest <b>corner</b> grade and moves with the piece. Enter steps here only when this button needs a different offset than that corner.</div>'+
+        '<div class="empty-hint" style="margin-top:6px">Coloured X marks on the canvas show each size; a short spoke marks this button&apos;s offset when you add custom steps.</div>';
+    } else {
+      html += '<div class="empty-hint">Same Step X/Y convention as corner grading. While only <b>one</b> point on this cut line has grade steps, the <b>whole line</b> moves together in the preview (stays straight). Grade a second point on the line only if you need it to tilt between sizes.</div>'+
+        '<div class="empty-hint" style="margin-top:6px">Points with all steps at 0 follow the nearest <b>corner</b> grade. Coloured dashes on the canvas show each size; a short spoke marks this point&apos;s offset.</div>';
+    }
+    return html;
+  }
+  function gradeNotchRuleTableHTML(shape, notchIdx){
+    const nt = shape.notches[notchIdx];
+    if(!nt) return '';
+    ensureNotchDistGrades(nt);
+    const baseDistCm = pxToCm(arcLengthPxAtT(shape, nt.edgeIndex, nt.t));
+    let html = '<table class="grade-table"><thead><tr><th>Size</th><th>Adjust this size only</th><th>Distance from edge start</th></tr></thead><tbody>';
+    state.gradeSizes.forEach((sz,si)=>{
+      const g = nt.distGrade[si] || {dd:0};
+      const isBase = si===state.baseSizeIndex;
+      const alongCm = pxToCm(notchDistAlongEdgePx(shape, nt, si));
+      html += '<tr style="'+(isBase?'opacity:.55':'')+'">'+
+        '<td style="font-size:11px">'+sz.name+(isBase?' (base)':'')+'</td>'+
+        '<td><input type="number" step="0.1" id="gs-n'+notchIdx+'-dist-'+si+'" data-ng-dist="'+si+'" data-grade-notch="'+notchIdx+'" value="'+(isBase?0:pxToCm(g.dd).toFixed(2))+'" style="width:58px" '+(isBase?'disabled':'')+'></td>'+
+        '<td style="font-size:10px;color:var(--muted)">'+alongCm.toFixed(2)+' '+state.unit+'</td></tr>';
+    });
+    html += '</tbody></table>';
+    html += '<div class="empty-hint">Base/sample uses <b>Distance from edge start</b> in the notch form ('+baseDistCm.toFixed(2)+' '+state.unit+'). <b>Adjust this size only</b> moves the notch on <b>that dashed grade line only</b> — other sizes stay unchanged. Leave <b>0</b> to follow corner grading (same proportion along the edge).</div>';
+    return html;
+  }
+  function getGradeEditContext(shape){
+    if(!shape) return null;
+    if(state.selectedGradeButton != null && shape.buttonPoints && shape.buttonPoints[state.selectedGradeButton]){
+      ensureButtonPointGrades(shape.buttonPoints[state.selectedGradeButton]);
+      return {pointGrade: shape.buttonPoints[state.selectedGradeButton].pointGrade};
+    }
+    if(state.selectedGradeCutline && shape.internalLines){
+      const {li, pi} = state.selectedGradeCutline;
+      const line = shape.internalLines[li];
+      if(line && line.points[pi]){
+        ensureCutlinePointGrades(line);
+        return {pointGrade: line.points[pi].pointGrade};
+      }
+    }
+    if(state.selectedPointIndex != null && shape.pointGrades && shape.pointGrades[state.selectedPointIndex]){
+      const multi = gradeCornerEditIndices(shape);
+      return {
+        pointGrade: shape.pointGrades[state.selectedPointIndex],
+        pIdx: state.selectedPointIndex,
+        multiCornerIndices: multi.length > 1 ? multi : null
+      };
+    }
+    return null;
+  }
+  function clearGradeSubSelections(){
+    state.selectedGradeButton = null;
+    state.selectedGradeCutline = null;
+    state.selectedGradeNotch = null;
+  }
+  function clearGradeMultiCorners(){
+    state.gradeMultiCorners = [];
+  }
+  /** Corner indices that receive Step X/Y edits from the grade table. */
+  function gradeCornerEditIndices(shape){
+    if(!shape || state.selectedShapeId !== shape.id) return [];
+    if(state.gradeMultiCorners.length > 1) return state.gradeMultiCorners.slice();
+    if(state.selectedPointIndex != null) return [state.selectedPointIndex];
+    return [];
+  }
+  function collectGradeCornersInRect(shape, minX, maxX, minY, maxY){
+    if(!shape) return [];
+    const idxs = [];
+    shape.points.forEach((p,i)=>{
+      if(p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY) idxs.push(i);
+    });
+    return idxs;
+  }
+  function applyGradeStepToCornerIndices(shape, indices, si, axis, valueCm){
+    if(!shape || !indices.length || si===state.baseSizeIndex) return;
+    indices.forEach(pIdx=>{
+      if(isCornerGradeExcluded(shape, pIdx)) return;
+      if(!shape.pointGrades[pIdx]) return;
+      if(!shape.pointGrades[pIdx][si]) shape.pointGrades[pIdx][si] = {dx:0,dy:0};
+      if(axis==='dx') shape.pointGrades[pIdx][si].dx = cmToPx(valueCm);
+      else shape.pointGrades[pIdx][si].dy = -cmToPx(valueCm);
+    });
+  }
+  // Inverse of the above: given a target distance along the edge (in px, measured along the curve),
+  // find the bezier t that reaches it — so "distance from edge start" means the same thing on a
+  // curved edge as it does on a straight one, instead of being read off the straight chord.
+  function tFromArcLengthPx(shape, idx, targetPx, steps=48){
+    const [a,b] = edgeEndpoints(shape, idx);
+    if(!shape.segCurve[idx]){
+      const total = dist(a,b);
+      return total>0 ? Math.max(0,Math.min(1,targetPx/total)) : 0;
+    }
+    const ctrl = shape.segControl[idx]||defaultControl(a,b);
+    let prev=a, acc=0;
+    for(let k=1;k<=steps;k++){
+      const t=k/steps, p=bezierPoint(a,b,ctrl,t), segLen=dist(prev,p);
+      if(acc+segLen>=targetPx){ const frac = segLen>0 ? (targetPx-acc)/segLen : 0; return (k-1+frac)/steps; }
+      acc+=segLen; prev=p;
+    }
+    return 1;
+  }
+  function tFromArcLengthPxGraded(shape, idx, targetPx, sizeIndex, steps=48){
+    const {a,b,ctrl} = gradedEdgeEndpointsAndControl(shape, idx, sizeIndex);
+    if(!shape.segCurve[idx]){
+      const total = dist(a,b);
+      return total>0 ? Math.max(0,Math.min(1,targetPx/total)) : 0;
+    }
+    let prev=a, acc=0;
+    for(let k=1;k<=steps;k++){
+      const t=k/steps, p=bezierPoint(a,b,ctrl,t), segLen=dist(prev,p);
+      if(acc+segLen>=targetPx){ const frac = segLen>0 ? (targetPx-acc)/segLen : 0; return (k-1+frac)/steps; }
+      acc+=segLen; prev=p;
+    }
+    return 1;
+  }
+  function pointAtBoundaryDistanceGraded(shape, startEdgeIdx, distancePx, sizeIndex){
+    const sc = segCount(shape);
+    let remaining = Math.max(0, distancePx);
+    let edgeIdx = startEdgeIdx;
+    const maxSteps = shape.closed ? sc*3+2 : sc+1;
+    for(let step=0; step<maxSteps; step++){
+      const edgeLen = gradedEdgeArcLengthPx(shape, edgeIdx, sizeIndex);
+      if(remaining <= edgeLen + 0.01){
+        const t = edgeLen>0.0001 ? tFromArcLengthPxGraded(shape, edgeIdx, remaining, sizeIndex) : 0;
+        return {edgeIdx, t, clamped:false};
+      }
+      remaining -= edgeLen;
+      const nextIdx = edgeIdx+1;
+      if(!shape.closed && nextIdx>=sc){
+        return {edgeIdx, t:1, clamped:true};
+      }
+      edgeIdx = nextIdx % sc;
+    }
+    return {edgeIdx, t:1, clamped:true};
+  }
+  // Distance measured along the piece's actual boundary (following curves) between two of its
+  // vertices, rather than the straight chord between them. For a closed shape there are two ways
+  // around, so both are returned; for an open shape only the one path between them exists.
+  // A measured point remembers the vertex INDEX it was clicked on, but if the piece is later
+  // edited (a point inserted via Dart/Notch/Button, etc.) every later vertex shifts to a new
+  // index — the old index would then silently point at the wrong vertex. Re-resolve it here by
+  // matching the point's actual coordinates against the shape's current points instead of
+  // trusting the stored index blindly.
+  function resolveVertexIndex(shape, pt){
+    if(pt.index!==undefined && shape.points[pt.index] && Math.abs(shape.points[pt.index].x-pt.x)<0.5 && Math.abs(shape.points[pt.index].y-pt.y)<0.5){
+      return pt.index; // fast path — nothing shifted, the stored index still matches
+    }
+    let best=null, bestD=4; // small tolerance (px) in case of tiny floating-point drift
+    shape.points.forEach((p,i)=>{
+      const d = Math.hypot(p.x-pt.x, p.y-pt.y);
+      if(d<bestD){ bestD=d; best=i; }
+    });
+    return best;
+  }
+  function boundaryPathLengthPx(shape, fromIdx, toIdx){
+    const n = shape.points.length;
+    if(!shape.closed){
+      const lo=Math.min(fromIdx,toIdx), hi=Math.max(fromIdx,toIdx);
+      let total=0;
+      for(let k=lo;k<hi;k++) total+=edgeArcLengthPx(shape,k);
+      return {forward: total, backward: null};
+    }
+    let forward=0; for(let k=fromIdx; k!==toIdx; k=(k+1)%n) forward+=edgeArcLengthPx(shape,k);
+    let backward=0; for(let k=(fromIdx-1+n)%n; k!==(toIdx-1+n)%n; k=(k-1+n)%n) backward+=edgeArcLengthPx(shape,k);
+    return {forward, backward};
+  }
+  function gradedBoundaryPathLengthPx(shape, fromIdx, toIdx, sizeIndex){
+    const n = shape.points.length;
+    if(!shape.closed){
+      const lo=Math.min(fromIdx,toIdx), hi=Math.max(fromIdx,toIdx);
+      let total=0;
+      for(let k=lo;k<hi;k++) total+=gradedEdgeArcLengthPx(shape,k,sizeIndex);
+      return {forward: total, backward: null};
+    }
+    let forward=0; for(let k=fromIdx; k!==toIdx; k=(k+1)%n) forward+=gradedEdgeArcLengthPx(shape,k,sizeIndex);
+    let backward=0; for(let k=(fromIdx-1+n)%n; k!==(toIdx-1+n)%n; k=(k-1+n)%n) backward+=gradedEdgeArcLengthPx(shape,k,sizeIndex);
+    return {forward, backward};
+  }
+  function visibleSegmentLengthPx(shape, pts, i, j, sizeIndex){
+    const edgeIdx = boundaryEdgeIndexBetween(shape, i, j);
+    if(edgeIdx >= 0 && shape.segCurve[edgeIdx]) return gradedEdgeArcLengthPx(shape, edgeIdx, sizeIndex);
+    return dist(pts[i], pts[j]);
+  }
+  /** Length along the graded outline that skips excluded points (matches dashed grade preview). */
+  function gradedEffectiveOutlinePathLengthPx(shape, fromIdx, toIdx, sizeIndex){
+    const pts = gradedPoints(shape, sizeIndex);
+    const vis = gradedOutlineVertexIndices(shape);
+    if(vis.length < 2) return {forward: dist(pts[fromIdx], pts[toIdx]), backward: null};
+    const ia = vis.indexOf(fromIdx), ib = vis.indexOf(toIdx);
+    if(ia < 0 || ib < 0){
+      const pa = ia >= 0 ? pts[fromIdx] : shape.points[fromIdx];
+      const pb = ib >= 0 ? pts[toIdx] : shape.points[toIdx];
+      return {forward: dist(pa, pb), backward: null};
+    }
+    if(ia === ib) return {forward: 0, backward: 0};
+    const m = vis.length;
+    if(!shape.closed){
+      const lo = Math.min(ia, ib), hi = Math.max(ia, ib);
+      let total = 0;
+      for(let k=lo; k<hi; k++) total += visibleSegmentLengthPx(shape, pts, vis[k], vis[k+1], sizeIndex);
+      return {forward: total, backward: null};
+    }
+    let forward = 0, k = ia;
+    while(k !== ib){
+      forward += visibleSegmentLengthPx(shape, pts, vis[k], vis[(k+1)%m], sizeIndex);
+      k = (k+1)%m;
+    }
+    let backward = 0;
+    k = ia;
+    while(k !== ib){
+      const kp = (k-1+m)%m;
+      backward += visibleSegmentLengthPx(shape, pts, vis[kp], vis[k], sizeIndex);
+      k = kp;
+    }
+    return {forward, backward};
+  }
+  function boundaryEdgesClockwise(shape, fromVtx, toVtx){
+    const n = shape.points.length;
+    const edges = [];
+    let v = fromVtx, steps = 0, guard = shape.closed ? n+2 : n;
+    while(v !== toVtx && steps < guard){
+      edges.push(v);
+      if(!shape.closed && v+1 >= n) break;
+      v = (v+1)%n;
+      steps++;
+    }
+    return edges;
+  }
+  function boundaryEdgesFromTo(shape, fromVtx, toVtx){
+    if(!shape.closed){
+      if(fromVtx < toVtx){
+        const edges = [];
+        for(let k=fromVtx;k<toVtx;k++) edges.push(k);
+        return edges;
+      }
+      if(fromVtx > toVtx){
+        const edges = [];
+        for(let k=toVtx;k<fromVtx;k++) edges.push(k);
+        return edges.slice().reverse();
+      }
+      return [];
+    }
+    const cw = boundaryEdgesClockwise(shape, fromVtx, toVtx);
+    const ccw = boundaryEdgesClockwise(shape, toVtx, fromVtx);
+    return cw.length <= ccw.length ? cw : ccw;
+  }
+  function arcPxAlongMeasurePath(shape, edges, targetEdge, t, sizeIndex){
+    let acc = 0;
+    for(const e of edges){
+      if(e === targetEdge){
+        return acc + arcLengthPxAtTGraded(shape, e, t, sizeIndex);
+      }
+      acc += gradedEdgeArcLengthPx(shape, e, sizeIndex);
+    }
+    return null;
+  }
+  /** Notch distances from first measure corner (P1) along the boundary path toward P2, per size. */
+  function notchDistancesFromMeasurePoint(shape, fromVtx, toVtx, sizeIndex){
+    const edges = boundaryEdgesFromTo(shape, fromVtx, toVtx);
+    if(!edges.length) return [];
+    const edgeSet = new Set(edges);
+    const out = [];
+    (shape.notches||[]).forEach(nt=>{
+      if(!edgeSet.has(nt.edgeIndex)) return;
+      let acc = 0, found = false;
+      for(const e of edges){
+        if(e === nt.edgeIndex){
+          acc += notchDistAlongEdgePx(shape, nt, sizeIndex);
+          found = true;
+          break;
+        }
+        acc += gradedEdgeArcLengthPx(shape, e, sizeIndex);
+      }
+      if(found && acc > 0.5) out.push(acc);
+    });
+    out.sort((a,b)=>a-b);
+    return out;
+  }
+  function formatNotchDistCell(distancesPx){
+    if(!distancesPx || !distancesPx.length) return '—';
+    return distancesPx.map(px=>measureNumDisplay(pxToCm(px))).join(', ');
+  }
+  function measureNumDisplay(cm){
+    return cmToDisplayUnit(cm).toFixed(2);
+  }
+  function measureUnitSuffix(){
+    return state.unit;
+  }
+  function measureSimpleTableHTML(rows, unit){
+    let tbody = '';
+    rows.forEach(r=>{
+      tbody += '<tr><td class="measure-simple-k">'+r.k+'</td><td class="measure-simple-v">'+r.v+'</td></tr>';
+    });
+    return '<div class="measure-float-layout measure-float-layout--simple">'+
+      '<table class="measure-simple-table"><tbody>'+tbody+'</tbody></table>'+
+      '<div class="measure-float-foot">Values in '+unit+'</div></div>';
+  }
+  function measureResultIsGradedTable(a, b){
+    const sameShape = a.shapeId!==undefined && a.shapeId===b.shapeId;
+    if(!sameShape || state.gradeSizes.length<=1) return false;
+    const shape = shapeById(a.shapeId);
+    if(!shape) return false;
+    const ai = resolveVertexIndex(shape, a);
+    const bi = resolveVertexIndex(shape, b);
+    return ai!==null && bi!==null && ai!==bi;
+  }
+  /** Inner HTML for point-to-point measure (all grade sizes when both points are corners on one piece). */
+  function measureResultMetricsInnerHTML(a, b){
+    const u = measureUnitSuffix();
+    const sameShape = a.shapeId!==undefined && a.shapeId===b.shapeId;
+    const shape = sameShape ? shapeById(a.shapeId) : null;
+    const ai = shape ? resolveVertexIndex(shape, a) : null;
+    const bi = shape ? resolveVertexIndex(shape, b) : null;
+    const gradedCorners = shape && ai!==null && bi!==null && ai!==bi && state.gradeSizes.length>1;
+
+    if(gradedCorners){
+      const closed = shape.closed;
+      let thead = '<tr><th>Size</th><th>Straight</th><th>In</th><th>\u0394x</th><th>\u0394y</th>';
+      thead += closed ? '<th>Bnd\u202fshort</th><th>Bnd\u202flong</th>' : '<th>Boundary</th>';
+      thead += '<th>Notch</th></tr>';
+      let tbody = '';
+      state.gradeSizes.forEach((sz, si)=>{
+        const pts = gradedPoints(shape, si);
+        const pa = pts[ai], pb = pts[bi];
+        const isBase = si===state.baseSizeIndex;
+        const along = gradedBoundaryPathLengthPx(shape, ai, bi, si);
+        const eff = gradedEffectiveOutlinePathLengthPx(shape, ai, bi, si);
+        let inLen = eff.backward===null ? eff.forward : Math.min(eff.forward, eff.backward);
+        let bShort = '—', bLong = '';
+        if(along.backward===null){
+          bShort = measureNumDisplay(pxToCm(along.forward));
+        } else {
+          bShort = measureNumDisplay(pxToCm(Math.min(along.forward, along.backward)));
+          bLong = measureNumDisplay(pxToCm(Math.max(along.forward, along.backward)));
+        }
+        const rowCls = isBase ? ' measure-grade-row--base' : '';
+        tbody += '<tr class="'+rowCls.trim()+'">'+
+          '<td class="measure-grade-size">'+sz.name+(isBase?' <span class="measure-grade-base">base</span>':'')+'</td>'+
+          '<td class="measure-grade-val">'+measureNumDisplay(pxToCm(dist(pa,pb)))+'</td>'+
+          '<td class="measure-grade-val">'+measureNumDisplay(pxToCm(inLen))+'</td>'+
+          '<td class="measure-grade-val">'+measureNumDisplay(pxToCm(pb.x-pa.x))+'</td>'+
+          '<td class="measure-grade-val">'+measureNumDisplay(pxToCm(pb.y-pa.y))+'</td>'+
+          '<td class="measure-grade-val">'+bShort+'</td>';
+        if(closed) tbody += '<td class="measure-grade-val">'+bLong+'</td>';
+        const notchDists = notchDistancesFromMeasurePoint(shape, ai, bi, si);
+        tbody += '<td class="measure-grade-val">'+formatNotchDistCell(notchDists)+'</td>';
+        tbody += '</tr>';
+      });
+      return '<div class="measure-float-layout measure-float-layout--graded">'+
+        '<div class="measure-float-table-wrap"><table class="measure-grade-table"><thead>'+thead+'</thead><tbody>'+tbody+'</tbody></table></div>'+
+        '<div class="measure-float-foot">All sizes · '+u+' · Notch = distance from P1 along boundary toward P2</div></div>';
+    }
+
+    const along = (sameShape && shape && ai!==null && bi!==null && ai!==bi)
+      ? boundaryPathLengthPx(shape, ai, bi) : null;
+    const rows = [
+      {k:'Straight', v: measureNumDisplay(pxToCm(dist(a,b)))},
+      {k:'\u0394x', v: measureNumDisplay(pxToCm(b.x-a.x))},
+      {k:'\u0394y', v: measureNumDisplay(pxToCm(b.y-a.y))},
+    ];
+    if(sameShape && shape && ai!==null && bi!==null && ai!==bi){
+      const eff = gradedEffectiveOutlinePathLengthPx(shape, ai, bi, state.baseSizeIndex);
+      const inLen = eff.backward===null ? eff.forward : Math.min(eff.forward, eff.backward);
+      rows.splice(1, 0, {k:'In', v: measureNumDisplay(pxToCm(inLen))});
+    }
+    if(along){
+      if(along.backward===null){
+        rows.push({k:'Along boundary', v: measureNumDisplay(pxToCm(along.forward))});
+      } else {
+        rows.push({k:'Boundary (short)', v: measureNumDisplay(pxToCm(Math.min(along.forward, along.backward)))});
+        rows.push({k:'Boundary (long)', v: measureNumDisplay(pxToCm(Math.max(along.forward, along.backward)))});
+      }
+    }
+    if(sameShape && shape && ai!==null && bi!==null && ai!==bi){
+      const notchDists = notchDistancesFromMeasurePoint(shape, ai, bi, state.baseSizeIndex);
+      rows.push({k:'Notch (from P1)', v: formatNotchDistCell(notchDists)});
+    }
+    return measureSimpleTableHTML(rows, u);
+  }
+  function clearMeasureSession(){
+    state.measurePoints = [];
+    state.measurePopupPos = null;
+    state.measurePickArmed = false;
+  }
+  /** Close the floating result box and start a fresh point pair (keeps Measure / Grade+measure ready). */
+  function dismissMeasurePopup(){
+    state.measurePoints = [];
+    state.measurePopupPos = null;
+    if(state.tool==='measure' || (state.tool==='grade' && state.measureEnabled)){
+      state.measurePickArmed = true;
+    } else {
+      state.measurePickArmed = false;
+    }
+  }
+  function pushMeasurePoint(pos, target){
+    const mp = resolveMeasureClick(pos, target);
+    if(state.measurePoints.length>=2) state.measurePoints = [];
+    state.measurePoints.push(mp);
+    if(mp.shapeId !== undefined){
+      const s = shapeById(mp.shapeId);
+      state.selectedShapeId = s && s.mirrorOf ? s.mirrorOf.sourceId : mp.shapeId;
+    }
+    if(state.measurePickArmed && state.measurePoints.length>=2) state.measurePickArmed = false;
+  }
+  function measurePanelSectionHTML(){
+    const p1=state.measurePoints[0]||{x:0,y:0}, p2=state.measurePoints[1]||{x:0,y:0};
+    const armed = state.measurePickArmed;
+    const measureHint = (armed || state.tool==='measure')
+      ? '<b>Click two corners</b> on the canvas (or use P1/P2 fields). After both points are set you can grade with a normal click; use <b>Pick points</b> again for a new measure.'
+      : '<b>Pick points</b> or <b>Alt+click</b> corners to measure. Normal click = grading when pick mode is off.';
+    const measureHintGrade = ' The floating result box on the canvas updates when you change grade steps.';
+    const measureHintFull = measureHint + measureHintGrade;
+    return '<div class="measure-panel-block measure-panel-block--compact">'+
+      panelH2('Point to point measure', measureHintFull)+
+      '<div class="check-row"><input type="checkbox" id="measureEnabledChk" '+(state.measureEnabled?'checked':'')+'> '+
+      'Enable measure points (Alt+click / Pick points)</div>'+
+      '<div class="btn-row"><button type="button" class="btn'+(armed?' primary':'')+'" id="measurePickBtn">'+
+      (armed?'Click two corners…':'Pick points on canvas')+'</button>'+
+      '<button type="button" class="btn" id="clearMeasure">Clear</button></div>'+
+      '<div class="field-row"><div class="field"><label>P1 X</label><input type="number" step="0.1" id="p1x" value="'+pxToCm(p1.x).toFixed(2)+'"></div>'+
+      '<div class="field"><label>P1 Y</label><input type="number" step="0.1" id="p1y" value="'+pxToCm(p1.y).toFixed(2)+'"></div></div>'+
+      '<div class="field-row"><div class="field"><label>P2 X</label><input type="number" step="0.1" id="p2x" value="'+pxToCm(p2.x).toFixed(2)+'"></div>'+
+      '<div class="field"><label>P2 Y</label><input type="number" step="0.1" id="p2y" value="'+pxToCm(p2.y).toFixed(2)+'"></div></div>'+
+      '</div>';
+  }
+  function toolClearsMeasureSession(resolved){
+    return ['draw','trace','trace2','circle','ellipse','rectangle','marker','blend','mirror','merge','fold',
+      'foldunfold','slash','split','offset','transform','fillet','dart','button','cutline','notch','seam'].includes(resolved);
+  }
+  // Walks forward along the boundary starting at the beginning of startEdgeIdx, for the given
+  // distance — crossing into the next edge (and the one after, etc.) whenever the distance runs
+  // past the current edge's length, instead of being confined to a single edge. For a closed piece
+  // this can wrap all the way around; for an open piece it stops (clamped) at the last point.
+  function boundaryTotalArcLengthPx(shape){
+    let total = 0;
+    for(let i=0, sc=segCount(shape); i<sc; i++) total += edgeArcLengthPx(shape,i);
+    return total;
+  }
+  function vertexClockwiseArcOffset(shape, vertexIdx){
+    let acc = 0;
+    for(let i=0; i<vertexIdx; i++) acc += edgeArcLengthPx(shape,i);
+    return acc;
+  }
+  function locatePointOnBoundaryByArcPos(shape, arcPosPx){
+    const sc = segCount(shape);
+    const total = boundaryTotalArcLengthPx(shape);
+    if(shape.closed && total > 0){
+      arcPosPx = ((arcPosPx % total) + total) % total;
+    } else {
+      arcPosPx = Math.max(0, Math.min(total, arcPosPx));
+    }
+    let acc = 0;
+    for(let i=0; i<sc; i++){
+      const el = edgeArcLengthPx(shape,i);
+      if(acc + el >= arcPosPx - 1e-6){
+        const rem = Math.max(0, arcPosPx - acc);
+        const t = el > 1e-9 ? tFromArcLengthPx(shape, i, Math.min(rem, el)) : 0;
+        return {edgeIdx:i, t};
+      }
+      acc += el;
+    }
+    const last = Math.max(0, sc - 1);
+    return {edgeIdx:last, t:1};
+  }
+  /** Insert a vertex distPx along the outline from vertexIdx (clockwise next or counter prev). */
+  function insertPointAlongBoundaryFromVertex(shape, vertexIdx, distPx, dirRef){
+    const total = boundaryTotalArcLengthPx(shape);
+    const origin = vertexClockwiseArcOffset(shape, vertexIdx);
+    let arcPos;
+    if(dirRef==='next'){
+      arcPos = origin + distPx;
+      if(shape.closed && total > 0) arcPos = ((arcPos % total) + total) % total;
+      else arcPos = Math.min(arcPos, total);
+    } else {
+      arcPos = origin - distPx;
+      if(shape.closed && total > 0) arcPos = ((arcPos % total) + total) % total;
+      else arcPos = Math.max(0, arcPos);
+    }
+    const loc = locatePointOnBoundaryByArcPos(shape, arcPos);
+    const [ea,eb] = edgeEndpoints(shape, loc.edgeIdx);
+    let np, curveSplit = null;
+    if(shape.segCurve[loc.edgeIdx]){
+      const ctrl = shape.segControl[loc.edgeIdx] || defaultControl(ea,eb);
+      curveSplit = deCasteljauSplit(ea, ctrl, eb, loc.t);
+      np = curveSplit.point;
+    } else {
+      np = lerpPt(ea, eb, loc.t);
+    }
+    insertPointAfter(shape, loc.edgeIdx, np, curveSplit);
+    return {edgeIdx:loc.edgeIdx, newPointIndex:loc.edgeIdx+1};
+  }
+  function pointAtBoundaryDistance(shape, startEdgeIdx, distancePx){
+    const sc = segCount(shape);
+    let remaining = Math.max(0, distancePx);
+    let edgeIdx = startEdgeIdx;
+    const maxSteps = shape.closed ? sc*3+2 : sc+1; // allow a couple of full wraps around a closed piece
+    for(let step=0; step<maxSteps; step++){
+      const edgeLen = edgeArcLengthPx(shape, edgeIdx);
+      if(remaining <= edgeLen + 0.01){
+        const t = edgeLen>0.0001 ? tFromArcLengthPx(shape, edgeIdx, remaining) : 0;
+        return {edgeIdx, t, point: edgePointAndNormal(shape, edgeIdx, t).point, clamped:false};
+      }
+      remaining -= edgeLen;
+      const nextIdx = edgeIdx+1;
+      if(!shape.closed && nextIdx>=sc){
+        return {edgeIdx, t:1, point: edgePointAndNormal(shape, edgeIdx, 1).point, clamped:true};
+      }
+      edgeIdx = nextIdx % sc;
+    }
+    return {edgeIdx, t:1, point: edgePointAndNormal(shape, edgeIdx, 1).point, clamped:true};
+  }
+  // Point + local outward normal + tangent at parameter t along an edge — follows the actual curve
+  // (using its control point) when the edge is curved, instead of assuming a straight chord.
+  function edgePointAndNormal(shape, edgeIdx, t){
+    const [a,b] = edgeEndpoints(shape, edgeIdx);
+    if(shape.segCurve[edgeIdx]){
+      const ctrl = shape.segControl[edgeIdx]||defaultControl(a,b);
+      const p = bezierPoint(a,b,ctrl,t);
+      const d = bezierDerivative(a,b,ctrl,t);
+      const len = Math.hypot(d.x,d.y)||1;
+      return {point:p, nx:d.y/len, ny:-d.x/len, tx:d.x/len, ty:d.y/len};
+    }
+    const dx=b.x-a.x, dy=b.y-a.y, len=Math.hypot(dx,dy)||1;
+    return {point:{x:a.x+dx*t, y:a.y+dy*t}, nx:dy/len, ny:-dx/len, tx:dx/len, ty:dy/len};
+  }
+  /** Same as edgePointAndNormal but nx/ny point away from the piece interior (for offset / seam). */
+  function edgePointAndNormalOutward(shape, edgeIdx, t){
+    const geo = edgePointAndNormal(shape, edgeIdx, t);
+    if(!shape.closed) return geo;
+    const c = centroid(shape.points);
+    const vx = geo.point.x - c.x, vy = geo.point.y - c.y;
+    if(vx*vx + vy*vy < 1e-8) return geo;
+    const dot = geo.nx*vx + geo.ny*vy;
+    if(dot >= 0) return geo;
+    return {...geo, nx:-geo.nx, ny:-geo.ny};
+  }
+  /** Closest point on one edge to `pos` — used by the Notch tool for edge/body clicks. */
+  function findNearestPointOnEdge(shape, edgeIdx, pos){
+    const [a,b] = edgeEndpoints(shape, edgeIdx);
+    const curved = shape.segCurve[edgeIdx];
+    const ctrl = curved ? edgeBezierControl(shape, edgeIdx) : null;
+    const steps = curved ? 48 : 16;
+    let bestT = 0, bestDist = Infinity;
+    let acc = 0, prev = a;
+    for(let k=1;k<=steps;k++){
+      const t = k/steps;
+      const p = curved ? bezierPoint(a,b,ctrl, t) : {x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t};
+      const segLen = dist(prev,p);
+      const d = dist(p,pos);
+      if(d<bestDist){ bestDist = d; bestT = t; }
+      acc += segLen;
+      prev = p;
+    }
+    const bestArc = curved ? arcLengthPxAtT(shape, edgeIdx, bestT, steps) : dist(a,b)*bestT;
+    return {t:bestT, arcPx:bestArc, dist:bestDist};
+  }
+
+  function resetTraceBuffer(){
+    state.trace = {points:[], segCurve:[], segControl:[]};
+    state.trace2LastRef = null;
+    state.trace1LastCutlineRef = null;
+  }
+  function finishTraceFromPanel(closed){
+    const tr = state.trace;
+    if(tr.points.length < 2) return;
+    const ns = newShape(tr.points, closed);
+    ns.segCurve = tr.segCurve.slice(0, segCount(ns));
+    while(ns.segCurve.length < segCount(ns)) ns.segCurve.push(false);
+    ns.segControl = tr.segControl.slice(0, segCount(ns));
+    while(ns.segControl.length < segCount(ns)) ns.segControl.push(null);
+    ns.independentSelect = true;
+    ns.label = state.tool==='trace2'
+      ? (closed ? 'Trace 2 piece ' : 'Trace 2 line ')+ns.id
+      : (closed ? 'Traced piece ' : 'Traced line ')+ns.id;
+    state.shapes.push(ns);
+    state.selectedShapeId = ns.id;
+    state.selectedPointIndex = null;
+    state.selectedEdge = null;
+    state.selectedCorner = null;
+    state.selectedCutline = null;
+    state.multiSelect = [];
+    resetTraceBuffer();
+    state.tool = 'select';
+    state.ribbonToolId = 'select';
+    rightPanelTab = 'properties';
+    const stage = getStage();
+    if(stage) stage.style.cursor = '';
+    render();
+  }
+  function undoTraceEdgeFromPanel(){
+    const tr = state.trace;
+    if(tr.points.length > 2){ tr.points.pop(); tr.segCurve.pop(); tr.segControl.pop(); }
+    else { tr.points = []; tr.segCurve = []; tr.segControl = []; }
+    trace2SyncLastRefFromTrace();
+    if(state.tool==='trace2') trace1SyncLastCutlineRefFromTrace();
+    render();
+  }
+  function traceCanvasClick(pos, target, altKey){
+    const preferUnder = !!altKey;
+    if(target && target.getAttribute){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const shape = shapeById(+ptShapeId);
+        const idx = +target.getAttribute('data-point-index');
+        if(shape && shape.points[idx]){
+          const ref = trace2RefFromVertex(+ptShapeId, idx, state.trace2LastRef);
+          const forced = ref ? {point:{...shape.points[idx]}, ref} : null;
+          if(state.tool==='trace2') trace2HandleClick(pos, target, forced, preferUnder);
+          else trace1HandleBoundaryClick(pos, target, forced, preferUnder);
+          return;
+        }
+      }
+      const clShapeId = target.getAttribute('data-shape-cutline');
+      if(state.tool==='trace2' && clShapeId!==null && target.hasAttribute('data-cutline-index')){
+        trace1HandleCutlineClick(+clShapeId, +target.getAttribute('data-cutline-index'), pos);
+        return;
+      }
+    }
+    if(state.tool==='trace2') trace2HandleClick(pos, target, undefined, preferUnder);
+    else trace1HandleBoundaryClick(pos, target, undefined, preferUnder);
+  }
+
+  function segmentIntersectParams(a, b, c, d){
+    const denom = (b.x-a.x)*(d.y-c.y) - (b.y-a.y)*(d.x-c.x);
+    if(Math.abs(denom) < 1e-9) return null;
+    const t = ((c.x-a.x)*(d.y-c.y) - (c.y-a.y)*(d.x-c.x)) / denom;
+    const u = ((c.x-a.x)*(b.y-a.y) - (c.y-a.y)*(b.x-a.x)) / denom;
+    if(t < -1e-5 || t > 1+1e-5 || u < -1e-5 || u > 1+1e-5) return null;
+    return {t, u};
+  }
+
+  function trace2CollectIntersections(){
+    const out = [];
+    const shapes = state.shapes;
+    for(let ai=0; ai<shapes.length; ai++){
+      for(let bi=ai+1; bi<shapes.length; bi++){
+        const A = shapes[ai], B = shapes[bi];
+        const scA = segCount(A), scB = segCount(B);
+        for(let i=0;i<scA;i++){
+          const [a0,a1] = edgeEndpoints(A,i);
+          for(let j=0;j<scB;j++){
+            const [b0,b1] = edgeEndpoints(B,j);
+            const hit = segmentIntersectParams(a0,a1,b0,b1);
+            if(!hit) continue;
+            if(hit.t <= 0.008 || hit.t >= 0.992 || hit.u <= 0.008 || hit.u >= 0.992) continue;
+            const point = {x:a0.x+hit.t*(a1.x-a0.x), y:a0.y+hit.t*(a1.y-a0.y)};
+            out.push({point, refs:[
+              {shapeId:A.id, edgeIdx:i, t:hit.t},
+              {shapeId:B.id, edgeIdx:j, t:hit.u},
+            ]});
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Overlap crossings — only for jumping between two pieces while a trace is in progress. */
+  function trace2IxIsBridgeCandidate(ix, lastRef){
+    if(!lastRef) return false;
+    const onLast = ix.refs.some(r=>r.shapeId===lastRef.shapeId);
+    const onOther = ix.refs.some(r=>r.shapeId!==lastRef.shapeId);
+    return onLast && onOther;
+  }
+
+  function trace2IntersectionsForUi(){
+    return [];
+  }
+
+  function trace2RefFromVertex(shapeId, pointIndex, lastRef){
+    const shape = shapeById(shapeId);
+    if(!shape) return null;
+    const sc = segCount(shape);
+    const idx = pointIndex % sc;
+    const prev = (idx - 1 + sc) % sc;
+    if(lastRef && lastRef.shapeId === shapeId){
+      if(lastRef.edgeIdx === prev && lastRef.t > 0.35)
+        return {shapeId, edgeIdx: prev, t: 1};
+      if(lastRef.edgeIdx === idx && lastRef.t < 0.65)
+        return {shapeId, edgeIdx: idx, t: 0};
+    }
+    return {shapeId, edgeIdx: idx, t: 0};
+  }
+
+  function trace2NormalizeEdgeRef(shape, edgeIdx, t, lastRef){
+    const vTol = 0.025;
+    if(t < vTol) t = 0;
+    else if(t > 1 - vTol) t = 1;
+    if(t === 0) return trace2RefFromVertex(shape.id, edgeIdx, lastRef);
+    if(t === 1) return trace2RefFromVertex(shape.id, (edgeIdx + 1) % segCount(shape), lastRef);
+    return {shapeId: shape.id, edgeIdx, t};
+  }
+
+  function trace2PickEdgeAt(pos, preferUnder){
+    let best = null;
+    state.shapes.forEach((s, z)=>{
+      const pick = pickEdgeForNotchTool(s, pos);
+      if(!pick) return;
+      const cand = {shapeId:s.id, edgeIndex:pick.edgeIndex, t:pick.t, dist:pick.dist, z};
+      if(!best || cand.dist < best.dist - 0.4) best = cand;
+      else if(Math.abs(cand.dist - best.dist) <= 0.6){
+        if(preferUnder && cand.z < best.z) best = cand;
+        else if(state.trace2LastRef && cand.shapeId !== state.trace2LastRef.shapeId && best.shapeId === state.trace2LastRef.shapeId) best = cand;
+        else if(!preferUnder && state.trace2LastRef && cand.shapeId !== state.trace2LastRef.shapeId && best.shapeId === state.trace2LastRef.shapeId) best = cand;
+      }
+    });
+    return best;
+  }
+
+  function trace2PickNearestVertex(pos, maxPx, preferUnder){
+    const hits = [];
+    state.shapes.forEach((s, z)=>{
+      s.points.forEach((p, idx)=>{
+        const d = dist(p, pos);
+        if(d <= maxPx) hits.push({shapeId:s.id, index:idx, point:p, dist:d, z});
+      });
+    });
+    if(!hits.length) return null;
+    hits.sort((a,b)=> a.dist - b.dist);
+    const bestD = hits[0].dist;
+    const tied = hits.filter(h=> h.dist <= bestD + 0.4);
+    if(preferUnder) return tied.reduce((a,b)=> (a.z < b.z ? a : b));
+    if(state.trace2LastRef){
+      const other = tied.find(h=> h.shapeId !== state.trace2LastRef.shapeId);
+      if(other) return other;
+    }
+    return tied[0];
+  }
+
+  function trace2Snap(pos, preferUnder){
+    const vertSnap = cmToPxAbs(1.2);
+    const edgeSnap = cmToPx(2.2);
+    const nearV = trace2PickNearestVertex(pos, vertSnap, preferUnder);
+    if(nearV){
+      const ref = trace2RefFromVertex(nearV.shapeId, nearV.index, state.trace2LastRef);
+      return {point:{...nearV.point}, ref};
+    }
+    const pick = trace2PickEdgeAt(pos, preferUnder);
+    if(!pick || pick.dist > edgeSnap) return null;
+    const shape = shapeById(pick.shapeId);
+    const edgeIdx = pick.edgeIndex;
+    const ref = trace2NormalizeEdgeRef(shape, edgeIdx, pick.t, state.trace2LastRef);
+    const point = edgePointAndNormal(shape, ref.edgeIdx, ref.t).point;
+    return {point, ref};
+  }
+
+  function trace2PushChain(pts){
+    const tr = state.trace;
+    pts.forEach(p=>{
+      if(tr.points.length && dist(tr.points[tr.points.length-1], p) < 0.08) return;
+      if(tr.points.length){
+        tr.segCurve.push(false);
+        tr.segControl.push(null);
+      }
+      tr.points.push({x:p.x, y:p.y});
+    });
+  }
+
+  function trace1CloneControl(c){
+    if(!c) return null;
+    return Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c};
+  }
+
+  function trace1AppendChain(pts, segCurves, segControls){
+    const tr = state.trace;
+    if(tr.points.length===0){
+      pts.forEach(p=>tr.points.push({...p}));
+      segCurves.forEach(c=>tr.segCurve.push(c));
+      segControls.forEach(c=>tr.segControl.push(trace1CloneControl(c)));
+      return true;
+    }
+    const last = tr.points[tr.points.length-1];
+    const first = pts[0], end = pts[pts.length-1];
+    const CONNECT_SNAP = cmToPxAbs(1);
+    let ptsOrdered, curvesOrdered, controlsOrdered;
+    if(dist(last,first)<CONNECT_SNAP){ ptsOrdered=pts; curvesOrdered=segCurves; controlsOrdered=segControls; }
+    else if(dist(last,end)<CONNECT_SNAP){
+      ptsOrdered = pts.slice().reverse();
+      curvesOrdered = segCurves.slice().reverse();
+      controlsOrdered = segControls.slice().reverse().map(c=> Array.isArray(c) ? [c[1],c[0]] : c);
+    } else {
+      alert('That line doesn\'t connect to the end of your current trace — click a line that shares a point with it.');
+      return false;
+    }
+    for(let k=1;k<ptsOrdered.length;k++){
+      tr.points.push({...ptsOrdered[k]});
+      tr.segCurve.push(curvesOrdered[k-1]);
+      tr.segControl.push(trace1CloneControl(controlsOrdered[k-1]));
+    }
+    return true;
+  }
+
+  function trace1AppendFullEdge(shape, edgeIdx){
+    const [a,b] = edgeEndpoints(shape, edgeIdx);
+    if(shape.segCurve[edgeIdx]) ensureEdgeCubicControl(shape, edgeIdx);
+    trace1AppendChain([a,b], [!!shape.segCurve[edgeIdx]], [shape.segControl[edgeIdx]||null]);
+  }
+
+  function trace1AppendEdgeSpan(shape, edgeIdx, t0, t1){
+    if(Math.abs(t0-t1) < 1e-5) return;
+    if(t0 > t1){ const tmp=t0; t0=t1; t1=tmp; }
+    if(Math.abs(t0-t1) > 0.9999){ trace1AppendFullEdge(shape, edgeIdx); return; }
+    const [a,b] = edgeEndpoints(shape, edgeIdx);
+    if(shape.segCurve[edgeIdx]){
+      ensureEdgeCubicControl(shape, edgeIdx);
+      const sub = traceBezierSubspan(a, shape.segControl[edgeIdx], b, t0, t1);
+      if(!sub) return;
+      trace1AppendChain([sub.p0, sub.p1], [true], [sub.ctrl]);
+    } else {
+      const p0 = edgePointAndNormal(shape, edgeIdx, t0).point;
+      const p1 = edgePointAndNormal(shape, edgeIdx, t1).point;
+      trace1AppendChain([p0,p1], [false], [null]);
+    }
+  }
+
+  function trace1AppendOnShape(shape, fromRef, toRef){
+    if(!shape || !fromRef || !toRef) return;
+    if(fromRef.edgeIdx === toRef.edgeIdx){
+      trace1AppendEdgeSpan(shape, fromRef.edgeIdx, fromRef.t, toRef.t);
+      return;
+    }
+    const fwd = trace2WalkParts(shape, fromRef, toRef, true);
+    const bwd = trace2WalkParts(shape, fromRef, toRef, false);
+    const parts = trace2PartsLength(shape, fwd) <= trace2PartsLength(shape, bwd) ? fwd : bwd;
+    parts.forEach(p=> trace1AppendEdgeSpan(shape, p.edge, p.t0, p.t1));
+  }
+
+  function trace2AppendAlongEdge(shape, edgeIdx, t0, t1){
+    trace1AppendEdgeSpan(shape, edgeIdx, t0, t1);
+  }
+
+  function trace2WalkParts(shape, fromRef, toRef, forward){
+    const sc = segCount(shape);
+    if(fromRef.edgeIdx === toRef.edgeIdx) return [{edge:fromRef.edgeIdx, t0:fromRef.t, t1:toRef.t}];
+    const parts = [];
+    if(forward){
+      parts.push({edge:fromRef.edgeIdx, t0:fromRef.t, t1:1});
+      let e = (fromRef.edgeIdx+1) % sc;
+      let guard = 0;
+      while(e !== toRef.edgeIdx && guard++ < sc+2){
+        parts.push({edge:e, t0:0, t1:1});
+        e = (e+1) % sc;
+      }
+      parts.push({edge:toRef.edgeIdx, t0:0, t1:toRef.t});
+    } else {
+      parts.push({edge:fromRef.edgeIdx, t0:fromRef.t, t1:0});
+      let e = (fromRef.edgeIdx-1+sc) % sc;
+      let guard = 0;
+      while(e !== toRef.edgeIdx && guard++ < sc+2){
+        parts.push({edge:e, t0:1, t1:0});
+        e = (e-1+sc) % sc;
+      }
+      parts.push({edge:toRef.edgeIdx, t0:1, t1:toRef.t});
+    }
+    return parts;
+  }
+
+  function trace2PartsLength(shape, parts){
+    let len = 0;
+    parts.forEach(p=> len += trace2EdgeSpanLength(shape, p.edge, p.t0, p.t1));
+    return len;
+  }
+
+  function trace2EdgeSpanLength(shape, edgeIdx, t0, t1){
+    const steps = shape.segCurve[edgeIdx] ? 14 : 1;
+    let acc = 0, prev = edgePointAndNormal(shape, edgeIdx, t0).point;
+    for(let k=1;k<=steps;k++){
+      const t = t0 + (t1-t0)*k/steps;
+      const p = edgePointAndNormal(shape, edgeIdx, t).point;
+      acc += dist(prev, p);
+      prev = p;
+    }
+    return acc;
+  }
+
+  function trace2SyncLastRefFromTrace(){
+    if(!state.trace.points.length){ state.trace2LastRef = null; return; }
+    const p = state.trace.points[state.trace.points.length-1];
+    const snap = trace2Snap(p, false);
+    state.trace2LastRef = snap ? snap.ref : null;
+  }
+
+  function cutlineSegmentCtrl(line, seg){
+    const a = line.points[seg], b = line.points[seg+1];
+    const curved = !!(line.segCurve && line.segCurve[seg]);
+    if(!curved) return null;
+    let ctrl = line.segControl && line.segControl[seg];
+    if(!ctrl) return straightQuadraticControl(a,b);
+    if(!Array.isArray(ctrl)){
+      const q = ctrl;
+      return [
+        {x: a.x+2/3*(q.x-a.x), y: a.y+2/3*(q.y-a.y)},
+        {x: b.x+2/3*(q.x-b.x), y: b.y+2/3*(q.y-b.y)}
+      ];
+    }
+    return ctrl;
+  }
+
+  function findNearestOnCutline(line, pos){
+    let best = null;
+    for(let si=0; si<line.points.length-1; si++){
+      const a = line.points[si], b = line.points[si+1];
+      const curved = !!(line.segCurve && line.segCurve[si]);
+      const ctrl = curved ? cutlineSegmentCtrl(line, si) : null;
+      const steps = curved ? 48 : 16;
+      for(let k=0;k<=steps;k++){
+        const t = k/steps;
+        const p = curved ? bezierPoint(a,b,ctrl,t) : {x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t};
+        const d = dist(p,pos);
+        if(!best || d<best.dist) best = {seg:si, t, point:{x:p.x,y:p.y}, dist:d};
+      }
+    }
+    return best;
+  }
+
+  function trace1AppendAlongCutlineSegment(line, seg, t0, t1){
+    if(Math.abs(t0-t1) < 1e-5) return;
+    if(t0 > t1){ const tmp=t0; t0=t1; t1=tmp; }
+    const a = line.points[seg], b = line.points[seg+1];
+    const curved = !!(line.segCurve && line.segCurve[seg]);
+    const ctrl = curved ? cutlineSegmentCtrl(line, seg) : null;
+    if(Math.abs(t0-t1) > 0.9999){
+      trace1AppendChain([a,b], [curved], [curved ? ctrl : null]);
+      return;
+    }
+    const p0 = curved ? bezierPoint(a,b,ctrl,t0) : {x:a.x+(b.x-a.x)*t0, y:a.y+(b.y-a.y)*t0};
+    const p1 = curved ? bezierPoint(a,b,ctrl,t1) : {x:a.x+(b.x-a.x)*t1, y:a.y+(b.y-a.y)*t1};
+    trace1AppendChain([p0,p1], [curved], [curved ? ctrl : null]);
+  }
+
+  function trace1WalkCutlineParts(line, fromRef, toRef, forward){
+    if(fromRef.seg === toRef.seg) return [{seg:fromRef.seg, t0:fromRef.t, t1:toRef.t}];
+    const parts = [];
+    if(forward){
+      if(fromRef.seg <= toRef.seg){
+        parts.push({seg:fromRef.seg, t0:fromRef.t, t1:1});
+        for(let s=fromRef.seg+1;s<toRef.seg;s++) parts.push({seg:s, t0:0, t1:1});
+        parts.push({seg:toRef.seg, t0:0, t1:toRef.t});
+      } else {
+        return trace1WalkCutlineParts(line, fromRef, toRef, false);
+      }
+    } else if(fromRef.seg >= toRef.seg){
+      parts.push({seg:fromRef.seg, t0:fromRef.t, t1:0});
+      for(let s=fromRef.seg-1;s>toRef.seg;s--) parts.push({seg:s, t0:1, t1:0});
+      parts.push({seg:toRef.seg, t0:1, t1:toRef.t});
+    } else {
+      return trace1WalkCutlineParts(line, fromRef, toRef, true);
+    }
+    return parts;
+  }
+
+  function trace1CutlinePartsLength(line, parts){
+    let len = 0;
+    parts.forEach(p=>{
+      const a = line.points[p.seg], b = line.points[p.seg+1];
+      const curved = !!(line.segCurve && line.segCurve[p.seg]);
+      const ctrl = curved ? cutlineSegmentCtrl(line, p.seg) : null;
+      const steps = curved ? 14 : 1;
+      let prev = curved
+        ? bezierPoint(a,b,ctrl,p.t0)
+        : {x:a.x+(b.x-a.x)*p.t0, y:a.y+(b.y-a.y)*p.t0};
+      for(let k=1;k<=steps;k++){
+        const t = p.t0 + (p.t1-p.t0)*k/steps;
+        const pt = curved ? bezierPoint(a,b,ctrl,t) : {x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t};
+        len += dist(prev, pt);
+        prev = pt;
+      }
+    });
+    return len;
+  }
+
+  function trace1SyncLastCutlineRefFromTrace(){
+    const ref = state.trace1LastCutlineRef;
+    if(!ref || !state.trace.points.length){ state.trace1LastCutlineRef = null; return; }
+    const p = state.trace.points[state.trace.points.length-1];
+    const shape = shapeById(ref.shapeId);
+    const line = shape && shape.internalLines && shape.internalLines[ref.lineIdx];
+    if(!line){ state.trace1LastCutlineRef = null; return; }
+    const pick = findNearestOnCutline(line, p);
+    if(pick && pick.dist <= cmToPxAbs(1.2)){
+      state.trace1LastCutlineRef = {shapeId:ref.shapeId, lineIdx:ref.lineIdx, seg:pick.seg, t:pick.t};
+    } else state.trace1LastCutlineRef = null;
+  }
+
+  function trace1HandleCutlineClick(shapeId, lineIdx, pos){
+    const shape = shapeById(shapeId);
+    const line = shape && shape.internalLines && shape.internalLines[lineIdx];
+    if(!line || line.points.length<2) return;
+    const pick = findNearestOnCutline(line, pos);
+    if(!pick) return;
+    const snapRef = {shapeId, lineIdx, seg:pick.seg, t:pick.t};
+    const tr = state.trace;
+    const CONNECT = cmToPxAbs(1);
+    const lastCut = state.trace1LastCutlineRef;
+    const lastEdge = state.trace2LastRef;
+
+    if(!tr.points.length){
+      tr.points.push({...pick.point});
+      state.trace1LastCutlineRef = snapRef;
+      state.trace2LastRef = null;
+      return;
+    }
+
+    const lastPt = tr.points[tr.points.length-1];
+
+    if(lastEdge && !lastCut){
+      if(dist(lastPt, pick.point) <= CONNECT){
+        state.trace1LastCutlineRef = snapRef;
+        state.trace2LastRef = null;
+        return;
+      }
+      trace2PushChain([pick.point]);
+      state.trace1LastCutlineRef = snapRef;
+      state.trace2LastRef = null;
+      return;
+    }
+
+    if(!lastCut){
+      trace2PushChain([pick.point]);
+      state.trace1LastCutlineRef = snapRef;
+      state.trace2LastRef = null;
+      return;
+    }
+
+    if(lastCut.shapeId !== shapeId || lastCut.lineIdx !== lineIdx){
+      if(dist(lastPt, pick.point) <= CONNECT){
+        state.trace1LastCutlineRef = snapRef;
+        state.trace2LastRef = null;
+        return;
+      }
+      trace2PushChain([pick.point]);
+      state.trace1LastCutlineRef = snapRef;
+      state.trace2LastRef = null;
+      return;
+    }
+
+    if(lastCut.seg === snapRef.seg){
+      trace1AppendAlongCutlineSegment(line, lastCut.seg, lastCut.t, snapRef.t);
+    } else {
+      const fwd = trace1WalkCutlineParts(line, lastCut, snapRef, true);
+      const bwd = trace1WalkCutlineParts(line, lastCut, snapRef, false);
+      const parts = trace1CutlinePartsLength(line, fwd) <= trace1CutlinePartsLength(line, bwd) ? fwd : bwd;
+      parts.forEach(p=> trace1AppendAlongCutlineSegment(line, p.seg, p.t0, p.t1));
+    }
+    state.trace1LastCutlineRef = snapRef;
+    state.trace2LastRef = null;
+  }
+
+  function trace2AppendOnShape(shape, fromRef, toRef){
+    trace1AppendOnShape(shape, fromRef, toRef);
+  }
+
+  function trace2JunctionsBetween(idA, idB){
+    return trace2CollectIntersections().filter(ix =>
+      ix.refs.some(r=>r.shapeId===idA) && ix.refs.some(r=>r.shapeId===idB)
+    );
+  }
+
+  function trace2PickBridgeJunction(lastRef, snap, lastPt){
+    const jxs = trace2JunctionsBetween(lastRef.shapeId, snap.ref.shapeId);
+    if(!jxs.length) return null;
+    let best = null, bestScore = Infinity;
+    jxs.forEach(ix=>{
+      const score = dist(ix.point, snap.point) + dist(ix.point, lastPt) * 0.4;
+      if(score < bestScore){ bestScore = score; best = ix; }
+    });
+    return best;
+  }
+
+  function trace2SharedVertexBridge(lastRef, snap){
+    const sa = shapeById(lastRef.shapeId), sb = shapeById(snap.ref.shapeId);
+    if(!sa || !sb) return false;
+    const tol = cmToPxAbs(2.2);
+    for(let ia=0; ia<sa.points.length; ia++){
+      const pa = sa.points[ia];
+      if(dist(snap.point, pa) > tol) continue;
+      for(let ib=0; ib<sb.points.length; ib++){
+        if(dist(pa, sb.points[ib]) > cmToPxAbs(0.2)) continue;
+        const refA = trace2RefFromVertex(lastRef.shapeId, ia, lastRef);
+        const refB = trace2RefFromVertex(snap.ref.shapeId, ib, snap.ref);
+        if(!refA || !refB) continue;
+        trace2AppendOnShape(sa, lastRef, refA);
+        if(dist(snap.point, pa) > 0.1) trace2AppendOnShape(sb, refB, snap.ref);
+        state.trace2LastRef = snap.ref;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function trace2TryBridgeAcross(lastRef, snap, lastPt){
+    const jx = trace2PickBridgeJunction(lastRef, snap, lastPt);
+    if(jx){
+      const refA = jx.refs.find(r=>r.shapeId===lastRef.shapeId);
+      const refB = jx.refs.find(r=>r.shapeId===snap.ref.shapeId);
+      if(refA && refB){
+        trace2AppendOnShape(shapeById(lastRef.shapeId), lastRef, refA);
+        if(dist(snap.point, jx.point) > 0.1 || refB.edgeIdx !== snap.ref.edgeIdx || Math.abs(refB.t - snap.ref.t) > 0.02){
+          trace2AppendOnShape(shapeById(snap.ref.shapeId), refB, snap.ref);
+        }
+        state.trace2LastRef = snap.ref;
+        return true;
+      }
+    }
+    return trace2SharedVertexBridge(lastRef, snap);
+  }
+
+  function trace2SnapFromIx(ix){
+    let ref = ix.refs[0];
+    const trPts = state.trace.points;
+    const ixSnap = cmToPxAbs(1.5);
+    const alreadyAtIx = trPts.length && dist(trPts[trPts.length-1], ix.point) < ixSnap;
+    if(alreadyAtIx && state.trace2LastRef){
+      const other = ix.refs.find(r=>r.shapeId !== state.trace2LastRef.shapeId);
+      if(other) ref = other;
+      else ref = ix.refs.find(r=>r.shapeId===state.trace2LastRef.shapeId) || ref;
+    } else if(state.trace2LastRef){
+      const onLast = ix.refs.find(r=>r.shapeId===state.trace2LastRef.shapeId);
+      if(onLast) ref = onLast;
+    }
+    return {point:{...ix.point}, ref};
+  }
+
+  function trace2HandleClick(pos, target, forcedSnap, preferUnder){
+    if(target && target.getAttribute){
+      const jxIdx = target.getAttribute('data-trace2-jx');
+      if(jxIdx != null && state.trace2IxList && state.trace2IxList[+jxIdx]){
+        forcedSnap = trace2SnapFromIx(state.trace2IxList[+jxIdx]);
+        pos = forcedSnap.point;
+      }
+    }
+    const snap = forcedSnap || trace2Snap(pos, !!preferUnder);
+    if(!snap) return;
+    state.trace1LastCutlineRef = null;
+    const tr = state.trace;
+    const lastRef = state.trace2LastRef;
+    const CONNECT = cmToPxAbs(1);
+
+    if(!tr.points.length){
+      tr.points.push({...snap.point});
+      state.trace2LastRef = snap.ref;
+      return;
+    }
+
+    const lastPt = tr.points[tr.points.length-1];
+
+    if(lastRef && lastRef.shapeId !== snap.ref.shapeId){
+      if(dist(lastPt, snap.point) <= CONNECT){
+        state.trace2LastRef = snap.ref;
+        return;
+      }
+      if(trace2TryBridgeAcross(lastRef, snap, lastPt)) return;
+      const stat = document.getElementById('statSel');
+      if(stat) stat.textContent = 'Trace 2: Ctrl+click a teal junction dot, or a corner on the next piece where outlines meet.';
+      return;
+    }
+
+    if(!lastRef){
+      trace2PushChain([snap.point]);
+      state.trace2LastRef = snap.ref;
+      return;
+    }
+
+    const shape = shapeById(lastRef.shapeId);
+    if(!shape) return;
+
+    if(lastRef.edgeIdx === snap.ref.edgeIdx){
+      trace2AppendAlongEdge(shape, lastRef.edgeIdx, lastRef.t, snap.ref.t);
+    } else {
+      const fwd = trace2WalkParts(shape, lastRef, snap.ref, true);
+      const bwd = trace2WalkParts(shape, lastRef, snap.ref, false);
+      const parts = trace2PartsLength(shape, fwd) <= trace2PartsLength(shape, bwd) ? fwd : bwd;
+      parts.forEach(p=> trace2AppendAlongEdge(shape, p.edge, p.t0, p.t1));
+    }
+    state.trace2LastRef = snap.ref;
+  }
+
+  function trace1SharedVertexBridge(lastRef, snap){
+    const sa = shapeById(lastRef.shapeId), sb = shapeById(snap.ref.shapeId);
+    if(!sa || !sb) return false;
+    const tol = cmToPxAbs(2.2);
+    for(let ia=0; ia<sa.points.length; ia++){
+      const pa = sa.points[ia];
+      if(dist(snap.point, pa) > tol) continue;
+      for(let ib=0; ib<sb.points.length; ib++){
+        if(dist(pa, sb.points[ib]) > cmToPxAbs(0.2)) continue;
+        const refA = trace2RefFromVertex(lastRef.shapeId, ia, lastRef);
+        const refB = trace2RefFromVertex(snap.ref.shapeId, ib, snap.ref);
+        if(!refA || !refB) continue;
+        trace1AppendOnShape(sa, lastRef, refA);
+        if(dist(snap.point, pa) > 0.1) trace1AppendOnShape(sb, refB, snap.ref);
+        state.trace2LastRef = snap.ref;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function trace1TryBridgeAcross(lastRef, snap, lastPt){
+    const jx = trace2PickBridgeJunction(lastRef, snap, lastPt);
+    if(jx){
+      const refA = jx.refs.find(r=>r.shapeId===lastRef.shapeId);
+      const refB = jx.refs.find(r=>r.shapeId===snap.ref.shapeId);
+      if(refA && refB){
+        trace1AppendOnShape(shapeById(lastRef.shapeId), lastRef, refA);
+        if(dist(snap.point, jx.point) > 0.1 || refB.edgeIdx !== snap.ref.edgeIdx || Math.abs(refB.t - snap.ref.t) > 0.02){
+          trace1AppendOnShape(shapeById(snap.ref.shapeId), refB, snap.ref);
+        }
+        state.trace2LastRef = snap.ref;
+        return true;
+      }
+    }
+    return trace1SharedVertexBridge(lastRef, snap);
+  }
+
+  function trace1HandleBoundaryClick(pos, target, forcedSnap, preferUnder){
+    if(target && target.getAttribute){
+      const jxIdx = target.getAttribute('data-trace2-jx');
+      if(jxIdx != null && state.trace2IxList && state.trace2IxList[+jxIdx]){
+        forcedSnap = trace2SnapFromIx(state.trace2IxList[+jxIdx]);
+        pos = forcedSnap.point;
+      }
+      const edgeShapeId = target.getAttribute('data-shape-edge');
+      if(edgeShapeId!==null && target.hasAttribute('data-edge-index')){
+        const srcShape = shapeById(+edgeShapeId);
+        const idx = +target.getAttribute('data-edge-index');
+        trace1AppendFullEdge(srcShape, idx);
+        state.trace2LastRef = {shapeId:srcShape.id, edgeIdx:idx, t:1};
+        state.trace1LastCutlineRef = null;
+        return;
+      }
+    }
+    const snap = forcedSnap || trace2Snap(pos, !!preferUnder);
+    if(!snap) return;
+    state.trace1LastCutlineRef = null;
+    const tr = state.trace;
+    const lastRef = state.trace2LastRef;
+    const CONNECT = cmToPxAbs(1);
+
+    if(!tr.points.length){
+      tr.points.push({...snap.point});
+      state.trace2LastRef = snap.ref;
+      return;
+    }
+
+    const lastPt = tr.points[tr.points.length-1];
+
+    if(lastRef && lastRef.shapeId !== snap.ref.shapeId){
+      if(dist(lastPt, snap.point) <= CONNECT){
+        state.trace2LastRef = snap.ref;
+        return;
+      }
+      if(trace1TryBridgeAcross(lastRef, snap, lastPt)) return;
+      const stat = document.getElementById('statSel');
+      if(stat) stat.textContent = 'Trace: click a teal junction dot, or a corner on the next piece where outlines meet.';
+      return;
+    }
+
+    if(!lastRef){
+      trace2PushChain([snap.point]);
+      state.trace2LastRef = snap.ref;
+      return;
+    }
+
+    const shape = shapeById(lastRef.shapeId);
+    if(!shape) return;
+
+    if(lastRef.edgeIdx === snap.ref.edgeIdx){
+      trace1AppendEdgeSpan(shape, lastRef.edgeIdx, lastRef.t, snap.ref.t);
+    } else {
+      trace1AppendOnShape(shape, lastRef, snap.ref);
+    }
+    state.trace2LastRef = snap.ref;
+  }
+
+  function pickVertexAtClick(pos, preferUnder){
+    const maxV = cmToPxAbs(1.8);
+    const hits = [];
+    state.shapes.forEach((s, z)=>{
+      if(s.mirrorOf) return;
+      s.points.forEach((p, idx)=>{
+        const d = dist(p, pos);
+        if(d <= maxV) hits.push({shapeId:s.id, index:idx, dist:d, z});
+      });
+    });
+    if(!hits.length) return null;
+    hits.sort((a,b)=> a.dist - b.dist);
+    const bestD = hits[0].dist;
+    const close = hits.filter(h=> h.dist <= bestD + 0.45);
+    if(preferUnder) return close.reduce((a,b)=> (a.z < b.z ? a : b));
+    return close.reduce((a,b)=>{
+      if(a.dist < b.dist - 0.01) return a;
+      if(b.dist < a.dist - 0.01) return b;
+      return a.z > b.z ? a : b;
+    });
+  }
+
+  function pickEdgeAtClick(pos, preferUnder){
+    let best = null;
+    state.shapes.forEach((s, z)=>{
+      if(s.mirrorOf) return;
+      const ep = pickEdgeForNotchTool(s, pos);
+      if(!ep) return;
+      const cand = {shapeId:s.id, edgeIndex:ep.edgeIndex, dist:ep.dist, z};
+      if(!best || cand.dist < best.dist - 0.35) best = cand;
+      else if(Math.abs(cand.dist - best.dist) <= 0.5){
+        if(preferUnder ? cand.z < best.z : cand.z > best.z) best = cand;
+      }
+    });
+    return best;
+  }
+
+  function pointInPolygon(pt, ring){
+    let inside = false;
+    for(let i=0, j=ring.length-1; i<ring.length; j=i++){
+      const xi=ring[i].x, yi=ring[i].y, xj=ring[j].x, yj=ring[j].y;
+      if(((yi>pt.y)!==(yj>pt.y)) && (pt.x < (xj-xi)*(pt.y-yi)/(yj-yi)+xi)) inside = !inside;
+    }
+    return inside;
+  }
+
+  function pickShapeBodyAt(pos, preferUnder){
+    const hits = [];
+    state.shapes.forEach((s, z)=>{
+      if(s.mirrorOf) return;
+      if(s.closed && s.points.length>=3 && pointInPolygon(pos, s.points)) hits.push({shapeId:s.id, z});
+    });
+    if(!hits.length) return null;
+    if(preferUnder) return hits.reduce((a,b)=> (a.z < b.z ? a : b));
+    return hits.reduce((a,b)=> (a.z > b.z ? a : b));
+  }
+
+  /** Tools that need clicks on piece fill (interior), not just edges. */
+  function pieceBodyPointerEventsForTool(tool, shape){
+    if(tool==='align') return 'none';
+  const hasInternalCuts = !!(shape.internalLines && shape.internalLines.length);
+    if((shape.mergeHalves && shape.mergeHalves.length || hasInternalCuts) && (tool==='select' || tool==='move')) return 'none';
+    if(!['select','button','dart','cutline','fillet','split','offset','fold','foldunfold','slash','mirror','seam','notch','transform'].includes(tool)) return 'none';
+    return shape.closed ? 'visibleFill' : 'visibleStroke';
+  }
+
+  function resolvePieceInteriorShapeId(pos, target){
+    if(target && target.getAttribute){
+      const body = target.getAttribute('data-shape-body');
+      if(body) return +body;
+    }
+    const pick = pickShapeBodyAt(pos, false);
+    return pick ? pick.shapeId : null;
+  }
+
+  /** Select tool hit test: explicit SVG target first, then vertex / edge / piece interior. */
+  function resolveSelectClick(pos, target, altKey){
+    const preferUnder = !!altKey;
+    if(target && target.getAttribute){
+      if(!preferUnder){
+        const clPt = target.getAttribute('data-cutline-point');
+        if(clPt!==null && target.hasAttribute('data-cutline-pt-index')){
+          return {action:'cutline-point', shapeId:+clPt, li:+target.getAttribute('data-cutline-line'),
+            pi:+target.getAttribute('data-cutline-pt-index')};
+        }
+        const ptShape = target.getAttribute('data-shape-point');
+        if(ptShape!==null && target.hasAttribute('data-point-index')){
+          const sh = shapeById(+ptShape);
+          const idx = +target.getAttribute('data-point-index');
+          const clNear = sh ? pickCutlinePointAt(pos, cmToPxAbs(1.6), sh.id) : null;
+          const vtx = sh && sh.points[idx];
+          if(clNear && vtx && dist(vtx, sh.internalLines[clNear.li].points[clNear.pi]) <= CUTLINE_VERTEX_BLOCK_PX()){
+            return {action:'cutline-point', shapeId:clNear.shapeId, li:clNear.li, pi:clNear.pi};
+          }
+          return {action:'point', shapeId:+ptShape, index:idx};
+        }
+        const edgeShape = target.getAttribute('data-shape-edge');
+        if(edgeShape!==null && target.hasAttribute('data-edge-index')){
+          return {action:'edge', shapeId:+edgeShape, edgeIndex:+target.getAttribute('data-edge-index')};
+        }
+        const body = target.getAttribute('data-shape-body');
+        if(body) return {action:'shape', shapeId:+body};
+      }
+    }
+    const clPick = pickCutlinePointAt(pos, cmToPxAbs(1.65));
+    const vPick = pickVertexAtClick(pos, preferUnder);
+    const ePick = pickEdgeAtClick(pos, preferUnder);
+    const bodyPick = pickShapeBodyAt(pos, preferUnder);
+    const maxV = cmToPxAbs(1.35);
+    const maxE = cmToPx(2.8);
+    if(clPick && (!vPick || clPick.dist <= vPick.dist + 0.15)) {
+      return {action:'cutline-point', shapeId:clPick.shapeId, li:clPick.li, pi:clPick.pi};
+    }
+    if(ePick && ePick.dist <= maxE){
+      if(!vPick || vPick.dist > maxV || ePick.dist <= vPick.dist + 0.2){
+        return {action:'edge', shapeId:ePick.shapeId, edgeIndex:ePick.edgeIndex};
+      }
+    }
+    if(vPick && vPick.dist <= maxV){
+      const sh = shapeById(vPick.shapeId);
+      const block = sh && cutlinePointsNearVertex(sh, sh.points[vPick.index]);
+      if(block) return {action:'cutline-point', shapeId:vPick.shapeId, li:block.li, pi:block.pi};
+      return {action:'point', shapeId:vPick.shapeId, index:vPick.index};
+    }
+    if(bodyPick) return {action:'shape', shapeId:bodyPick.shapeId};
+    return null;
+  }
+
+  function beginSelectShapeDrag(shapeId, pos, opts){
+    opts = opts || {};
+    const grabExtra = opts.moveGrabIndex != null ? {moveGrabIndex: opts.moveGrabIndex} : {};
+    const shape = shapeById(shapeId);
+    if(!shape) return false;
+    if(shape.independentSelect){
+      state.drag=Object.assign({type:'shape', shapeId, startMouse:pos, startPoints: shape.points.map(p=>({...p})),
+        startGrainline: shape.grainline ? {a:{...shape.grainline.a}, b:{...shape.grainline.b}} : null,
+        startControls: shape.segControl.map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null),
+        startCutlines: (shape.internalLines||[]).map(l=>l.points.map(p=>({...p}))),
+        startCutlineControls: (shape.internalLines||[]).map(l=>(l.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null)),
+        startButtonPoints: (shape.buttonPoints||[]).map(bp=>({x:bp.x,y:bp.y})),
+        startMirrorAxis: mirrorDraftDragSnapshot(shape),
+        startMergeHalves: cloneMergeHalves(shape.mergeHalves)}, grabExtra);
+      return true;
+    }
+    const cluster = connectedShapeCluster(shapeId);
+    if(cluster.length > 1){
+      beginMultiShapeDrag(pos, cluster);
+      return true;
+    }
+    state.drag=Object.assign({type:'shape', shapeId, startMouse:pos, startPoints: shape.points.map(p=>({...p})),
+      startGrainline: shape.grainline ? {a:{...shape.grainline.a}, b:{...shape.grainline.b}} : null,
+      startControls: shape.segControl.map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null),
+      startCutlines: (shape.internalLines||[]).map(l=>l.points.map(p=>({...p}))),
+      startCutlineControls: (shape.internalLines||[]).map(l=>(l.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null)),
+      startButtonPoints: (shape.buttonPoints||[]).map(bp=>({x:bp.x,y:bp.y})),
+      startMirrorAxis: mirrorDraftDragSnapshot(shape),
+      startMergeHalves: cloneMergeHalves(shape.mergeHalves)}, grabExtra);
+    return true;
+  }
+
+  function isVertexMoveStuck(shape, idx){
+    return !!(shape && shape.pointSticks && shape.pointSticks[idx]);
+  }
+  /** After Move-tool drag: align vertex onto a nearby corner and remember the link until next Ctrl move. */
+  function recordMoveVertexStick(shape, idx){
+    if(!shape || idx == null) return;
+    const p = shape.points[idx];
+    if(!p) return;
+    const stick = findNearestStickVertex(p, shape.id, idx, cmToPxAbs(1.5));
+    if(!stick) return;
+    const tgtShape = shapeById(stick.shapeId);
+    const tp = tgtShape && tgtShape.points[stick.index];
+    if(!tp) return;
+    const dx = tp.x - p.x, dy = tp.y - p.y;
+    if(dx || dy) translateShape(shape, dx, dy);
+    if(!shape.pointSticks) shape.pointSticks = {};
+    shape.pointSticks[idx] = {shapeId: stick.shapeId, index: stick.index};
+  }
+
+  function pickSelectThroughAt(pos){
+    const maxV = cmToPxAbs(1.8);
+    const maxE = cmToPx(2.2);
+    const verts = [];
+    state.shapes.forEach((s, z)=>{
+      s.points.forEach((p, idx)=>{
+        const d = dist(p, pos);
+        if(d <= maxV) verts.push({shapeId:s.id, index:idx, point:p, dist:d, z});
+      });
+    });
+    if(verts.length){
+      verts.sort((a,b)=> a.dist - b.dist);
+      const bestD = verts[0].dist;
+      const tied = verts.filter(v=> v.dist <= bestD + 0.45);
+      const pick = tied.reduce((a,b)=> (a.z < b.z ? a : b));
+      return {type:'point', shapeId:pick.shapeId, index:pick.index, point:pick.point};
+    }
+    let bestE = null;
+    state.shapes.forEach((s, z)=>{
+      const ep = pickEdgeForNotchTool(s, pos);
+      if(!ep) return;
+      const cand = {shapeId:s.id, edgeIndex:ep.edgeIndex, dist:ep.dist, z, t:ep.t};
+      if(!bestE || cand.dist < bestE.dist - 0.35) bestE = cand;
+      else if(Math.abs(cand.dist - bestE.dist) <= 0.5 && cand.z < bestE.z) bestE = cand;
+    });
+    if(bestE && bestE.dist <= maxE) return {type:'edge', shapeId:bestE.shapeId, edgeIndex:bestE.edgeIndex};
+    return null;
+  }
+
+  function startSelectPointDrag(shapeId, idx, pos){
+    state.selectedShapeId = shapeId;
+    state.selectedPointIndex = idx;
+    state.selectedEdge = null;
+    state.selectedCutline = null;
+    const shape = shapeById(shapeId);
+    if(!shape || shape.mirrorOf) return false;
+    dropMergeHalvesAfterBoundaryEdit(shape);
+    const p = shape.points[idx];
+    const next = shape.points[(idx+1) % shape.points.length];
+    if(next && next !== p){
+      state.insertForm.angle = Math.round(Math.atan2(next.y - p.y, next.x - p.x) * 180 / Math.PI);
+    }
+    state.drag = {type:'point', shapeId, index:idx, startMouse:pos, startPoint:{...p}};
+    return true;
+  }
+
+  function pickEdgeForNotchTool(shape, pos){
+    const maxPx = cmToPx(1.5);
+    const sc = segCount(shape);
+    let best = null;
+    for(let i=0;i<sc;i++){
+      const pick = findNearestPointOnEdge(shape, i, pos);
+      if(pick.dist<=maxPx && (!best || pick.dist<best.dist)) best = {edgeIndex:i, ...pick};
+    }
+    return best;
+  }
+  function applyNotchEdgeSelection(shape, pick){
+    if(!pick || !shape) return;
+    state.selectedEdge = {shapeId:shape.id, index:pick.edgeIndex};
+    state.selectedShapeId = shape.id;
+    state.editingNotch = null;
+    const edgeLenCm = pxToCm(edgeArcLengthPx(shape, pick.edgeIndex));
+    state.notchForm.dist = +Math.max(0, Math.min(edgeLenCm, pxToCm(pick.arcPx))).toFixed(2);
+  }
+  /** Notch ticks/V legs on screen & export: into the piece (toward centroid), not outward from the edge. */
+  function notchInwardNormal(shape, edgeIdx, t, nx, ny){
+    const {point} = edgePointAndNormal(shape, edgeIdx, t);
+    const c = centroid(shape.points);
+    const vx = c.x - point.x, vy = c.y - point.y;
+    const dot = nx*vx + ny*vy;
+    if(dot >= 0) return {nx, ny};
+    return {nx:-nx, ny:-ny};
+  }
+  /** Point + normals on a graded outline — same cubic/quadratic controls as the graded edge preview. */
+  function gradedEdgePointAndNormal(base, gradedPts, edgeIdx, t){
+    const n = gradedPts.length;
+    const a = gradedPts[edgeIdx], b = gradedPts[(edgeIdx+1)%n];
+    if(!a || !b) return null;
+    if(base.segCurve[edgeIdx]){
+      const ctrl0 = base.segControl[edgeIdx];
+      let ctrl;
+      if(Array.isArray(ctrl0)){
+        ctrl = [
+          {x:ctrl0[0].x+(a.x-base.points[edgeIdx].x), y:ctrl0[0].y+(a.y-base.points[edgeIdx].y)},
+          {x:ctrl0[1].x+(b.x-base.points[(edgeIdx+1)%n].x), y:ctrl0[1].y+(b.y-base.points[(edgeIdx+1)%n].y)},
+        ];
+      } else {
+        const c = ctrl0 || defaultControl(base.points[edgeIdx], base.points[(edgeIdx+1)%n]);
+        ctrl = {x:c.x+(a.x-base.points[edgeIdx].x), y:c.y+(a.y-base.points[edgeIdx].y)};
+      }
+      const p = bezierPoint(a,b,ctrl,t);
+      const d = bezierDerivative(a,b,ctrl,t);
+      const len = Math.hypot(d.x,d.y)||1;
+      return {point:p, nx:d.y/len, ny:-d.x/len, tx:d.x/len, ty:d.y/len};
+    }
+    const dx=b.x-a.x, dy=b.y-a.y, len=Math.hypot(dx,dy)||1;
+    return {point:{x:a.x+dx*t, y:a.y+dy*t}, nx:dy/len, ny:-dx/len, tx:dx/len, ty:dy/len};
+  }
+  function notchInwardNormalAtPoint(points, point, nx, ny){
+    const c = centroid(points);
+    const vx = c.x - point.x, vy = c.y - point.y;
+    const dot = nx*vx + ny*vy;
+    if(dot >= 0) return {nx, ny};
+    return {nx:-nx, ny:-ny};
+  }
+  /** SVG path `d` for a notch mark (preview / non-interactive). */
+  function notchMarkPathD(px, py, inx, iny, tx, ty, depthPx, halfW, type){
+    type = type || 'v';
+    if(type==='u'){
+      const p1={x:px-tx*halfW, y:py-ty*halfW};
+      const p2={x:px+tx*halfW, y:py+ty*halfW};
+      const p1o={x:p1.x+inx*depthPx, y:p1.y+iny*depthPx};
+      const p2o={x:p2.x+inx*depthPx, y:p2.y+iny*depthPx};
+      return 'M '+p1.x+' '+p1.y+' L '+p1o.x+' '+p1o.y+' L '+p2o.x+' '+p2o.y+' L '+p2.x+' '+p2.y;
+    }
+    if(type==='t'){
+      const tip = {x:px+inx*depthPx, y:py+iny*depthPx};
+      const c1 = {x:tip.x-tx*halfW, y:tip.y-ty*halfW};
+      const c2 = {x:tip.x+tx*halfW, y:tip.y+ty*halfW};
+      return 'M '+px+' '+py+' L '+tip.x+' '+tip.y+' M '+c1.x+' '+c1.y+' L '+c2.x+' '+c2.y;
+    }
+    if(type==='v'){
+      const vHalfW = halfW*0.4;
+      const p1={x:px-tx*vHalfW, y:py-ty*vHalfW};
+      const p2={x:px+tx*vHalfW, y:py+ty*vHalfW};
+      const tip={x:px+inx*depthPx, y:py+iny*depthPx};
+      return 'M '+p1.x+' '+p1.y+' L '+tip.x+' '+tip.y+' L '+p2.x+' '+p2.y;
+    }
+    return 'M '+px+' '+py+' L '+(px+inx*depthPx)+' '+(py+iny*depthPx);
+  }
+  function resolveGradedNotchGeo(base, gradedPts, nt, sizeIndex){
+    ensureNotchDistGrades(nt);
+    if(nt.edgeIndex==null || nt.edgeIndex >= segCount(base)) return null;
+    const adjust = notchSizeOnlyAdjustPx(nt, sizeIndex);
+    if(Math.abs(adjust) < 1e-6){
+      const along = notchProportionalDistPx(base, nt, sizeIndex);
+      const gradedLen = gradedEdgeArcLengthPx(base, nt.edgeIndex, sizeIndex);
+      const tGraded = gradedLen>0.0001 ? tFromArcLengthPxGraded(base, nt.edgeIndex, along, sizeIndex) : 0;
+      const geo = gradedEdgePointAndNormal(base, gradedPts, nt.edgeIndex, tGraded);
+      return geo ? {...geo, edgeIndex: nt.edgeIndex, t: tGraded} : null;
+    }
+    const along = notchDistAlongEdgePx(base, nt, sizeIndex);
+    const pick = pointAtBoundaryDistanceGraded(base, nt.edgeIndex, along, sizeIndex);
+    if(!pick) return gradedEdgePointAndNormal(base, gradedPts, nt.edgeIndex, nt.t);
+    const geo = gradedEdgePointAndNormal(base, gradedPts, pick.edgeIdx, pick.t);
+    return geo ? {...geo, edgeIndex: pick.edgeIdx, t: pick.t} : null;
+  }
+  function notchMarksPickableOnCanvas(){
+    return state.tool==='notch' || state.tool==='grade';
+  }
+  function appendGradedNotchMarks(parent, base, gradedPts, color, sizeIndex){
+    const pickable = notchMarksPickableOnCanvas();
+    (base.notches||[]).forEach((nt,ni)=>{
+      if(nt.edgeIndex==null || nt.edgeIndex >= segCount(base)) return;
+      const geo = resolveGradedNotchGeo(base, gradedPts, nt, sizeIndex);
+      if(!geo) return;
+      const {point:{x:px,y:py}, nx, ny, tx, ty} = geo;
+      const {nx:inx, ny:iny} = notchInwardNormalAtPoint(gradedPts, {x:px,y:py}, nx, ny);
+      const depthPx = nt.depth;
+      const halfW = (nt.width||cmToPx(0.25))/2;
+      const d = notchMarkPathD(px, py, inx, iny, tx, ty, depthPx, halfW, nt.type||'v');
+      const isSel = notchHighlightOnSize(base, ni, sizeIndex);
+      const stroke = isSel ? '#ffd23f' : color;
+      const sw = isSel ? 2.4 : 1.5;
+      if(pickable){
+        parent.appendChild(svgEl('path',{d, fill:'none', stroke:'transparent', 'stroke-width':16,
+          'data-shape-notch':base.id,'data-notch-index':ni,'data-grade-preview-size':sizeIndex, style:'cursor:pointer'}));
+      }
+      parent.appendChild(svgEl('path',{d, fill:'none', stroke, 'stroke-width':sw, opacity:0.95, 'pointer-events':'none'}));
+    });
+  }
+  function lineIntersect(p1,p2,p3,p4){
+    const d1x=p2.x-p1.x, d1y=p2.y-p1.y, d2x=p4.x-p3.x, d2y=p4.y-p3.y;
+    const denom = d1x*d2y - d1y*d2x;
+    if(Math.abs(denom)<1e-6) return null;
+    const t = ((p3.x-p1.x)*d2y - (p3.y-p1.y)*d2x)/denom;
+    return {x:p1.x+d1x*t, y:p1.y+d1y*t};
+  }
+  function roundCornerArc(corner, ob, oa2, steps){
+    // interpolate the radius along the arc (not a single averaged radius) so it connects exactly
+    // to both ob and oa2 with no jump — a fixed averaged radius only looks right when both sides
+    // have similar offsets, and visibly breaks (the arc lands at the wrong distance from the
+    // corner entirely) whenever they differ a lot, e.g. an offset edge next to an unset one
+    const rOb = dist(corner,ob), rOa2 = dist(corner,oa2);
+    // If either side has (essentially) no seam allowance, that offset point *is* the corner —
+    // there's no direction to measure an angle from (atan2 of a zero-length vector returns an
+    // arbitrary 0 rather than "no direction"), and sweeping the arc toward that bogus angle while
+    // the radius shrinks to 0 sent the curve looping out past the corner and back instead of
+    // meeting it cleanly. With nothing to round on that side, just go straight there.
+    if(rOb<0.01 || rOa2<0.01) return [];
+    const a1 = Math.atan2(ob.y-corner.y, ob.x-corner.x);
+    let a2 = Math.atan2(oa2.y-corner.y, oa2.x-corner.x);
+    let diff = a2-a1;
+    while(diff>Math.PI) diff-=2*Math.PI;
+    while(diff<-Math.PI) diff+=2*Math.PI;
+    const pts=[];
+    for(let s=1;s<steps;s++){
+      const t=s/steps, a=a1+diff*t;
+      const r = rOb + (rOa2-rOb)*t;
+      pts.push({x:corner.x+Math.cos(a)*r, y:corner.y+Math.sin(a)*r});
+    }
+    return pts;
+  }
+  function perpCorner(oa, ob, oa2, ob2, ref){
+    // squares the corner off as a right-angle step, following just one edge's direction
+    if(ref==='prev'){
+      const dx=ob.x-oa.x, dy=ob.y-oa.y, len=Math.hypot(dx,dy)||1;
+      const dir={x:dx/len,y:dy/len}, perp={x:-dir.y,y:dir.x};
+      const ix = lineIntersect(ob, {x:ob.x+dir.x,y:ob.y+dir.y}, oa2, {x:oa2.x+perp.x,y:oa2.y+perp.y});
+      return ix ? [ob, ix, oa2] : [ob, oa2];
+    } else {
+      const dx=oa2.x-ob2.x, dy=oa2.y-ob2.y, len=Math.hypot(dx,dy)||1;
+      const dir={x:dx/len,y:dy/len}, perp={x:-dir.y,y:dir.x};
+      const ix = lineIntersect(oa2, {x:oa2.x+dir.x,y:oa2.y+dir.y}, ob, {x:ob.x+perp.x,y:ob.y+perp.y});
+      return ix ? [ob, ix, oa2] : [ob, oa2];
+    }
+  }
+  // closes an open end of a seam-allowance run back to the piece's actual corner point,
+  // instead of leaving a floating tick disconnected from the outline.
+  function endCapTick(cornerPt, atPoint){
+    return [cornerPt, atPoint];
+  }
+  // Computes the join point(s) between two adjacent seamed edges' offset outlines, per corner style.
+  function seamCornerPoints(style, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB){
+    const pts=[];
+    if(style==='bevel'){
+      pts.push(ob, oa2);
+    } else if(style==='round'){
+      pts.push(ob);
+      roundCornerArc(cornerPt, ob, oa2, 6).forEach(p=>pts.push(p));
+      pts.push(oa2);
+    } else if(style==='perp-prev' || style==='perp-next'){
+      const pc = perpCorner(obTangentFrom,ob,oa2,ob2, style==='perp-prev'?'prev':'next');
+      // Same safety net as the miter case below: perpCorner extends one edge's direction until it
+      // hits a perpendicular through the other side, and near-parallel edges can push that point
+      // absurdly far away (a real case: a 1123-unit jump was found here on an otherwise ~30-unit-
+      // scale piece). No single style should be able to blow the corner out that far, so fall back
+      // to a plain bevel join when it does.
+      const perpLimit = Math.max(seamA, seamB)*4 + 10;
+      const mid = pc[Math.floor(pc.length/2)] || ob;
+      if(pc.length && dist(mid, cornerPt) <= perpLimit) pts.push(...pc);
+      else pts.push(ob, oa2);
+    } else if(style==='perp-sym'){
+      // Perpendicular (Prev) and (Next) each square the corner off by following just one edge's
+      // direction, which favors that edge and pulls the step off-center when the two seam amounts
+      // differ. This splits the difference: compute both one-sided steps and use their midpoint, so
+      // the step lands evenly between the two edges instead of favoring whichever one you picked.
+      const pcPrev = perpCorner(obTangentFrom,ob,oa2,ob2,'prev');
+      const pcNext = perpCorner(obTangentFrom,ob,oa2,ob2,'next');
+      const perpLimit = Math.max(seamA, seamB)*4 + 10;
+      const stepPrev = pcPrev.length>1 ? pcPrev[1] : null;
+      const stepNext = pcNext.length>1 ? pcNext[1] : null;
+      if(stepPrev && stepNext && dist(stepPrev,cornerPt)<=perpLimit && dist(stepNext,cornerPt)<=perpLimit){
+        pts.push(ob, {x:(stepPrev.x+stepNext.x)/2, y:(stepPrev.y+stepNext.y)/2}, oa2);
+      } else pts.push(ob, oa2); // no clean symmetric step (near-parallel edges) — plain bevel instead
+    } else if(style==='notch'){
+      // Cuts a V-shaped wedge out of the seam allowance, routing it straight into the piece's actual
+      // corner point instead of building an outward apex — the technique used on concave/tight
+      // corners (inside curves, dart legs, notch points) so the allowance doesn't bunch up when the
+      // seam is pressed or turned. No intersection math needed since it always just goes via the
+      // corner itself, so there's no degenerate/far-spike case to guard against like Miter or Clip.
+      pts.push(ob, cornerPt, oa2);
+    } else if(style==='square'){
+      // Squares the corner off into a right-angle step tab — like a folded box or bag corner —
+      // instead of a diagonal (Bevel) or a point (Miter). Built as a parallelogram completion: the
+      // step point is `ob` shifted by the same vector that runs from the corner to `oa2`, so the two
+      // new edges come out exactly parallel to the original ones. That's an exact right angle when
+      // the piece's corner itself is 90° (the normal case this style is meant for — box/gusset
+      // corners), and a reasonable straight-line approximation otherwise, with no intersection math
+      // needed so there's no far-spike case to guard against.
+      pts.push(ob, {x: ob.x + (oa2.x-cornerPt.x), y: ob.y + (oa2.y-cornerPt.y)}, oa2);
+    } else if(style==='flag'){
+      // Extends the *next* edge's own offset line past the corner to a peak (sized proportionally
+      // to that edge's seam allowance, so the flag scales with the piece), then drops in a true
+      // vertical line — constant x, not perpendicular to either edge's own angle — before closing
+      // back to the corner. This is deliberately different from Perpendicular (Prev/Next), which
+      // both square off relative to an edge's own direction; here the drop is always straight up/
+      // down regardless of how the edges are angled, which is what a hand-drawn reference for this
+      // style specifically called for.
+      const dx=oa2.x-ob2.x, dy=oa2.y-ob2.y, len=Math.hypot(dx,dy)||1;
+      if(len>0.01 && seamB>0.01){
+        const dir={x:dx/len,y:dy/len};
+        const peak = {x:oa2.x+dir.x*seamB, y:oa2.y+dir.y*seamB};
+        const drop = {x:peak.x, y:cornerPt.y};
+        pts.push(ob, peak, drop, oa2);
+      } else pts.push(ob, oa2); // next edge has no length/seam to extend along — plain bevel instead
+    } else {
+      const ix = lineIntersect(obTangentFrom,ob,oa2,ob2);
+      // A miter join only makes sense if the intersection point is actually "past" both ob and oa2
+      // (i.e. the two offset edges are opening away from each other toward it) — at a sharp or
+      // near-tangent point (like a mirror/fold tip), the edges are curving back toward each other
+      // instead, so the "intersection" ends up behind one or both edges and the miter overlaps
+      // itself instead of extending outward. Checking that direction, on top of the distance limit,
+      // catches the overlap case the plain distance check alone was missing.
+      const seamAvg = (seamA+seamB)/2 || 1;
+      const pastOb = ix && ((ix.x-obTangentFrom.x)*(ob.x-obTangentFrom.x) + (ix.y-obTangentFrom.y)*(ob.y-obTangentFrom.y)) >= -seamAvg*0.5;
+      const pastOa2 = ix && ((ix.x-ob2.x)*(oa2.x-ob2.x) + (ix.y-ob2.y)*(oa2.y-ob2.y)) >= -seamAvg*0.5;
+      const miterLimit = Math.max(seamA, seamB)*3 + 6;
+      if(style==='clip'){
+        // Bulk-reducing point: build the corner exactly like a normal mitered point (so the seam
+        // allowance still comes to a full point along most of its length), then trim just the very
+        // tip off with a small flat facet. This is the standard "clip the corner" technique used on
+        // collar points, cuffs, and other sharp corners so they lie flat once turned right-side-out.
+        // Unlike Bevel — which cuts a full diagonal across the whole gap between ob and oa2 no matter
+        // how wide that gap is — the trim here is always small and proportional to the seam allowance.
+        if(ix && pastOb && pastOa2 && dist(ix, cornerPt) <= miterLimit){
+          const clip = Math.min(seamAvg*0.5, dist(ix,ob)*0.9, dist(ix,oa2)*0.9);
+          const d1 = {x:ob.x-ix.x, y:ob.y-ix.y}, l1 = Math.hypot(d1.x,d1.y)||1;
+          const d2 = {x:oa2.x-ix.x, y:oa2.y-ix.y}, l2 = Math.hypot(d2.x,d2.y)||1;
+          pts.push(ob, {x:ix.x+d1.x/l1*clip, y:ix.y+d1.y/l1*clip}, {x:ix.x+d2.x/l2*clip, y:ix.y+d2.y/l2*clip}, oa2);
+        } else pts.push(ob, oa2); // no clean apex to clip (very shallow/near-tangent corner) — plain bevel instead
+      } else if(ix && pastOb && pastOa2 && dist(ix, cornerPt) <= miterLimit) pts.push(ix);
+      else pts.push(ob, oa2); // miter would spike out unreasonably far or fold back on itself — bevel instead
+    }
+    return pts;
+  }
+  function segIntersect2(p1,p2,p3,p4){
+    const d1x=p2.x-p1.x, d1y=p2.y-p1.y, d2x=p4.x-p3.x, d2y=p4.y-p3.y;
+    const denom = d1x*d2y - d1y*d2x;
+    if(Math.abs(denom)<1e-9) return null;
+    const t = ((p3.x-p1.x)*d2y - (p3.y-p1.y)*d2x)/denom;
+    const u = ((p3.x-p1.x)*d1y - (p3.y-p1.y)*d1x)/denom;
+    if(t>0.001 && t<0.999 && u>0.001 && u<0.999) return {x:p1.x+t*d1x, y:p1.y+t*d1y};
+    return null;
+  }
+  // Removes self-crossing loops from an offset polyline (seam allowance or cut path). A wide seam
+  // allowance relative to how tightly a curve bends can make the offset line fold back over itself
+  // mid-curve — not just at a corner join — which no corner style (miter/bevel/round) can prevent,
+  // since those only control how two edges meet, not what happens along a curve's own length.
+  // This finds the first place the polyline crosses itself and splices that loop out, repeating
+  // until the line is clean (capped so a pathological shape can't hang the app).
+  function removeSelfLoops(points, closed){
+    let pts = points.slice();
+    for(let iter=0; iter<40 && pts.length>3; iter++){
+      const n = pts.length;
+      const sc = closed ? n : n-1;
+      let found = null;
+      for(let i=0;i<sc && !found;i++){
+        for(let j=i+2;j<sc;j++){
+          if(closed && i===0 && j===sc-1) continue; // adjacent wraparound, not a real crossing
+          const ix = segIntersect2(pts[i], pts[(i+1)%n], pts[j], pts[(j+1)%n]);
+          if(ix){ found = {i,j,ix}; break; }
+        }
+      }
+      if(!found) break;
+      pts = pts.slice(0, found.i+1).concat([found.ix]).concat(pts.slice(found.j+1));
+    }
+    return pts;
+  }
+  /** Straight corners use mitered seam joins even if corner style is still 'round' on legacy pieces. */
+  function seamCornerStyleAt(shape, cornerIdx){
+    const style = (shape.cornerStyles && shape.cornerStyles[cornerIdx]) || 'miter';
+    if(style !== 'round' && style !== 'bevel') return style;
+    const n = shape.points.length;
+    const sc = segCount(shape);
+    const prevEdge = shape.closed ? (cornerIdx - 1 + n) % n : cornerIdx - 1;
+    const nextEdge = cornerIdx < sc ? cornerIdx : -1;
+    const prevStraight = prevEdge >= 0 && prevEdge < sc && !shape.segCurve[prevEdge];
+    const nextStraight = nextEdge >= 0 && !shape.segCurve[nextEdge];
+    if(prevStraight && nextStraight) return 'miter';
+    return style;
+  }
+  function buildSeamPolylines(shape){
+    // returns continuous seam-allowance polylines — joined at corners where consecutive
+    // edges both carry a seam value (using each corner's own style), broken wherever seam
+    // coverage stops (matches real patterns where allowance is only applied to some edges),
+    // with a small end-cap tick marking where a seam run starts/ends without a seamed neighbor.
+    const sc = segCount(shape);
+    const n = shape.points.length;
+    const offsets = new Array(sc).fill(null);
+    for(let i=0;i<sc;i++){
+      // edgeCutPoints already samples this edge, offsets it by the seam allowance, AND cuts a real
+      // V-nick into the point sequence wherever a V notch sits — reusing it here means the seam
+      // line you see on screen/in the PDF matches the nick that export files actually cut, instead
+      // of a smooth uncut line with a separate mark floating next to it.
+      if(shape.edgeSeam[i]) offsets[i] = edgeCutPoints(shape, i);
+    }
+    const polylines = [];
+    let current = null;
+    for(let i=0;i<sc;i++){
+      if(!offsets[i]){ if(current && current.length>1) polylines.push(current); current=null; continue; }
+      const oa = offsets[i][0], ob = offsets[i][offsets[i].length-1];
+      // for corner-join math, use the curve's local tangent near this end (not the far chord) —
+      // otherwise a curved edge's seam corner gets computed as if the edge were straight.
+      const obTangentFrom = offsets[i].length>2 ? offsets[i][offsets[i].length-2] : oa;
+      const prevIdx = i>0 ? i-1 : (shape.closed ? sc-1 : -1);
+      if(!current){
+        const prevSeamed = prevIdx>=0 && offsets[prevIdx];
+        if(prevSeamed){
+          // this run wraps around from the piece's last edge (only possible at i===0 on a closed,
+          // fully-seamed piece) — seed it with the SAME mitred corner point the wrap-around join
+          // computes below, instead of the raw unmitred offset point, so the ring actually closes.
+          const prevOffsets = offsets[prevIdx];
+          const prevOb = prevOffsets[prevOffsets.length-1];
+          const prevObTangentFrom = prevOffsets.length>2 ? prevOffsets[prevOffsets.length-2] : prevOffsets[0];
+          const ob2 = offsets[i].length>1 ? offsets[i][1] : oa;
+          const cornerStyle0 = seamCornerStyleAt(shape, i);
+          current = seamCornerPoints(cornerStyle0, prevObTangentFrom, prevOb, oa, ob2, shape.points[i], shape.edgeSeam[prevIdx], shape.edgeSeam[i]);
+        } else {
+          current = [oa];
+          polylines.push(endCapTick(shape.points[i], oa));
+        }
+      }
+      for(let k=1;k<offsets[i].length-1;k++) current.push(offsets[i][k]); // interior curve samples, if any
+      const nextIdx = i+1<sc ? i+1 : (shape.closed ? 0 : -1);
+      const cornerStyle = seamCornerStyleAt(shape, (i+1)%n);
+      if(nextIdx>=0 && offsets[nextIdx]){
+        const oa2 = offsets[nextIdx][0], ob2 = offsets[nextIdx][1];
+        const cornerPt = shape.points[(i+1)%n];
+        seamCornerPoints(cornerStyle, obTangentFrom, ob, oa2, ob2, cornerPt, shape.edgeSeam[i], shape.edgeSeam[nextIdx]).forEach(p=>current.push(p));
+      } else {
+        current.push(ob);
+        polylines.push(endCapTick(shape.points[(i+1)%n], ob));
+        polylines.push(current);
+        current = null;
+      }
+    }
+    if(current && current.length>1) polylines.push(current);
+    return polylines.map(pl => removeSelfLoops(pl, false));
+  }
+
+  // ---------- path building ----------
+  function buildPathD(shape){
+    const n = shape.points.length;
+    const sc = segCount(shape);
+    let d = 'M '+shape.points[0].x+' '+shape.points[0].y+' ';
+    for(let i=0;i<sc;i++){
+      const a = shape.points[i], b = shape.points[(i+1)%n];
+      if(shape.segCurve[i]){
+        const ctrl = shape.segControl[i];
+        if(Array.isArray(ctrl)){
+          d += 'C '+ctrl[0].x+' '+ctrl[0].y+' '+ctrl[1].x+' '+ctrl[1].y+' '+b.x+' '+b.y+' ';
+        } else {
+          const c = ctrl || straightQuadraticControl(a,b);
+          d += 'Q '+c.x+' '+c.y+' '+b.x+' '+b.y+' ';
+        }
+      } else {
+        d += 'L '+b.x+' '+b.y+' ';
+      }
+    }
+    if(shape.closed) d += 'Z';
+    return d;
+  }
+
+  function segmentPathD(shape, i){
+    const n = shape.points.length;
+    const [a,b] = edgeEndpoints(shape,i);
+    let d = 'M '+a.x+' '+a.y+' ';
+    if(shape.segCurve[i]){
+      const ctrl = shape.segControl[i];
+      if(Array.isArray(ctrl)){
+        d += 'C '+ctrl[0].x+' '+ctrl[0].y+' '+ctrl[1].x+' '+ctrl[1].y+' '+b.x+' '+b.y+' ';
+      } else {
+        const c = ctrl || straightQuadraticControl(a,b);
+        d += 'Q '+c.x+' '+c.y+' '+b.x+' '+b.y+' ';
+      }
+    } else {
+      d += 'L '+b.x+' '+b.y+' ';
+    }
+    return d;
+  }
+
+  /** In-progress Trace buffer — same segment rules as buildPathD (cubic + quadratic). */
+  function traceBufferPathD(tr){
+    const pts = tr.points;
+    if(pts.length < 2) return '';
+    let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+    for(let i=1;i<pts.length;i++){
+      const a=pts[i-1], b=pts[i];
+      if(tr.segCurve[i-1]){
+        const ctrl = tr.segControl[i-1];
+        if(Array.isArray(ctrl)){
+          d += 'C '+ctrl[0].x+' '+ctrl[0].y+' '+ctrl[1].x+' '+ctrl[1].y+' '+b.x+' '+b.y+' ';
+        } else {
+          const c = ctrl || straightQuadraticControl(a,b);
+          d += 'Q '+c.x+' '+c.y+' '+b.x+' '+b.y+' ';
+        }
+      } else {
+        d += 'L '+b.x+' '+b.y+' ';
+      }
+    }
+    return d;
+  }
+
+  // ---------- rendering ----------
+  /** Convert a desired on-screen radius (CSS px) to SVG user units for the current viewBox + stage size. */
+  function svgScreenPxToUser(nominalPx){
+    const stage = getStage();
+    const rect = stage && stage.getBoundingClientRect();
+    const stageW = rect && rect.width >= 2 ? rect.width : VIEW_W;
+    return nominalPx * (view.w / stageW);
+  }
+  function svgEl(tag, attrs){
+    const e=document.createElementNS(SVGNS,tag);
+    for(const k in attrs){
+      let v = attrs[k];
+      if(tag==='circle' && k==='r') v = svgScreenPxToUser(v);
+      e.setAttribute(k,v);
+    }
+    return e;
+  }
+
+  function renderGrid(){
+    const g = svgEl('g', {});
+    const W=VIEW_W, H=VIEW_H;
+    const ui = uiColors();
+    const unitPx = state.unit==='in' ? PX_PER_CM*CM_PER_INCH : PX_PER_CM;
+    const pad = unitPx * 3;
+    const x0 = Math.floor((view.x - pad) / unitPx) * unitPx;
+    const x1 = Math.ceil((view.x + view.w + pad) / unitPx) * unitPx;
+    const y0 = Math.floor((view.y - pad) / unitPx) * unitPx;
+    const y1 = Math.ceil((view.y + view.h + pad) / unitPx) * unitPx;
+  // Fill the visible viewport (not only 0..VIEW_W/H), so zoom-fit above y=0 or past the sheet still shows grid.
+    g.appendChild(svgEl('rect', {x:x0, y:y0, width:Math.max(unitPx, x1-x0), height:Math.max(unitPx, y1-y0), fill:ui.canvasFill, 'pointer-events':'none'}));
+    for(let x=x0;x<=x1;x+=unitPx){
+      const major = Math.round(x/unitPx)%5===0;
+      g.appendChild(svgEl('line',{x1:x,y1:y0,x2:x,y2:y1, stroke:major?ui.gridMajor:ui.gridMinor,'stroke-width':major?1:0.6}));
+    }
+    for(let y=y0;y<=y1;y+=unitPx){
+      const major = Math.round(y/unitPx)%5===0;
+      g.appendChild(svgEl('line',{x1:x0,y1:y,x2:x1,y2:y, stroke:major?ui.gridMajor:ui.gridMinor,'stroke-width':major?1:0.6}));
+    }
+    for(let x=x0;x<=x1;x+=unitPx*5){
+      const t=svgEl('text',{x:x+3,y:Math.max(12,y0+10),fill:ui.gridLabel,'font-size':9}); t.textContent=Math.round(x/unitPx)+state.unit; g.appendChild(t);
+    }
+    for(let y=Math.max(y0,unitPx*5);y<=y1;y+=unitPx*5){
+      const t=svgEl('text',{x:Math.max(3,x0+4),y:y-2,fill:ui.gridLabel,'font-size':9}); t.textContent=Math.round(y/unitPx); g.appendChild(t);
+    }
+    return g;
+  }
+
+  // render() rebuilds the side panel's HTML too, which would normally steal focus out of whatever
+  // input the user is actively typing in. This wrapper remembers which field (by id) and cursor
+  // position was focused, re-renders, then restores both — so a live preview can re-render on every
+  // keystroke without breaking typing.
+  function renderPreserveFocus(opts){
+    opts = opts || {};
+    const el = focusedEl();
+    const id = el && el.id;
+    const selStart = el && el.selectionStart, selEnd = el && el.selectionEnd;
+    render(opts);
+    if(id){
+      const again = document.getElementById(id);
+      if(again && again.focus){
+        again.focus();
+        if(typeof selStart==='number' && again.setSelectionRange){
+          try{ again.setSelectionRange(selStart, selEnd); }catch(e){}
+        }
+      }
+    }
+  }
+  function render(opts){
+    opts = opts || {};
+    syncMirroredShapes();
+    ensureOpenLinesIndependent();
+    syncMergePanelFromShapes();
+    if(!opts.skipHistory) recordHistoryIfChanged();
+    svg = getStage();
+    try {
+    if(!svg) throw new Error('missing #stage');
+    const ui = uiColors();
+    svg.innerHTML='';
+    if(state.view.showGrid) svg.appendChild(renderGrid());
+    if(state.view.showAxis){
+      const ax = svgEl('g', {'pointer-events':'none'});
+      ax.appendChild(svgEl('line',{x1:0,y1:0,x2:VIEW_W,y2:0,stroke:'#94a3b8','stroke-width':1.2,'stroke-dasharray':'4,4'}));
+      ax.appendChild(svgEl('line',{x1:0,y1:0,x2:0,y2:VIEW_H,stroke:'#94a3b8','stroke-width':1.2,'stroke-dasharray':'4,4'}));
+      svg.appendChild(ax);
+    }
+    if(state.traceImage){
+      svg.appendChild(svgEl('image',{x:0,y:0,width:state.traceImage.w,height:state.traceImage.h,
+        href:state.traceImage.href, opacity:0.55, 'pointer-events':'none'}));
+    }
+
+    state.shapes.forEach(shape=>{
+      const g = svgEl('g', state.tool==='marker' ? {'data-shape':shape.id, opacity:0.16, 'pointer-events':'none'} : {'data-shape':shape.id});
+      const selected = shape.id===state.selectedShapeId || state.multiSelect.includes(shape.id);
+      const n = shape.points.length, sc = segCount(shape);
+
+      // seam allowance — continuous, mitered outline
+      buildSeamPolylines(shape).forEach(pts=>{
+        let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+        for(let k=1;k<pts.length;k++) d += 'L '+pts[k].x+' '+pts[k].y+' ';
+        g.appendChild(svgEl('path',{d, fill:'none', stroke:'#f0a960','stroke-width':1.4,'stroke-dasharray':'5,4',opacity:.9, 'pointer-events':'none'}));
+      });
+
+      // main path
+      const sw = shape.strokeWidth != null ? shape.strokeWidth : 1.4;
+      const fo = shape.fillOpacity != null ? shape.fillOpacity : 0.13;
+      const defaultFillColor = '#c5e4ff';
+      const fillHex = (shape.fillColor && shape.fillColor !== defaultFillColor) ? shape.fillColor : shape.color;
+      const fillAlpha = Math.round(Math.max(0, Math.min(1, fo)) * 255).toString(16).padStart(2,'0');
+      const dashMap = {solid:null, dash:'6,4', dot:'2,3'};
+      const dash = dashMap[shape.lineDash || 'solid'];
+      const hasMergeHalves = !!(shape.mergeHalves && shape.mergeHalves.length);
+      if(hasMergeHalves){
+        shape.mergeHalves.forEach(half=>{
+          const dHalf = pathDForMergeHalf(half);
+          if(!dHalf) return;
+          const hfo = half.fillOpacity != null ? half.fillOpacity : fo;
+          const hsw = half.strokeWidth != null ? half.strokeWidth : sw;
+          const hFillHex = (half.fillColor && half.fillColor !== defaultFillColor) ? half.fillColor : half.color;
+          const hFillAlpha = Math.round(Math.max(0, Math.min(1, hfo)) * 255).toString(16).padStart(2,'0');
+          const hStroke = selected ? ui.strokeSel : half.color;
+          const hSw = selected ? Math.max(hsw, 1.8) : hsw;
+          g.appendChild(svgEl('path',{d:dHalf, fill:hFillHex+hFillAlpha, stroke:hStroke, 'stroke-width':hSw, 'pointer-events':'none'}));
+        });
+      }
+      const pathAttrs = {d:buildPathD(shape), fill: (shape.closed && !hasMergeHalves) ? fillHex+fillAlpha : 'none',
+        stroke: hasMergeHalves ? 'none' : (selected?ui.strokeSel:shape.color),
+        'stroke-width': hasMergeHalves ? 0 : (selected?Math.max(sw,1.8):sw), 'data-shape-body':shape.id};
+      if(dash) pathAttrs['stroke-dasharray'] = dash;
+      const path = svgEl('path', pathAttrs);
+      path.setAttribute('pointer-events', pieceBodyPointerEventsForTool(state.tool, shape));
+      g.appendChild(path);
+
+      // fold line — the classic "place on fold" symbol (long dash / short dash), drawn over the
+      // plain boundary so it reads clearly on screen and in print; that edge carries no seam
+      // allowance since the fabric itself is continuous there.
+      if(shape.foldEdge!==null && shape.foldEdge<sc){
+        g.appendChild(svgEl('path',{d: segmentPathD(shape,shape.foldEdge), fill:'none', stroke:'#4ecdc4','stroke-width':2.4,
+          'stroke-dasharray':'10,3,2,3', 'pointer-events':'none'}));
+        const {point:foldMid} = edgePointAndNormal(shape, shape.foldEdge, 0.5);
+        const lbl = svgEl('text',{x:foldMid.x,y:foldMid.y-8,fill:'#4ecdc4','font-size':9,'font-weight':600,'text-anchor':'middle','pointer-events':'none'});
+        lbl.textContent = 'FOLD'; g.appendChild(lbl);
+      }
+      // fold crease left by the Fold/Unfold tool — a straight construction line between the two
+      // points the fold was made on, not necessarily an existing edge of the piece
+      if(shape.foldInfo){
+        const A = shape.points[shape.foldInfo.axisA], B = shape.points[shape.foldInfo.axisB];
+        g.appendChild(svgEl('line',{x1:A.x,y1:A.y,x2:B.x,y2:B.y, stroke:'#ffd23f','stroke-width':2.4,
+          'stroke-dasharray':'10,3,2,3', 'pointer-events':'none'}));
+        const mid = {x:(A.x+B.x)/2, y:(A.y+B.y)/2};
+        const lbl = svgEl('text',{x:mid.x,y:mid.y-8,fill:'#ffd23f','font-size':9,'font-weight':600,'text-anchor':'middle','pointer-events':'none'});
+        lbl.textContent = 'FOLDED'; g.appendChild(lbl);
+      }
+
+      // invisible-ish thicker edge hit targets + highlight for selected edge — follows the real curve, not the straight chord
+      const seamRangeEdgeSet = (state.tool==='seam' && state.seamRange.shapeId===shape.id && state.seamRange.indices.length===2)
+        ? new Set(seamRangeEdgeIndices(shape, state.seamRange.indices[0], state.seamRange.indices[1]))
+        : null;
+      // Mirror axis uses the solid+dotted division overlay (not a thick edge paint) so outside dashes stay clear.
+      for(let i=0;i<sc;i++){
+        const isSelEdge = state.selectedEdge && state.selectedEdge.shapeId===shape.id && state.selectedEdge.index===i;
+        const isAlignEdge = state.tool==='align' && state.alignSel.shapeId===shape.id && state.alignSel.edgeIndex===i && state.alignSel.cutlineIndex==null;
+        const isRangeEdge = seamRangeEdgeSet && seamRangeEdgeSet.has(i);
+        const edgeColor = isAlignEdge ? '#38bdf8' : (isSelEdge ? '#f0a960' : (isRangeEdge ? '#ffe066' : 'transparent'));
+        g.appendChild(svgEl('path',{d: segmentPathD(shape,i), fill:'none', stroke: edgeColor,'stroke-width':(isSelEdge||isRangeEdge||isAlignEdge)?4:14,
+          'data-shape-edge':shape.id,'data-edge-index':i, style:'cursor:pointer'}));
+      }
+
+      // curve control handles
+      for(let i=0;i<sc;i++){
+        if(shape.segCurve[i]){
+          const [a,b] = edgeEndpoints(shape,i);
+          let ctrl = shape.segControl[i];
+          if(!Array.isArray(ctrl)){
+            const q = (ctrl && typeof ctrl.x==='number') ? ctrl : straightQuadraticControl(a,b);
+            ctrl = [
+              {x: a.x+2/3*(q.x-a.x), y: a.y+2/3*(q.y-a.y)},
+              {x: b.x+2/3*(q.x-b.x), y: b.y+2/3*(q.y-b.y)}
+            ];
+            shape.segControl[i] = ctrl;
+          }
+          g.appendChild(svgEl('line',{x1:a.x,y1:a.y,x2:ctrl[0].x,y2:ctrl[0].y, stroke:'#4fb8e8','stroke-width':1.2, 'pointer-events':'none'}));
+          g.appendChild(svgEl('line',{x1:b.x,y1:b.y,x2:ctrl[1].x,y2:ctrl[1].y, stroke:'#4fb8e8','stroke-width':1.2, 'pointer-events':'none'}));
+          ctrl.forEach((c,sub)=>{
+            g.appendChild(svgEl('circle',{cx:c.x,cy:c.y,r:4.5,fill:'#0e0f11',stroke:'#4fb8e8','stroke-width':1.6,
+              'data-shape-control':shape.id,'data-control-index':i,'data-control-sub':sub, style:'cursor:grab'}));
+          });
+        }
+      }
+
+      // notches
+      shape.notches.forEach((nt,ni)=>{
+        const {point:{x:px,y:py}, nx, ny, tx, ty} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
+        const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
+        const depthPx = nt.depth;
+        const halfW = (nt.width||cmToPx(0.25))/2;
+        const type = nt.type||'v';
+        const highlight = notchHighlightOnSize(shape, ni, state.baseSizeIndex);
+        const commonAttrs = {stroke: highlight?'#ffd23f':'#e8617c', 'stroke-width': highlight?2.4:1.6, fill:'none',
+          'data-shape-notch':shape.id,'data-notch-index':ni, style:'cursor:pointer'};
+        if(type==='u'){
+          // legacy box/U notch — no longer offered in the UI, kept so old saved files still render right
+          const p1={x:px-tx*halfW, y:py-ty*halfW};
+          const p2={x:px+tx*halfW, y:py+ty*halfW};
+          const p1o={x:p1.x+inx*depthPx, y:p1.y+iny*depthPx};
+          const p2o={x:p2.x+inx*depthPx, y:p2.y+iny*depthPx};
+          const d = 'M '+p1.x+' '+p1.y+' L '+p1o.x+' '+p1o.y+' L '+p2o.x+' '+p2o.y+' L '+p2.x+' '+p2.y;
+          g.appendChild(svgEl('path',{d, ...commonAttrs}));
+        } else if(type==='t'){
+          // legacy T notch — no longer offered in the UI, kept so old saved files still render right
+          const tip = {x:px+inx*depthPx, y:py+iny*depthPx};
+          const c1 = {x:tip.x-tx*halfW, y:tip.y-ty*halfW};
+          const c2 = {x:tip.x+tx*halfW, y:tip.y+ty*halfW};
+          const d = 'M '+px+' '+py+' L '+tip.x+' '+tip.y+' M '+c1.x+' '+c1.y+' L '+c2.x+' '+c2.y;
+          g.appendChild(svgEl('path',{d, ...commonAttrs}));
+        } else if(type==='v'){
+          const vHalfW = halfW*0.4;
+          const p1={x:px-tx*vHalfW, y:py-ty*vHalfW};
+          const p2={x:px+tx*vHalfW, y:py+ty*vHalfW};
+          const tip={x:px+inx*depthPx, y:py+iny*depthPx};
+          const d = 'M '+p1.x+' '+p1.y+' L '+tip.x+' '+tip.y+' L '+p2.x+' '+p2.y;
+          g.appendChild(svgEl('path',{d, stroke:'transparent', 'stroke-width':14, fill:'none',
+            'data-shape-notch':shape.id,'data-notch-index':ni, style:'cursor:pointer'}));
+          g.appendChild(svgEl('path',{d, ...commonAttrs, 'pointer-events':'none'}));
+        } else {
+          g.appendChild(svgEl('line',{x1:px,y1:py,x2:px+inx*depthPx,y2:py+iny*depthPx, stroke:'transparent','stroke-width':14,
+            'data-shape-notch':shape.id,'data-notch-index':ni, style:'cursor:pointer'}));
+          g.appendChild(svgEl('line',{x1:px,y1:py,x2:px+inx*depthPx,y2:py+iny*depthPx, ...commonAttrs, 'pointer-events':'none'}));
+        }
+      });
+
+      // button / internal marker points — small X marks for button placement, buttonholes, drill
+      // holes, etc. Gradable just like any boundary point (each carries its own per-size grade).
+      (shape.buttonPoints||[]).forEach((bp,bi)=>{
+        const isSel = (state.tool==='button' && state.buttonSel.shapeId===shape.id && state.buttonSel.selectedIdx===bi)
+          || (toolIsGradeFamily() && state.selectedShapeId===shape.id && state.selectedGradeButton===bi);
+        const r = 5;
+        const pickR = (toolIsGradeFamily() || state.tool==='draw') ? 10 : 7;
+        const btnCursor = (toolIsGradeFamily() || state.tool==='draw') ? 'pointer' : 'grab';
+        const markColor = isSel?'#ffd23f':'#c9a4ff';
+        const markWidth = isSel?2.2:1.6;
+        g.appendChild(svgEl('circle',{cx:bp.x,cy:bp.y,r:pickR,fill:'transparent',
+          'data-button-point':shape.id,'data-button-index':bi, style: btnCursor}));
+        g.appendChild(svgEl('circle',{cx:bp.x,cy:bp.y,r, fill:'none', stroke:markColor,'stroke-width':markWidth,'pointer-events':'none'}));
+        g.appendChild(svgEl('path',{d:'M '+(bp.x-r*0.55)+' '+(bp.y-r*0.55)+' L '+(bp.x+r*0.55)+' '+(bp.y+r*0.55)+' M '+(bp.x+r*0.55)+' '+(bp.y-r*0.55)+' L '+(bp.x-r*0.55)+' '+(bp.y+r*0.55), stroke:markColor,'stroke-width':markWidth,'pointer-events':'none'}));
+      });
+
+      // grainline (hidden once this piece is part of a mirror pair — the joined piece doesn't need it doubled up)
+      if(shape.grainline && !shape.closed) shape.grainline = null;
+      if(!shape.mirrorOf && !hasLiveMirror(shape.id)){
+        if(!shape.mergeHalves) ensureShapeGrainline(shape);
+        const grains = grainlinesForShape(shape);
+        grains.forEach((gl, gi)=>{
+          const A=gl.a, B=gl.b;
+          const dx=B.x-A.x, dy=B.y-A.y, len=Math.hypot(dx,dy)||1;
+          const ux=dx/len, uy=dy/len;
+          const ah=9, aw=4;
+          const grainStroke = selected ? ui.accent : ui.strokeSel;
+          const grainSw = selected ? 1.8 : 1.3;
+          g.appendChild(svgEl('line',{x1:A.x,y1:A.y,x2:B.x,y2:B.y, stroke:grainStroke,'stroke-width':grainSw,'pointer-events':'none'}));
+          function arrowHead(tipX,tipY,dirx,diry){
+            const perpx=-diry, perpy=dirx;
+            const backX=tipX-dirx*ah, backY=tipY-diry*ah;
+            const w1x=backX+perpx*aw, w1y=backY+perpy*aw;
+            const w2x=backX-perpx*aw, w2y=backY-perpy*aw;
+            g.appendChild(svgEl('polygon',{points:tipX+','+tipY+' '+w1x+','+w1y+' '+w2x+','+w2y, fill:grainStroke,'pointer-events':'none'}));
+          }
+          arrowHead(A.x,A.y,-ux,-uy);
+          arrowHead(B.x,B.y,ux,uy);
+          if(selected && gi===0){
+            const grabR = 10;
+            g.appendChild(svgEl('circle',{cx:A.x,cy:A.y,r:grabR,fill:'transparent','data-shape-grain':shape.id,'data-grain-end':'a',style:'cursor:grab'}));
+            g.appendChild(svgEl('circle',{cx:B.x,cy:B.y,r:grabR,fill:'transparent','data-shape-grain':shape.id,'data-grain-end':'b',style:'cursor:grab'}));
+          }
+        });
+      }
+
+      // label (skipped for mirrored pieces — the source piece's name already covers the whole pattern piece)
+      if(!shape.mirrorOf && !shape.isMirrorPiece){
+        if(shape.mergeHalves && shape.mergeHalves.length){
+          shape.mergeHalves.forEach(half=>{
+            const c = centroid(half.points);
+            const lbl = svgEl('text',{x:c.x,y:c.y,fill:ui.gridLabel,'font-size':10,'text-anchor':'middle','pointer-events':'none'});
+            lbl.textContent = half.label; g.appendChild(lbl);
+          });
+        } else {
+        const c = centroid(shape.points);
+        const lbl = svgEl('text',{x:c.x,y:c.y,fill:ui.gridLabel,'font-size':10,'text-anchor':'middle','pointer-events':'none'});
+        lbl.textContent = shape.label; g.appendChild(lbl);
+        }
+        if(shape.pieceInfo && (shape.pieceInfo.fabric || shape.pieceInfo.ply>1 || shape.pieceInfo.cutQty>1) && !(shape.mergeHalves && shape.mergeHalves.length)){
+          const c = centroid(shape.points);
+          const info = [shape.pieceInfo.fabric, 'Cut '+(shape.pieceInfo.cutQty||1), 'Ply '+(shape.pieceInfo.ply||1)].filter(Boolean).join(' · ');
+          const lbl2 = svgEl('text',{x:c.x,y:c.y+13,fill:ui.gridLabel,'font-size':8.5,'text-anchor':'middle','pointer-events':'none'});
+          lbl2.textContent = info; g.appendChild(lbl2);
+        }
+      }
+
+      // Vertices: closed pieces always show small corner dots (pattern-style). Open lines stay clean
+      // unless selected, a point is picked, or View → Show Points is on.
+      const offsetPointPickTools = new Set(['offset','seam','split','merge','fold','foldunfold','slash','mirror','transform','align','distribute','fillet','dart','button','blend','notch','delete','removePoint','trace','trace2']);
+      const vtxPickAlways = state.view.showPoints || offsetPointPickTools.has(state.tool) || toolIsGradeFamily();
+      shape.points.forEach((p,idx)=>{
+        const isActivePoint = shape.id===state.selectedShapeId && idx===state.selectedPointIndex;
+        let showDot = vtxPickAlways || (shape.closed && !shape.mirrorOf);
+        if(!showDot && (state.tool==='select' || state.tool==='move') && (selected || isActivePoint)) showDot = true;
+        const vtxPickable = vtxPickAlways || (showDot && (state.tool==='select' || state.tool==='move' || state.tool==='trace' || state.tool==='trace2'));
+        if(!showDot && !vtxPickable) return;
+        const inGradeMulti = toolIsGradeFamily() && state.selectedShapeId===shape.id && state.gradeMultiCorners.includes(idx);
+        const gradePinned = toolIsGradeFamily() && state.selectedShapeId===shape.id && isCornerGradeExcluded(shape, idx);
+        const isSel = selected && (idx===state.selectedPointIndex || inGradeMulti);
+        let isMergePick = false;
+        if(state.tool==='merge'){
+          const m = state.merge;
+          if(shape.id===m.aShapeId && m.aIdx.includes(idx)) isMergePick=true;
+          if(shape.id===m.bShapeId && m.bIdx.includes(idx)) isMergePick=true;
+        }
+        let isFoldPick = false;
+        if(state.tool==='fold' && shape.id===state.foldSelection.shapeId && state.foldSelection.indices.includes(idx)) isFoldPick=true;
+        if(state.tool==='foldunfold' && shape.id===state.foldCrop.shapeId && state.foldCrop.indices.includes(idx)) isFoldPick=true;
+        let isFoldTarget = false;
+        if(state.tool==='foldunfold' && shape.id===state.foldCrop.shapeId && state.foldCrop.indices.length===2 && state.foldCrop.side){
+          const {forward, backward} = foldSets(shape, state.foldCrop.indices[0], state.foldCrop.indices[1]);
+          const targetSet = state.foldCrop.side==='forward' ? forward : backward;
+          if(targetSet.includes(idx)) isFoldTarget = true;
+        }
+        let isSeamRangePt = false;
+        if(state.tool==='seam' && state.seamRange.shapeId===shape.id && state.seamRange.indices.includes(idx)) isSeamRangePt = true;
+        let isOffsetRangePt = false;
+        if(state.tool==='offset' && state.offsetSel.shapeId===shape.id && state.offsetSel.rangeIndices.includes(idx)) isOffsetRangePt = true;
+        let isMirrorPick = state.tool==='mirror' && shape.id===state.mirrorTargetId && state.mirrorAxis.includes(idx);
+        const isMirrorFinishedCorner = shape.mirrorAxisFinished && shape.mirrorAxisCorner && shape.mirrorAxisCorner.includes(idx);
+        if(isMirrorFinishedCorner) isMirrorPick = true;
+        const visR = (isSel||isMergePick||isFoldPick||isFoldTarget||isSeamRangePt||isOffsetRangePt||isMirrorPick)?6:4;
+        const mutedCorner = shape.closed && !selected && !isSel && !inGradeMulti && !isMergePick && !isFoldPick && !isFoldTarget && !isSeamRangePt && !isOffsetRangePt && !isMirrorPick;
+        const dotR = mutedCorner ? 3.5 : visR;
+        const fillColor = isMirrorPick ? MIRROR_VIOLET : (gradePinned ? '#8fa8ff' : (inGradeMulti ? '#ffe066' : (isOffsetRangePt?'#ffe066':(isSeamRangePt?'#ffe066':(isFoldPick?'#4ecdc4':(isFoldTarget?'#ffd23f':(isMergePick?'#c9a4ff':(isSel?'#5eead4':shape.color))))))));
+        const dotFill = mutedCorner ? fillColor : fillColor;
+        const dotStroke = mutedCorner ? '#243044' : '#0e0f11';
+        const dotSw = mutedCorner ? 1 : 1.5;
+        const clCoincident = (state.tool==='select' || state.tool==='move' || state.tool==='cutline')
+          && cutlinePointsNearVertex(shape, p);
+        if(vtxPickable && !clCoincident){
+          g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:12,fill:'transparent',
+            'data-shape-point':shape.id,'data-point-index':idx, style:'cursor:pointer'}));
+        }
+        if(showDot){
+          g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:dotR, fill:dotFill, stroke:dotStroke,'stroke-width':dotSw,
+            'pointer-events':'none', opacity: mutedCorner ? 0.85 : 1}));
+        }
+      });
+
+      // internal cut lines — rendered *after* the piece's own vertices so that a cut-line point
+      // sitting exactly on a piece corner (very common now that cut-line points stick to nearby
+      // corners) paints on top and wins the click, instead of the piece vertex swallowing it.
+      (shape.internalLines||[]).forEach((cl,ci)=>{
+        if(cl.points.length<2) return;
+        if(!cl.segControl) cl.segControl = (cl.segCurve||[]).map(()=>null);
+        // Any curved segment still on the legacy single-handle (quadratic) control gets upgraded
+        // to two independent handles right here, using the exact quadratic-to-cubic elevation so
+        // the visible curve shape doesn't jump — matching how a main piece edge behaves once you
+        // work with it. From then on both ends of the curve can be shaped independently instead of
+        // one shared handle pulling the whole segment, which is what was making cut-line curves
+        // distort unpredictably as the surrounding points moved.
+        (cl.segCurve||[]).forEach((curved,si)=>{
+          if(!curved) return;
+          const c = cl.segControl[si];
+          if(!Array.isArray(c)){
+            const a = cl.points[si], b = cl.points[si+1];
+            const q = c || defaultControl(a,b);
+            cl.segControl[si] = [
+              {x: a.x+2/3*(q.x-a.x), y: a.y+2/3*(q.y-a.y)},
+              {x: b.x+2/3*(q.x-b.x), y: b.y+2/3*(q.y-b.y)}
+            ];
+          }
+        });
+        const isAlignCutline = state.tool==='align' && state.alignSel.shapeId===shape.id && state.alignSel.cutlineIndex===ci;
+        const isSelLine = isAlignCutline || (state.selectedCutline && state.selectedCutline.shapeId===shape.id && state.selectedCutline.li===ci);
+        let d = 'M '+cl.points[0].x+' '+cl.points[0].y+' ';
+        for(let i=1;i<cl.points.length;i++){
+          const a=cl.points[i-1], b=cl.points[i];
+          if(cl.segCurve && cl.segCurve[i-1]){
+            const c = cl.segControl[i-1];
+            d += 'C '+c[0].x+' '+c[0].y+' '+c[1].x+' '+c[1].y+' '+b.x+' '+b.y+' ';
+          } else {
+            d += 'L '+b.x+' '+b.y+' ';
+          }
+        }
+        // wide invisible hit-path underneath makes the line much easier to click than the thin visible stroke
+        // (kept select/trace-tool-only so it doesn't block edge/point clicks needed by other tools like Seam or Notch)
+        if(state.tool==='select' || state.tool==='trace2' || state.tool==='align' || state.tool==='cutline' || state.tool==='move'){
+          g.appendChild(svgEl('path',{d, fill:'none', stroke:'transparent', 'stroke-width':16,
+            'data-shape-cutline':shape.id, 'data-cutline-index':ci, style:'cursor:pointer'}));
+        }
+        g.appendChild(svgEl('path',{d, fill:'none', stroke: isSelLine?ui.accent:'#ff5f5f', 'stroke-width': isSelLine?2:1.3, 'stroke-dasharray':'2,3', 'pointer-events':'none'}));
+        if(state.tool==='select' || state.tool==='grade' || state.tool==='cutline' || state.tool==='move'){
+          cl.points.forEach((p,pi)=>{
+            const isGradePt = state.tool==='grade' && state.selectedShapeId===shape.id && state.selectedGradeCutline
+              && state.selectedGradeCutline.li===ci && state.selectedGradeCutline.pi===pi;
+            g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:12,fill:'transparent',
+              'data-cutline-point':shape.id, 'data-cutline-line':ci, 'data-cutline-pt-index':pi, style: state.tool==='grade'?'cursor:pointer':'cursor:grab'}));
+            g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:isGradePt?5:4,fill:isGradePt?'#ffd23f':'#ff5f5f',stroke:ui.handleFill,'stroke-width':1,
+              'pointer-events':'none'}));
+          });
+          (cl.segCurve||[]).forEach((curved,si)=>{
+            if(!curved) return;
+            const a = cl.points[si], b = cl.points[si+1];
+            const c = cl.segControl[si]; // always a [h1,h2] array by this point (upgraded above)
+            g.appendChild(svgEl('line',{x1:a.x,y1:a.y,x2:c[0].x,y2:c[0].y, stroke:'#ff9f9f','stroke-width':1.1, 'pointer-events':'none'}));
+            g.appendChild(svgEl('line',{x1:b.x,y1:b.y,x2:c[1].x,y2:c[1].y, stroke:'#ff9f9f','stroke-width':1.1, 'pointer-events':'none'}));
+            c.forEach((h,sub)=>{
+              g.appendChild(svgEl('circle',{cx:h.x,cy:h.y,r:4,fill:ui.handleFill,stroke:'#ff5f5f','stroke-width':1.4,
+                'data-cutline-control':shape.id, 'data-cutline-line':ci, 'data-cutline-ctrl-index':si, 'data-cutline-ctrl-sub':sub, style:'cursor:grab'}));
+            });
+          });
+        }
+      });
+
+      svg.appendChild(g);
+    });
+
+    // live preview of the Offset tool's result — updates as the amount changes, so you can see
+    // where the parallel copy will land before committing to it
+    if(state.tool==='offset' && state.offsetSel.shapeId!==null){
+      const src = shapeById(state.offsetSel.shapeId);
+      if(src && Object.keys(state.offsetSel.edgeAmounts).length){
+        const sc = segCount(src);
+        const edgeAmounts = []; for(let i=0;i<sc;i++) edgeAmounts.push(state.offsetSel.edgeAmounts[i]||0);
+        buildOffsetPolylines(src, edgeAmounts).forEach(pts=>{
+          if(pts.length<2) return;
+          let d = 'M '+pts.map(p=>p.x+' '+p.y).join(' L ');
+          svg.appendChild(svgEl('path',{d, fill:'none', stroke:'#ffd23f','stroke-width':1.6,
+            'stroke-dasharray':'6,4', 'pointer-events':'none'}));
+        });
+      }
+    }
+
+    // guide lines — drawn full-span across the current view so they're visible at any pan/zoom
+    if(state.view.showGuides && state.guides.length){
+      const interactive = (state.tool==='select' || state.tool==='guide');
+      const gg = svgEl('g',{});
+      state.guides.forEach(gd=>{
+        const isSel = gd.id===state.selectedGuideId;
+        const isSnap = state.activeSnapGuideIds.includes(gd.id);
+        const color = isSnap ? '#ffe066' : (isSel ? '#7ee6ff' : '#3f7a94');
+        const x1 = gd.type==='v' ? gd.pos : view.x-100;
+        const y1 = gd.type==='v' ? view.y-100 : gd.pos;
+        const x2 = gd.type==='v' ? gd.pos : view.x+view.w+100;
+        const y2 = gd.type==='v' ? view.y+view.h+100 : gd.pos;
+        if(interactive){
+          // wide invisible hit target — easier to grab than the thin dashed line itself
+          gg.appendChild(svgEl('line',{x1,y1,x2,y2, stroke:'transparent','stroke-width':10,
+            'data-guide':gd.id, style:'cursor:'+(gd.type==='v'?'ew-resize':'ns-resize')}));
+        }
+        gg.appendChild(svgEl('line',{x1,y1,x2,y2, stroke:color, 'stroke-width':isSel?1.6:1,
+          'stroke-dasharray':'6,4', 'pointer-events':'none'}));
+        const lblX = gd.type==='v' ? gd.pos+4 : view.x+8;
+        const lblY = gd.type==='v' ? view.y+14 : gd.pos-4;
+        const lbl = svgEl('text',{x:lblX,y:lblY, fill:color, 'font-size':9, 'pointer-events':'none'});
+        lbl.textContent = pxToCm(gd.pos).toFixed(2)+' '+state.unit;
+        gg.appendChild(lbl);
+      });
+      svg.appendChild(gg);
+    }
+
+    // in-progress draw path
+    if(state.draw && state.draw.points.length){
+      const dg = svgEl('g',{});
+      const pts = state.draw.points;
+      let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+      for(let i=1;i<pts.length;i++){
+        const a = pts[i-1], b = pts[i];
+        if(state.draw.segCurve[i-1]){
+          const c = straightQuadraticControl(a,b);
+          d += 'Q '+c.x+' '+c.y+' '+b.x+' '+b.y+' ';
+        } else {
+          d += 'L '+pts[i].x+' '+pts[i].y+' ';
+        }
+      }
+      dg.appendChild(svgEl('path',{d, fill:'none', stroke:ui.accent,'stroke-width':1.4,'stroke-dasharray':'3,3'}));
+      pts.forEach(p=>dg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:3.5,fill:ui.accent})));
+      if(drawUsesPolylinePreview() && state.draw.previewPos){
+        const a = pts[pts.length-1], b = state.draw.previewPos;
+        dg.appendChild(svgEl('line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y, stroke:ui.accent,'stroke-width':1.4,'stroke-dasharray':'5,4','pointer-events':'none'}));
+        dg.appendChild(svgEl('circle',{cx:b.x,cy:b.y,r:5,fill:'#0e0f11',stroke:ui.accent,'stroke-width':1.6,'pointer-events':'none'}));
+        const poly = state.draw.poly || {};
+        const tip = svgEl('g',{'pointer-events':'none'});
+        const tx = b.x + 12, ty = b.y - 14;
+        tip.appendChild(svgEl('rect',{x:tx-4,y:ty-13,width:112,height:22,rx:4,fill:'#1a1d22',stroke:ui.accent,'stroke-width':0.8,opacity:0.92}));
+        const tipTxt = svgEl('text',{x:tx,y:ty,fill:'#e8eef5','font-size':10,'font-family':'IBM Plex Mono, monospace'});
+        tipTxt.textContent = 'L '+poly.lengthCm+'  A '+poly.angleDeg+'°  '+state.unit;
+        tip.appendChild(tipTxt);
+        dg.appendChild(tip);
+      }
+      svg.appendChild(dg);
+    }
+
+    // circle / ellipse drag preview
+    if(state.drag && (state.drag.type==='circle' || state.drag.type==='ellipse')){
+      const pg = svgEl('g',{'pointer-events':'none'});
+      if(state.drag.type==='circle'){
+        const r = Math.hypot(state.drag.current.x-state.drag.start.x, state.drag.current.y-state.drag.start.y);
+        const pts = pointsFromCircle(state.drag.start.x, state.drag.start.y, r);
+        pg.appendChild(svgEl('path',{d:pathFromPoints(pts, true), fill:'rgba(0,180,220,0.12)', stroke:ui.accent,'stroke-width':1.4,'stroke-dasharray':'4,3'}));
+        pg.appendChild(svgEl('line',{x1:state.drag.start.x,y1:state.drag.start.y,x2:state.drag.current.x,y2:state.drag.current.y,stroke:ui.accent,'stroke-width':1,'stroke-dasharray':'2,2'}));
+        pg.appendChild(svgEl('circle',{cx:state.drag.start.x,cy:state.drag.start.y,r:4,fill:ui.accent}));
+      } else {
+        const x0=state.drag.start.x, y0=state.drag.start.y, x1=state.drag.current.x, y1=state.drag.current.y;
+        const cx=(x0+x1)/2, cy=(y0+y1)/2, rx=Math.abs(x1-x0)/2, ry=Math.abs(y1-y0)/2;
+        const pts = pointsFromEllipse(cx, cy, rx, ry);
+        pg.appendChild(svgEl('path',{d:pathFromPoints(pts, true), fill:'rgba(0,180,220,0.12)', stroke:ui.accent,'stroke-width':1.4,'stroke-dasharray':'4,3'}));
+        pg.appendChild(svgEl('rect',{x:Math.min(x0,x1),y:Math.min(y0,y1),width:Math.abs(x1-x0),height:Math.abs(y1-y0),fill:'none',stroke:ui.accent,'stroke-width':1,'stroke-dasharray':'2,2'}));
+      }
+      svg.appendChild(pg);
+    }
+
+    // in-progress cut-line preview
+    if(state.tool==='cutline' && state.cutline.points.length){
+      const cg = svgEl('g',{});
+      const pts = state.cutline.points;
+      let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+      for(let i=1;i<pts.length;i++){
+        const a=pts[i-1], b=pts[i];
+        if(state.cutline.segCurve && state.cutline.segCurve[i-1]){
+          const c = defaultControl(a,b);
+          d += 'Q '+c.x+' '+c.y+' '+b.x+' '+b.y+' ';
+        } else {
+          d += 'L '+b.x+' '+b.y+' ';
+        }
+      }
+      cg.appendChild(svgEl('path',{d, fill:'none', stroke:'#ff5f5f', 'stroke-width':1.4,'stroke-dasharray':'3,3'}));
+      pts.forEach(p=>cg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:3.5,fill:'#ff5f5f'})));
+      svg.appendChild(cg);
+    }
+
+    // in-progress split-path preview
+    if(state.tool==='split' && state.split.shapeId!==null && state.split.startIdx!==null){
+      const s = shapeById(state.split.shapeId);
+      if(s){
+        const pts = [s.points[state.split.startIdx], ...state.split.midPoints];
+        if(state.split.endIdx!==null) pts.push(s.points[state.split.endIdx]);
+        const sg = svgEl('g',{});
+        let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+        for(let i=1;i<pts.length;i++) d += 'L '+pts[i].x+' '+pts[i].y+' ';
+        sg.appendChild(svgEl('path',{d, fill:'none', stroke:'#ffd166', 'stroke-width':1.6,'stroke-dasharray':'3,3'}));
+        pts.forEach(p=>sg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:3.5,fill:'#ffd166'})));
+        svg.appendChild(sg);
+      }
+    }
+
+    if(state.tool==='distribute' && state.distributeSel.shapeId!==null && state.distributeSel.indices.length){
+      const s = shapeById(state.distributeSel.shapeId);
+      const ds = state.distributeSel;
+      if(s){
+        const idxs = ds.indices;
+        const pts = idxs.map(i=>s.points[i]).filter(Boolean);
+        if(pts.length>=1){
+          const n = Math.max(1, Math.floor(ds.pointCount||1));
+          const dg = svgEl('g',{});
+          const a = pts[0], b = pts.length>=2 ? pts[1] : null;
+          if(b){
+            let d = 'M '+a.x+' '+a.y+' L '+b.x+' '+b.y;
+            dg.appendChild(svgEl('path',{d, fill:'none', stroke:'#7c3aed', 'stroke-width':1.5,'stroke-dasharray':'4,3'}));
+            dg.appendChild(svgEl('circle',{cx:a.x,cy:a.y,r:4,fill:'#7c3aed'}));
+            dg.appendChild(svgEl('circle',{cx:b.x,cy:b.y,r:4,fill:'#7c3aed'}));
+            for(let k=1;k<=n;k++){
+              const p = lerpPt(a,b,k/(n+1));
+              dg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:3,fill:'#a78bfa'}));
+            }
+          } else {
+            dg.appendChild(svgEl('circle',{cx:a.x,cy:a.y,r:4,fill:'#7c3aed'}));
+          }
+          svg.appendChild(dg);
+        }
+      }
+    }
+
+    // in-progress trace preview (Trace 1 — matches win_cad_solution.html)
+    if(state.tool==='trace' && state.trace.points.length){
+      const tg = svgEl('g',{});
+      const pts = state.trace.points;
+      const d = traceBufferPathD(state.trace);
+      tg.appendChild(svgEl('path',{d, fill:'none', stroke:ui.accent, 'stroke-width':1.8,'stroke-dasharray':'4,3'}));
+      pts.forEach((p,pi)=>tg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r: pi===pts.length-1?5:3.5, fill:ui.accent})));
+      svg.appendChild(tg);
+    }
+    if(state.tool==='trace2' && state.trace.points.length){
+      const tg = svgEl('g',{});
+      const pts = state.trace.points;
+      const d = traceBufferPathD(state.trace);
+      tg.appendChild(svgEl('path',{d, fill:'none', stroke:ui.accent, 'stroke-width':1.8,'stroke-dasharray':'4,3'}));
+      pts.forEach((p,pi)=>tg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r: pi===pts.length-1?5:3.5, fill:ui.accent})));
+      svg.appendChild(tg);
+    }
+
+    state.trace2IxList = [];
+
+    // nested grading preview
+    const previewShapeId = nestedGradePreviewShapeId();
+    if(previewShapeId){
+      const base = shapeById(previewShapeId);
+      if(base){
+        const ng = svgEl('g',{});
+        const mirrorPartner = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===base.id);
+        state.gradeSizes.forEach((sz,si)=>{
+          if(si===state.baseSizeIndex) return;
+          const pts = gradedPoints(base, si);
+          const color = NEST_COLORS[si%NEST_COLORS.length];
+          const d = buildGradedOutlinePathD(base, pts, base.closed);
+          ng.appendChild(svgEl('path',{d, fill:'none', stroke:color, 'stroke-width':1, 'stroke-dasharray':'4,3', opacity:0.8}));
+          const lbl = svgEl('text',{x:pts[0].x+4, y:pts[0].y-4, fill:color, 'font-size':8.5,'pointer-events':'none'});
+          lbl.textContent = sz.name; ng.appendChild(lbl);
+          appendGradedNotchMarks(ng, base, pts, color, si);
+
+          // preview graded button/internal points for this size too
+          (base.buttonPoints||[]).forEach(bp=>{
+            const pos = gradedMarkerPoint(base, bp, bp.pointGrade, si, bp.gradeExcluded);
+            const bx=pos.x, by=pos.y, r=3.5;
+            ng.appendChild(svgEl('path',{d:'M '+(bx-r)+' '+(by-r)+' L '+(bx+r)+' '+(by+r)+' M '+(bx+r)+' '+(by-r)+' L '+(bx-r)+' '+(by+r), stroke:color,'stroke-width':1.4,'pointer-events':'none'}));
+          });
+          if(state.tool==='grade' && state.selectedGradeButton != null && state.selectedShapeId===base.id){
+            const bp = base.buttonPoints && base.buttonPoints[state.selectedGradeButton];
+            if(bp){
+              const from = {x:bp.x, y:bp.y};
+              const to = gradedMarkerPoint(base, bp, bp.pointGrade, si, bp.gradeExcluded);
+              if(Math.hypot(to.x-from.x, to.y-from.y) > 0.5){
+                ng.appendChild(svgEl('line',{x1:from.x,y1:from.y,x2:to.x,y2:to.y, stroke:color,'stroke-width':1.6,'stroke-dasharray':'3,2', opacity:0.95,'pointer-events':'none'}));
+                ng.appendChild(svgEl('circle',{cx:to.x,cy:to.y,r:4,fill:color,stroke:ui.handleFill,'stroke-width':1,'pointer-events':'none'}));
+              }
+            }
+          }
+          (base.internalLines||[]).forEach(l=>{
+            if(!l.points || l.points.length<2) return;
+            const gpts = gradedInternalLinePoints(base, l, si);
+            const ld = buildGradedPolylinePathD(l, gpts);
+            if(ld) ng.appendChild(svgEl('path',{d:ld, fill:'none', stroke:color,'stroke-width':1.2,'stroke-dasharray':'2,3', opacity:0.65,'pointer-events':'none'}));
+          });
+          if(state.tool==='grade' && state.selectedGradeCutline && state.selectedShapeId===base.id){
+            const {li, pi} = state.selectedGradeCutline;
+            const selLine = base.internalLines && base.internalLines[li];
+            if(selLine && selLine.points[pi]){
+              const gpts = gradedInternalLinePoints(base, selLine, si);
+              const from = selLine.points[pi], to = gpts[pi];
+              if(Math.hypot(to.x-from.x, to.y-from.y) > 0.5){
+                ng.appendChild(svgEl('line',{x1:from.x,y1:from.y,x2:to.x,y2:to.y, stroke:color,'stroke-width':1.6,'stroke-dasharray':'3,2', opacity:0.95,'pointer-events':'none'}));
+                ng.appendChild(svgEl('circle',{cx:to.x,cy:to.y,r:4,fill:color,stroke:ui.handleFill,'stroke-width':1,'pointer-events':'none'}));
+              }
+            }
+          }
+
+          // mirror this size's outline onto the linked mirror piece too, using that size's own graded axis points
+          if(mirrorPartner){
+            const axisEnds = mirrorAxisEndpointsFromMeta(base, mirrorPartner.mirrorOf);
+            if(axisEnds){
+              const A = axisEnds[0], B = axisEnds[1];
+              const mpts = pts.map(p=>reflectPoint(p,A,B));
+              let md = 'M '+mpts[0].x+' '+mpts[0].y+' ';
+              for(let i=1;i<mpts.length;i++) md += 'L '+mpts[i].x+' '+mpts[i].y+' ';
+              if(base.closed) md += 'Z';
+              ng.appendChild(svgEl('path',{d: md, fill:'none', stroke:color, 'stroke-width':1, 'stroke-dasharray':'4,3', opacity:0.8}));
+            }
+          }
+        });
+        svg.appendChild(ng);
+      }
+    }
+
+    // marquee selection box
+    if(state.drag && (state.drag.type==='marquee' || state.drag.type==='grade-marquee')){
+      const a=state.drag.startMouse, b=state.drag.current;
+      const x=Math.min(a.x,b.x), y=Math.min(a.y,b.y), w=Math.abs(b.x-a.x), h=Math.abs(b.y-a.y);
+      svg.appendChild(svgEl('rect',{x,y,width:w,height:h, fill:ui.accent, 'fill-opacity':0.08, stroke:ui.accent,'stroke-width':1,'stroke-dasharray':'4,3'}));
+    }
+
+    // measure overlay (Measure / Grade only — not Select)
+    if((state.tool==='measure' || state.tool==='grade') && state.measureEnabled && state.measurePoints.length){
+      const mg=svgEl('g',{});
+      state.measurePoints.forEach(p=>mg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:5,fill:'#8fa8ff',stroke:ui.handleFill,'stroke-width':1})));
+      if(state.measurePoints.length===2){
+        const [a,b]=state.measurePoints;
+        mg.appendChild(svgEl('line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y,stroke:'#8fa8ff','stroke-width':1.3,'stroke-dasharray':'4,3'}));
+      }
+      svg.appendChild(mg);
+    }
+
+    // Permanent mirror mark (images 2/3): solid violet on axis edge + dotted violet past the piece.
+    // Drawn last so it stays visible in every tool — patternmasters can see it is a mirror axis.
+    try {
+      const mgTop = svgEl('g',{'pointer-events':'none','class':'mirror-division-top','data-mirror-division':'1'});
+      const handleStroke = ui.handleFill || '#ffffff';
+      state.shapes.forEach(shape=>{
+        if(shape.mirrorOf || !shape.mirrorAxisFinished) return;
+        if(state.tool==='mirror' && shape.id===state.mirrorTargetId && state.mirrorAxisEditing) return;
+        const ends = mirrorRepresentationEndpoints(shape);
+        if(!ends) return;
+        appendMirrorAxisDivisionLine(mgTop, ends[0], ends[1], {
+          stroke:MIRROR_DIVISION_STROKE, opacity:1, strokeWidth:2.2, r:5.5, handleStroke
+        });
+      });
+      if(state.tool==='mirror' && state.mirrorTargetId){
+        const shape = shapeById(state.mirrorTargetId);
+        if(shape && !shape.mirrorOf && (!shape.mirrorAxisFinished || state.mirrorAxisEditing)){
+          let a=null, b=null;
+          if(state.drag && state.drag.type==='mirror-axis'){
+            a = state.drag.start; b = state.drag.current;
+          } else {
+            const storedLine = activeMirrorAxisLine();
+            if(storedLine) [a,b]=[storedLine.A, storedLine.B];
+            else if(state.mirrorAxis.length===2){
+              const p0 = shape.points[state.mirrorAxis[0]], p1 = shape.points[state.mirrorAxis[1]];
+              if(p0 && p1) [a,b]=[p0,p1];
+            }
+          }
+          if(a && b) appendMirrorAxisDivisionLine(mgTop, a, b, {
+            stroke:MIRROR_VIOLET, opacity:1, strokeWidth:2.2, r:5.5, handleStroke
+          });
+        }
+      }
+      if(mgTop.childNodes.length) svg.appendChild(mgTop);
+    } catch(err){
+      console.error('mirror division overlay', err);
+    }
+
+    // marker (fabric layout) overlay
+    if(state.tool==='marker'){
+      ensureMarkerOrigin();
+      const mg = svgEl('g',{});
+      const ox = state.marker.originPx.x, oy = state.marker.originPx.y;
+      const wPx = cmToPxAbs(state.marker.widthCm), hPx = cmToPxAbs(state.marker.lengthCm);
+      mg.appendChild(svgEl('rect',{x:ox,y:oy,width:wPx,height:hPx, fill:ui.accent, 'fill-opacity':0.04, stroke:ui.accent,'stroke-width':1.6,'stroke-dasharray':'8,5'}));
+      const wLabel = svgEl('text',{x:ox+wPx/2,y:oy-10,fill:ui.accent,'font-size':11,'text-anchor':'middle','font-weight':600});
+      wLabel.textContent = 'Marker '+cmToDisplayUnit(state.marker.widthCm).toFixed(1)+' \u00d7 '+cmToDisplayUnit(state.marker.lengthCm).toFixed(1)+' '+state.unit;
+      mg.appendChild(wLabel);
+      state.marker.placements.forEach(p=>{
+        const geo = markerPlacementGeometry(p);
+        if(!geo || !geo.cut.length) return;
+        const isSel = p.id===state.marker.selectedId;
+        let d = 'M '+geo.cut[0].x+' '+geo.cut[0].y+' ';
+        for(let k=1;k<geo.cut.length;k++) d += 'L '+geo.cut[k].x+' '+geo.cut[k].y+' ';
+        if(geo.shape.closed) d += 'Z';
+        mg.appendChild(svgEl('path',{d, fill:geo.shape.color+'33', stroke:isSel?ui.strokeSel:geo.shape.color, 'stroke-width':isSel?2:1.4, 'data-placement':p.id, style:'cursor:move'}));
+        if(geo.grain){
+          mg.appendChild(svgEl('line',{x1:geo.grain.a.x,y1:geo.grain.a.y,x2:geo.grain.b.x,y2:geo.grain.b.y,stroke:ui.strokeSel,'stroke-width':1.6,'pointer-events':'none',opacity:.8}));
+        }
+        const c = centroid(geo.cut);
+        const lbl = svgEl('text',{x:c.x,y:c.y,fill:ui.strokeSel,'font-size':9,'font-weight':600,'text-anchor':'middle','pointer-events':'none'});
+        lbl.textContent = geo.shape.label;
+        mg.appendChild(lbl);
+      });
+      if(state.marker.lengthMode==='fixed'){
+        const usedY = state.marker.placements.reduce((m,p)=>{
+          const geo = markerPlacementGeometry(p);
+          if(!geo) return m;
+          return Math.max(m, ...geo.cut.map(pt=>pxToCmAbs(pt.y-oy)));
+        }, 0);
+        if(usedY > state.marker.lengthCm){
+          const warn = svgEl('text',{x:ox+wPx/2,y:oy+hPx+20,fill:'#e8617c','font-size':10.5,'text-anchor':'middle','font-weight':600});
+          warn.textContent = '\u26a0 Layout overflows the fixed marker length \u2014 shorten pieces\u2019 spread or switch to Auto-fit.';
+          mg.appendChild(warn);
+        }
+      }
+      svg.appendChild(mg);
+    }
+
+    } catch(canvasErr){
+      console.error('Canvas render failed:', canvasErr);
+    }
+    syncMeasureFloatPopup();
+    renderChrome();
+  }
+
+  // ---------- toolbar ----------
+  const SHAPE_MENU_TOOL_IDS = ['rectangle','line','curve','arc','circle','ellipse','polygon'];
+  const MARKER_MENU_TOOL_IDS = ['marker','autoArrange','markerRotate','markerMirror','fabricWidth'];
+  const PRODUCTION_EXPORT_MENU_ACTS = ['print','exportPdf','exportPdfTiled','exportHpgl','exportDxf'];
+  const FILE_EXPORT_MENU_ACTS = ['print','printPreview','exportPdf','exportPdfTiled','exportHpgl','exportDxf'];
+  const DRAW_RIBBON_IDS = new Set(['line','curve','arc','polygon','closedPiece','openLine']);
+  const DRAG_SHAPE_TOOLS = new Set(['circle','ellipse']);
+  function shapeMenuActiveToolId(){
+    const id = ribbonActiveToolId();
+    return SHAPE_MENU_TOOL_IDS.includes(id) ? id : state.shapeMenuPinnedTool;
+  }
+  function markerMenuActiveToolId(){
+    const id = ribbonActiveToolId();
+    return MARKER_MENU_TOOL_IDS.includes(id) ? id : state.markerMenuPinnedTool;
+  }
+  function teardownRibbonMenuPortal(portalId){
+    const el = document.getElementById(portalId);
+    if(el) el.remove();
+  }
+  function mountRibbonMenuPortal(portalId, menuSelector, ids, onPick){
+    teardownRibbonMenuPortal(portalId);
+    const menu = document.querySelector(menuSelector);
+    if(!menu) return;
+    const host = document.createElement('div');
+    host.id = portalId;
+    host.className = 'ribbon-shape-menu-portal';
+    const popup = document.createElement('div');
+    popup.className = 'ribbon-shape-menu-popup open';
+    popup.setAttribute('role', 'menu');
+    ids.forEach(id=>{
+      const t = TOOL_BY_ID[id];
+      if(!t) return;
+      const b = makeRibbonToolBtn(t);
+      b.classList.add('ribbon-shape-menu-item');
+      if(ribbonActiveToolId()===id) b.classList.add('active');
+      b.addEventListener('click', (e)=>{
+        e.stopPropagation();
+        onPick(id);
+      });
+      popup.appendChild(b);
+    });
+    host.appendChild(popup);
+    document.body.appendChild(host);
+    requestAnimationFrame(()=>{
+      const rect = menu.getBoundingClientRect();
+      const pad = 8;
+      const popupW = popup.getBoundingClientRect().width || 420;
+      let left = rect.left;
+      if(left + popupW > window.innerWidth - pad) left = Math.max(pad, window.innerWidth - pad - popupW);
+      popup.style.left = left + 'px';
+      popup.style.top = (rect.bottom + 4) + 'px';
+    });
+  }
+  function mountRibbonActMenuPortal(portalId, menuSelector, actIds, onPick){
+    teardownRibbonMenuPortal(portalId);
+    const menu = document.querySelector(menuSelector);
+    if(!menu) return;
+    const host = document.createElement('div');
+    host.id = portalId;
+    host.className = 'ribbon-shape-menu-portal';
+    const popup = document.createElement('div');
+    popup.className = 'ribbon-shape-menu-popup open';
+    popup.setAttribute('role', 'menu');
+    actIds.forEach(act=>{
+      const b = makeRibbonActBtn(act);
+      if(!b) return;
+      b.classList.add('ribbon-shape-menu-item');
+      if(act===state.exportMenuPinnedAct) b.classList.add('active');
+      b.addEventListener('click', (e)=>{
+        e.stopPropagation();
+        onPick(act);
+      });
+      popup.appendChild(b);
+    });
+    host.appendChild(popup);
+    document.body.appendChild(host);
+    requestAnimationFrame(()=>{
+      const rect = menu.getBoundingClientRect();
+      const pad = 8;
+      const popupW = popup.getBoundingClientRect().width || 420;
+      let left = rect.left;
+      if(left + popupW > window.innerWidth - pad) left = Math.max(pad, window.innerWidth - pad - popupW);
+      popup.style.left = left + 'px';
+      popup.style.top = (rect.bottom + 4) + 'px';
+    });
+  }
+  function mountExportMenuPortal(actIds){
+    if(!state.exportMenuOpen) return;
+    mountRibbonActMenuPortal('ribbonExportMenuPortal', '.ribbon-export-menu', actIds, (act)=>{
+      state.exportMenuPinnedAct = act;
+      state.exportMenuOpen = false;
+      if(typeof MENU_ACTIONS !== 'undefined' && MENU_ACTIONS[act]) MENU_ACTIONS[act]();
+      else {
+        const b = document.querySelector('[data-act="'+act+'"]');
+        b?.click();
+      }
+      renderRibbon();
+    });
+  }
+  function mountShapeMenuPortal(ids){
+    if(!state.shapeMenuOpen) return;
+    mountRibbonMenuPortal('ribbonShapeMenuPortal', '.ribbon-shape-menu', ids, (id)=>{
+      const keepDrawTab = ribbonTab==='draw';
+      selectTool(id);
+      state.shapeMenuPinnedTool = id;
+      state.shapeMenuOpen = false;
+      if(keepDrawTab) ribbonTab='draw';
+      renderRibbon();
+    });
+  }
+  function mountMarkerMenuPortal(ids){
+    if(!state.markerMenuOpen) return;
+    mountRibbonMenuPortal('ribbonMarkerMenuPortal', '.ribbon-marker-menu', ids, (id)=>{
+      selectTool(id);
+      state.markerMenuPinnedTool = id;
+      state.markerMenuOpen = false;
+      ribbonTab = 'production';
+      renderRibbon();
+    });
+  }
+  function ribbonActiveToolId(){
+    if(state.tool==='trace2') return 'trace2';
+    if(state.tool==='trace') return 'trace';
+    return state.ribbonToolId || state.tool;
+  }
+  function beginDrawFromRibbon(toolId){
+    state.tool = 'draw';
+    state.drawRibbonKind = toolId;
+    state.draw = freshDrawBuffer(toolId==='curve' || toolId==='arc');
+    state.drawPreset = 'open';
+    if(toolId==='curve' || toolId==='arc') state.draw.curveMode = true;
+    if(toolId==='closedPiece' || toolId==='polygon') state.drawPreset = 'closed';
+    if(toolId==='openLine' || toolId==='line') state.drawPreset = 'open';
+  }
+  function activateCanvasDrawTool(){
+    showCanvasWorkspace();
+    rightPanelTab = 'properties';
+  }
+  const TOOL_ALIASES = {
+    move:'move', rotate:'transform', scale:'transform', pivot:'transform',
+    parallel:'offset', extend:'split', trim:'split', break:'split',
+    chamfer:'fillet', smooth:'blend', simplify:'blend', spread:'slash', closeDart:'dart',
+    addPoint:'select', removePoint:'select',
+    seamAllowance:'seam', editPerEdge:'seam', walkSeams:'seam', trueEdge:'seam',
+    notchPlacement:'grade',
+    sizeTable:'grade', gradeRules:'grade',
+    dimension:'measure', distance:'measure', angle:'measure', area:'measure',
+    autoArrange:'marker', markerRotate:'marker', markerMirror:'marker', fabricWidth:'marker',
+    insertPiece:'marker', pieceInfo:'select',
+  };
+  function selectTool(toolId){
+    state.ribbonToolId = toolId;
+    if(toolId==='flipH'){
+      ribbonTab = 'modify';
+      flipShapeAxis(shapeById(state.selectedShapeId), 'h');
+      render();
+      return;
+    }
+    if(toolId==='duplicate'){
+      ribbonTab = 'modify';
+      duplicateSelectedShape();
+      return;
+    }
+    if(toolId==='clearSelection'){
+      ribbonTab = 'modify';
+      clearCanvasSelection();
+      return;
+    }
+    if(toolId==='reverse'){
+      ribbonTab = 'modify';
+      reverseSelectedPieceWinding();
+      return;
+    }
+    if(toolId==='align'){
+      ribbonTab = 'modify';
+      rightPanelTab = 'properties';
+      state.view.showRightPanel = true;
+      applyViewDisplay();
+    }
+    if(toolId==='distribute'){
+      ribbonTab = 'modify';
+      rightPanelTab = 'properties';
+      state.view.showRightPanel = true;
+      applyViewDisplay();
+    }
+    if(toolId==='array'){
+      ribbonTab = 'modify';
+      rightPanelTab = 'properties';
+      state.view.showRightPanel = true;
+      applyViewDisplay();
+    }
+    if(toolId==='lock' || toolId==='unlock' || toolId==='visibility' ||
+       toolId==='group' || toolId==='ungroup'){
+      ribbonTab = 'modify';
+      modifyRibbonStub(TOOL_BY_ID[toolId]?.label || toolId);
+      return;
+    }
+    if(toolId==='pieceInfo'){
+      ribbonTab = 'production';
+      rightPanelTab = 'properties';
+      state.ribbonToolId = 'pieceInfo';
+      state.tool = 'select';
+      render();
+      return;
+    }
+    if(toolId==='gradeCredits' || toolId==='applyGrade'){
+      ribbonTab = 'production';
+      selectTool('grade');
+      return;
+    }
+    if(toolId==='sizeTable' || toolId==='gradeRules' || toolId==='dimension' ||
+       toolId==='angle' || toolId==='area' || toolId==='calibrate' || toolId==='transparency' ||
+       toolId==='autoArrange' || toolId==='markerRotate' || toolId==='markerMirror'){
+      ribbonTab = 'production';
+      modifyRibbonStub(TOOL_BY_ID[toolId]?.label || toolId);
+      return;
+    }
+    if(toolId==='distance'){
+      ribbonTab = 'production';
+      state.measureEnabled = true;
+      state.measurePickArmed = true;
+      selectTool('measure');
+      return;
+    }
+    if(toolId==='fabricWidth'){
+      ribbonTab = 'production';
+      selectTool('marker');
+      return;
+    }
+    if(toolId==='insertPiece'){
+      ribbonTab = 'production';
+      selectTool('marker');
+      return;
+    }
+    const resolved = TOOL_ALIASES[toolId] || toolId;
+    const stayInDraw = resolved==='draw' || DRAW_RIBBON_IDS.has(resolved) || DRAG_SHAPE_TOOLS.has(resolved);
+    if(state.tool==='draw' && state.draw && state.draw.points.length>1 && !stayInDraw) finishDraw(false);
+    if(resolved==='circle' || resolved==='ellipse'){
+      state.tool = resolved;
+      state.draw = null;
+      ribbonTab = 'draw';
+      activateCanvasDrawTool();
+      clearMeasureSession();
+      state.mirrorAxis=[]; state.mirrorAxisLine=null; state.selectedEdge=null; state.selectedCorner=null; state.selectedCutline=null;
+      state.trace={points:[],segCurve:[],segControl:[]};
+      state.trace2LastRef=null;
+      state.multiSelect=[];
+      if(svg) svg.style.cursor = 'crosshair';
+      render();
+      return;
+    }
+    if(resolved==='transform' || toolId==='rotate' || toolId==='scale' || toolId==='pivot'){
+      ribbonTab = 'modify';
+      rightPanelTab = 'properties';
+      state.view.showRightPanel = true;
+      applyViewDisplay();
+    }
+    if(DRAW_RIBBON_IDS.has(resolved)){
+      beginDrawFromRibbon(resolved);
+      ribbonTab='draw';
+      activateCanvasDrawTool();
+      if(svg) svg.style.cursor='crosshair';
+      clearMeasureSession();
+      state.mirrorAxis=[]; state.mirrorAxisLine=null; state.selectedEdge=null; state.selectedCorner=null; state.selectedCutline=null;
+      resetTraceBuffer();
+      state.multiSelect=[];
+      render();
+      return;
+    }
+    if(resolved==='imageTrace'){
+      ribbonTab='production';
+      showCanvasWorkspace();
+      document.getElementById('openWcsBtn')?.click();
+      return;
+    }
+    if(resolved==='spline'){ state.tool='blend'; ribbonTab='draw'; render(); return; }
+    if(resolved==='point' || resolved==='text'){ state.tool='select'; ribbonTab='draw'; render(); return; }
+    if(['notch','seam','dart','button','fillet','cutline','trace','trace2','measure','grade','marker',
+      'offset','transform','align','distribute','array','split','slash','fold','foldunfold','mirror','merge','blend','delete','move','pan'].includes(resolved)){
+      if(resolved!=='grade' && resolved!=='measure') rightPanelTab = 'properties';
+      if(resolved==='grade') rightPanelTab = 'grading';
+      showCanvasWorkspace();
+    }
+    if(toolId==='notchPlacement'){
+      state.measureEnabled = false;
+      state.measurePickArmed = false;
+      clearGradeSubSelections();
+    }
+    if(state.tool==='draw' && state.draw && state.draw.points.length>1 && resolved!=='draw') finishDraw(false);
+    if(toolClearsMeasureSession(resolved)) clearMeasureSession();
+    else if(resolved==='select') clearMeasureSession();
+    if(resolved==='measure'){
+      state.measureEnabled = true;
+      state.measurePickArmed = true;
+      rightPanelTab = 'grading';
+      state.view.showRightPanel = true;
+      applyViewDisplay();
+    }
+    state.tool=resolved; state.mirrorAxis=[]; state.mirrorAxisLine=null; state.selectedEdge=null; state.selectedCorner=null; state.selectedCutline=null;
+    if(resolved==='mirror' && state.selectedShapeId){
+      const sel = shapeById(state.selectedShapeId);
+      if(sel && !sel.mirrorOf){
+        state.mirrorTargetId = sel.id;
+        restoreMirrorAxisForTarget(sel.id);
+      }
+    }
+    resetTraceBuffer();
+    state.merge={aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,movingBId:null,bUndoSnapshot:null};
+    state.foldSelection={shapeId:null,indices:[]};
+    state.blendSelection={shapeId:null,indices:[]};
+    const distributeCount = state.distributeSel?.pointCount ?? 5;
+    state.distributeSel={shapeId:null,indices:[],pointCount:distributeCount};
+    state.seamRange={shapeId:null,indices:[]};
+    state.slash={shapeId:null,indices:[],amount:state.slash.amount};
+    state.foldCrop={shapeId:null,indices:[],side:null};
+    if(resolved==='foldunfold'){
+      const folded = state.shapes.find(sh=>sh.foldInfo);
+      if(folded){
+        const sel = state.selectedShapeId ? shapeById(state.selectedShapeId) : null;
+        state.foldCrop.shapeId = (sel && sel.foldInfo) ? sel.id : folded.id;
+      } else if(state.selectedShapeId){
+        state.foldCrop.shapeId = state.selectedShapeId;
+      }
+    }
+    state.split={shapeId:null,startIdx:null,endIdx:null,midPoints:[],curveFlags:[],curveMode:false};
+    state.offsetSel={shapeId:null,edgeAmounts:{},rangeIndices:[]};
+    if(resolved==='align'){
+      state.alignSel={
+        shapeId: state.selectedShapeId || state.alignSel.shapeId || null,
+        edgeIndex: state.alignSel.edgeIndex,
+        cutlineIndex: state.alignSel.cutlineIndex,
+        targetDeg: state.alignSel.targetDeg || 0,
+      };
+    } else {
+      state.alignSel={shapeId:null, edgeIndex:null, cutlineIndex:null, targetDeg:state.alignSel.targetDeg||0};
+    }
+    if(resolved==='transform'){
+      state.transformSel={
+        shapeId: state.selectedShapeId || null,
+        pivotIdx: null,
+        angle: state.transformSel.angle || 0,
+        scale: state.transformSel.scale || 100,
+      };
+    } else {
+      state.transformSel={shapeId:null,pivotIdx:null,angle:0,scale:100};
+    }
+    state.filletSel={shapeId:null,pointIdx:null,radius:state.filletSel.radius};
+    state.dartSel={shapeId:null,tipIdx:null,newIdx:null,mode:'transfer',edgeIdx:null,distVal:2,intakeVal:2,lengthVal:8};
+    state.buttonSel={shapeId:null,selectedIdx:null,refEdgeIdx:null,travelVal:2};
+    state.cutline={shapeId:null,points:[],segCurve:[],curveMode:false};
+    state.multiSelect=[];
+    if(resolved==='draw' && !state.draw) state.draw = freshDrawBuffer(false);
+    const tabForTool = TOOL_RIBBON_TAB[toolId] || TOOL_RIBBON_TAB[resolved];
+    if(tabForTool) ribbonTab = tabForTool;
+    if(resolved==='rectangle' || resolved==='draw' || DRAG_SHAPE_TOOLS.has(resolved)){
+      activateCanvasDrawTool();
+    }
+    if(svg) svg.style.cursor = resolved==='pan' ? 'grab' : (resolved==='rectangle' || resolved==='draw' || DRAG_SHAPE_TOOLS.has(resolved) ? 'crosshair' : '');
+    render();
+  }
+  const TOOLS = [
+    {id:'select', label:'Select', img:'select.svg', icon:'<path d="M4 3l7 15 2-6 6-2z"/>'},
+    {id:'pan', label:'Pan', img:'pan.svg', icon:'<path d="M4 11c0-2 2-4 4-4 1 0 2 .5 3 1.5C12 7 13 6 15 6c3 0 5 2 5 5 0 4-3 7-7 9l-1 4-2-3-3-1"/>'},
+    {id:'guide', label:'Guide', icon:'<path d="M11 2v18" stroke-dasharray="2.5,2.5"/><path d="M2 11h18" stroke-dasharray="2.5,2.5"/><circle cx="11" cy="11" r="1.6" fill="currentColor"/>'},
+    {id:'rectangle', label:'Rectangle', icon:'<rect x="4" y="7.5" width="14" height="8" rx="0.5"/>'},
+    {id:'line', label:'Line', icon:'<path d="M5 17L17 5"/>'},
+    {id:'curve', label:'Curve', icon:'<path d="M4 15c2-5 5-8 9-5s5 3 6-1 2-4 0-6"/>'},
+    {id:'arc', label:'Arc', icon:'<path d="M5 14a8 8 0 0 1 14-4"/>'},
+    {id:'circle', label:'Circle', icon:'<circle cx="11" cy="11" r="6.5"/>'},
+    {id:'ellipse', label:'Ellipse', icon:'<ellipse cx="11" cy="11" rx="7.5" ry="4.5"/>'},
+    {id:'polygon', label:'Polygon', icon:'<path d="M11 5l6.5 11h-13z"/>'},
+    {id:'closedPiece', label:'Closed Piece', icon:'<path d="M5 9h12v9H5z"/><path d="M5 9l6-5 6 5"/>'},
+    {id:'openLine', label:'Open Line', icon:'<path d="M4 12h14"/><circle cx="4" cy="12" r="1.6" fill="currentColor"/><circle cx="18" cy="12" r="1.6" fill="currentColor"/>'},
+    {id:'draw', label:'Line/Curve', icon:'<path d="M3 17c4 0 4-13 8-13s2 11 6 11 3-5 3-5"/>'},
+    {id:'freehand', label:'Freehand', icon:'<path d="M4 15c2-5 5-7 9-4 3 2 5 1 8-3"/>'},
+    {id:'spline', label:'Spline', icon:'<circle cx="5" cy="14" r="1.5" fill="currentColor"/><circle cx="11" cy="7" r="1.5" fill="currentColor"/><circle cx="17" cy="15" r="1.5" fill="currentColor"/><path d="M5 14c3-5 8-5 12 1"/>'},
+    {id:'point', label:'Point', icon:'<circle cx="11" cy="11" r="2.2" fill="currentColor"/>'},
+    {id:'text', label:'Text', icon:'<path d="M7 6h8M11 6v12M8 18h6"/>'},
+    {id:'imageTrace', label:'Image Trace', icon:'<rect x="4" y="5" width="14" height="12" rx="1"/><path d="M7 14l2-3 2 2 3-4 3 5"/>'},
+    {id:'seam', label:'Seam', icon:'<path d="M3 12c2-4 4 4 6 0s4 4 6 0 4 4 6 0"/>'},
+    {id:'notch', label:'Notch', icon:'<path d="M3 11h16M11 11v-5M11 6l-3 3M11 6l3 3"/>'},
+    {id:'blend', label:'Blend', icon:'<circle cx="4" cy="17" r="1.6"/><circle cx="11" cy="8" r="1.6"/><circle cx="18" cy="17" r="1.6"/><path d="M4 17c3-9 10-9 14 0" fill="none"/>'},
+    {id:'grade', label:'Grade', icon:'<rect x="3" y="14" width="6" height="6"/><rect x="9" y="9" width="6" height="6"/><rect x="15" y="4" width="6" height="6"/>'},
+    {id:'measure', label:'Measure', icon:'<path d="M3 17l14-14M3 17h4M3 17v-4M7 13l2 2M10 10l2 2M13 7l2 2"/>'},
+    {id:'fold', label:'Fold', icon:'<path d="M11 2v18" stroke-dasharray="3,2"/><path d="M6 6l5 5-5 5M16 6l-5 5 5 5"/>'},
+    {id:'mirror', label:'Mirror', icon:'<path d="M11 3v18M5 6l6 3M5 18l6-3M17 6l-6 3M17 18l-6-3"/>'},
+    {id:'merge', label:'Merge', icon:'<circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="18" r="3"/><path d="M8 8l8 8M8 16l8-8"/>'},
+    {id:'slash', label:'Slash', icon:'<path d="M4 18L18 4M4 4l4 4M18 18l-4-4"/>'},
+    {id:'foldunfold', label:'Fold/Unfold', icon:'<path d="M4 12h16M9 6l-5 6 5 6M15 6l5 6-5 6"/>'},
+    {id:'split', label:'Split', icon:'<path d="M4 4l14 14M8 4H4v4M18 16v4h-4"/>'},
+    {id:'offset', label:'Offset', icon:'<rect x="4" y="7" width="10" height="10" rx="1"/><path d="M8 3h10v10" fill="none"/>'},
+    {id:'transform', label:'Rot/Scale', icon:'<path d="M11 3a8 8 0 1 1-6 3"/><path d="M5 3v4h4"/>'},
+    {id:'fillet', label:'Fillet', icon:'<path d="M4 18V10a6 6 0 0 1 6-6h8"/>'},
+    {id:'dart', label:'Dart', icon:'<path d="M4 6l8 5-8 5"/><path d="M12 11h6"/>'},
+    {id:'button', label:'Button', icon:'<circle cx="11" cy="11" r="7"/><path d="M8 8l6 6M14 8l-6 6"/>'},
+    {id:'cutline', label:'Cut Line', icon:'<path d="M3 11h16" stroke-dasharray="3,2"/><circle cx="3" cy="11" r="1.6" fill="currentColor"/><circle cx="19" cy="11" r="1.6" fill="currentColor"/>'},
+    {id:'trace', label:'Trace', icon:'<circle cx="4" cy="17" r="1.8" fill="currentColor"/><circle cx="18" cy="6" r="1.8" fill="currentColor"/><path d="M4 17L18 6" stroke-dasharray="2,2"/>'},
+    {id:'trace2', label:'Trace 2', icon:'<rect x="3" y="8" width="8" height="7" rx="0.5" opacity=".55"/><rect x="11" y="5" width="8" height="7" rx="0.5"/><circle cx="5" cy="17" r="1.5" fill="currentColor"/><circle cx="17" cy="6" r="1.5" fill="currentColor"/><path d="M5 17L17 6" stroke-dasharray="2,2"/>'},
+    {id:'marker', label:'Marker', icon:'<rect x="2" y="4" width="19" height="14" rx="1"/><rect x="5" y="7" width="6" height="4" fill="currentColor" stroke="none"/><rect x="13" y="12" width="5" height="4" fill="currentColor" stroke="none"/>'},
+    {id:'delete', label:'Delete', icon:'<path d="M4 6h14M9 6V4h4v2M6 6l1 13h8l1-13"/>'},
+    {id:'move', label:'Move', icon:'<path d="M11 3v16M3 11h16M8 8l3-3 3 3M8 14l3 3 3-3"/>'},
+    {id:'rotate', label:'Rotate', icon:'<path d="M11 3a8 8 0 1 1-6 3"/><path d="M5 3v4h4"/>'},
+    {id:'scale', label:'Scale', icon:'<path d="M6 16l10-10M14 6h4v4M6 16H2v-4"/>'},
+    {id:'flipH', label:'Flip H', icon:'<path d="M11 3v18M6 7l5 4-5 4M16 7l-5 4 5 4"/>'},
+    {id:'align', label:'Align', icon:'<path d="M4 6h14M7 10h8M9 14h4"/>'},
+    {id:'distribute', label:'Distribute', icon:'<path d="M4 11h3M9 11h3M15 11h3M6 6v10M12 8v6M18 6v10"/>'},
+    {id:'duplicate', label:'Duplicate', icon:'<rect x="5" y="7" width="8" height="8" rx="1"/><rect x="9" y="5" width="8" height="8" rx="1"/>'},
+    {id:'array', label:'Array', icon:'<rect x="3" y="5" width="5" height="5"/><rect x="9" y="5" width="5" height="5"/><rect x="15" y="5" width="5" height="5"/><rect x="3" y="12" width="5" height="5"/><rect x="9" y="12" width="5" height="5"/><rect x="15" y="12" width="5" height="5"/>'},
+    {id:'parallel', label:'Parallel', icon:'<path d="M4 8h12M4 14h12"/>'},
+    {id:'extend', label:'Extend', icon:'<path d="M4 11h10M14 11l4-3v6l-4-3"/>'},
+    {id:'trim', label:'Trim', icon:'<path d="M5 17L17 5"/><path d="M5 5l3 3M17 17l-3-3"/>'},
+    {id:'break', label:'Break', icon:'<path d="M4 11h6M12 11h6"/><circle cx="11" cy="11" r="1.5" fill="currentColor"/>'},
+    {id:'chamfer', label:'Chamfer', icon:'<path d="M4 18V12h6"/>'},
+    {id:'smooth', label:'Smooth', icon:'<path d="M4 14c3-6 11-6 14 0"/>'},
+    {id:'simplify', label:'Simplify', icon:'<path d="M4 12c2-4 6-4 8 0s6 4 8 0"/>'},
+    {id:'pivot', label:'Pivot', icon:'<circle cx="11" cy="11" r="2" fill="currentColor"/><path d="M11 3v3M11 16v3M3 11h3M16 11h3"/>'},
+    {id:'spread', label:'Spread', icon:'<path d="M4 11h14M11 4v14"/><path d="M8 8l3-3 3 3M8 14l3 3 3-3"/>'},
+    {id:'closeDart', label:'Close Dart', icon:'<path d="M6 6l5 5-5 5M12 11h6"/><path d="M6 6l5 5M6 16l5-5"/>'},
+    {id:'addPoint', label:'Add Point', icon:'<circle cx="11" cy="11" r="2" fill="currentColor"/><path d="M11 6v10M6 11h10"/>'},
+    {id:'removePoint', label:'Remove Pt', icon:'<circle cx="11" cy="11" r="2" fill="currentColor"/><path d="M7 11h8"/>'},
+    {id:'reverse', label:'Reverse', icon:'<path d="M6 7h10M6 15h10M16 7l-3 3 3 3M6 15l3-3-3-3"/>'},
+    {id:'seamAllowance', label:'Seam Allow.', icon:'<path d="M3 12c2-4 4 4 6 0s4 4 6 0 4 4 6 0"/>'},
+    {id:'editPerEdge', label:'Per Edge', icon:'<path d="M4 8h14M4 14h8"/><circle cx="17" cy="14" r="1.5" fill="currentColor"/>'},
+    {id:'walkSeams', label:'Walk Seams', icon:'<path d="M4 6l4 4-4 4M12 6l4 4-4 4M18 10h-6"/>'},
+    {id:'trueEdge', label:'True Edge', icon:'<path d="M4 11h14"/><path d="M4 11l3-2M4 11l3 2M20 11l-3-2M20 11l-3 2"/>'},
+    {id:'notchPlacement', label:'Notch Place', icon:'<path d="M3 11h16M11 11v-5M11 6l-3 3M11 6l3 3"/><circle cx="17" cy="11" r="1.2" fill="currentColor"/>'},
+    {id:'lock', label:'Lock', icon:'<rect x="6" y="10" width="10" height="9" rx="1"/><path d="M8 10V8a3 3 0 0 1 6 0v2"/>'},
+    {id:'unlock', label:'Unlock', icon:'<rect x="6" y="10" width="10" height="9" rx="1"/><path d="M8 10V8a3 3 0 0 1 6 0"/>'},
+    {id:'visibility', label:'Visibility', icon:'<path d="M2 11s3-5 9-5 9 5 9 5-3 5-9 5-9-5-9-5z"/><circle cx="11" cy="11" r="2.5"/>'},
+    {id:'group', label:'Group', icon:'<rect x="4" y="6" width="7" height="7" rx="1"/><rect x="11" y="9" width="7" height="7" rx="1"/>'},
+    {id:'ungroup', label:'Ungroup', icon:'<rect x="4" y="6" width="7" height="7" rx="1"/><rect x="11" y="9" width="7" height="7" rx="1"/><path d="M8 9V6M15 12V9"/>'},
+    {id:'clearSelection', label:'Clear Sel.', icon:'<path d="M6 6l10 10M16 6L6 16"/>'},
+    {id:'sizeTable', label:'Size Table', icon:'<rect x="4" y="5" width="5" height="5"/><rect x="10" y="5" width="5" height="5"/><rect x="16" y="5" width="3" height="5"/><rect x="4" y="12" width="5" height="5"/><rect x="10" y="12" width="5" height="5"/><rect x="16" y="12" width="3" height="5"/>'},
+    {id:'gradeRules', label:'Grade Rules', icon:'<path d="M4 6h14M4 11h10M4 16h14"/><path d="M16 8l2 3-2 3"/>'},
+    {id:'dimension', label:'Dimension', icon:'<path d="M4 16h14M4 16V6M18 6v10"/><path d="M4 16l2-2M4 6l2 2M18 6l-2 2M18 16l-2-2"/>'},
+    {id:'distance', label:'Distance', icon:'<path d="M4 11h14"/><circle cx="4" cy="11" r="1.5" fill="currentColor"/><circle cx="18" cy="11" r="1.5" fill="currentColor"/>'},
+    {id:'angle', label:'Angle', icon:'<path d="M6 16a8 8 0 0 1 10-10"/><path d="M14 6h4v4"/>'},
+    {id:'area', label:'Area', icon:'<path d="M5 8h12v9H5z"/><path d="M8 12h6M8 15h4"/>'},
+    {id:'calibrate', label:'Calibrate', icon:'<path d="M4 11h14M11 4v14"/><path d="M8 8l3 3M14 14l3 3"/>'},
+    {id:'transparency', label:'Transparency', icon:'<rect x="5" y="7" width="12" height="10" rx="1" opacity=".45"/><rect x="7" y="5" width="12" height="10" rx="1"/>'},
+    {id:'autoArrange', label:'Auto Arrange', icon:'<rect x="3" y="5" width="6" height="5"/><rect x="10" y="5" width="6" height="5"/><rect x="3" y="12" width="6" height="5"/><rect x="10" y="12" width="6" height="5"/>'},
+    {id:'markerRotate', label:'Rotate', icon:'<path d="M11 3a8 8 0 1 1-6 3"/><path d="M5 3v4h4"/>'},
+    {id:'markerMirror', label:'Mirror', icon:'<path d="M11 3v18M5 6l6 3M5 18l6-3M17 6l-6 3M17 18l-6-3"/>'},
+    {id:'fabricWidth', label:'Fabric Width', icon:'<path d="M3 8h16M3 14h16"/><path d="M6 8v6M18 8v6"/>'},
+    {id:'insertPiece', label:'Insert Piece', icon:'<path d="M5 9h12v9H5z"/><path d="M5 9l6-5 6 5"/>'},
+    {id:'pieceInfo', label:'Piece Info', icon:'<circle cx="11" cy="11" r="7"/><path d="M11 10v4M11 7h.01"/>'},
+    {id:'gradeCredits', label:'Grade Credits', icon:'<path d="M4 6h14M8 6v12M14 6v12"/>'},
+    {id:'applyGrade', label:'Apply Grade', icon:'<path d="M5 11l4 4 8-8"/><path d="M5 11h6"/>'},
+  ];
+  const TOOL_BY_ID = Object.fromEntries(TOOLS.map(t=>[t.id,t]));
+  const UI_ICON_BASE = 'images/';
+  function toolIconFile(t){ return t.img || (t.id + '.svg'); }
+  function actIconFile(act, a){ return a.img || (act + '.svg'); }
+  function uiIconMarkup(iconFile, svgInner){
+    if(iconFile){
+      return '<img class="ui-icon-img" src="'+UI_ICON_BASE+encodeURIComponent(iconFile)+'" alt="" draggable="false">';
+    }
+    const inner = svgInner || '<circle cx="11" cy="11" r="1.5" fill="currentColor"/>';
+    return '<svg class="ui-icon-svg ui-icon-svg--fallback" viewBox="0 0 22 22" aria-hidden="true">'+inner+'</svg>';
+  }
+  let ribbonTab = 'file';
+  const TOOL_RIBBON_TAB = {
+    select:'home', pan:'home', guide:'home',
+    rectangle:'draw', line:'draw', curve:'draw', arc:'draw', circle:'draw', ellipse:'draw', polygon:'draw',
+    closedPiece:'draw', openLine:'draw', draw:'draw',
+    freehand:'draw', spline:'draw', point:'draw', text:'draw', imageTrace:'draw',
+    seam:'draw', notch:'draw', cutline:'draw', dart:'draw', fillet:'draw', button:'draw',
+    slash:'modify', split:'modify', offset:'modify', foldunfold:'modify',
+    transform:'modify', fold:'modify', mirror:'modify', merge:'modify', blend:'modify', delete:'modify',
+    move:'modify', rotate:'modify', scale:'modify', flipH:'modify', align:'modify', distribute:'modify',
+    duplicate:'modify', array:'modify', parallel:'modify', extend:'modify', trim:'modify', break:'modify',
+    chamfer:'modify', smooth:'modify', simplify:'modify', pivot:'modify', spread:'modify', closeDart:'modify',
+    addPoint:'modify', removePoint:'modify', reverse:'modify',
+    seamAllowance:'modify', editPerEdge:'modify', walkSeams:'modify', trueEdge:'modify', notchPlacement:'modify',
+    lock:'modify', unlock:'modify', visibility:'modify', group:'modify', ungroup:'modify', clearSelection:'modify',
+    grade:'production', measure:'production', trace:'production', trace2:'production', marker:'production',
+    sizeTable:'production', gradeRules:'production',
+    dimension:'production', distance:'production', angle:'production', area:'production',
+    calibrate:'production', transparency:'production',
+    autoArrange:'production', markerRotate:'production', markerMirror:'production', fabricWidth:'production',
+    insertPiece:'production', pieceInfo:'production', text:'production',
+    gradeCredits:'production', applyGrade:'production',
+    print:'production',
+  };
+  const RIBBON_ACTS = {
+    newProject:{label:'New',img:'new.svg',icon:'<path d="M5 5h12v12H5z"/><path d="M11 3v6M8 6h6"/>'},
+    blankProject:{label:'Blank Project',img:'new.svg',icon:'<path d="M5 5h12v12H5z"/><path d="M11 3v6M8 6h6"/>'},
+    open:{label:'Open',img:'open.svg',icon:'<path d="M4 8h7l2 2h9v10H4z"/>'},
+    save:{label:'Save',img:'save.svg',icon:'<path d="M5 5h10v14H5z"/><path d="M7 5v4h6V5"/>'},
+    saveAs:{label:'Save As',img:'saveas.svg',icon:'<path d="M5 5h10v14H5z"/><path d="M12 3v4h4"/>'},
+    addVGuide:{label:'Vertical Guide',img:'vertical-guide.svg',icon:'<path d="M11 3v16" stroke-dasharray="2,2"/>'},
+    addHGuide:{label:'Horizontal Guide',img:'horizontal-guide.svg',icon:'<path d="M3 11h16" stroke-dasharray="2,2"/>'},
+    zoomFit:{label:'Zoom fit',img:'zoomFit.svg',icon:'<path d="M4 8V4h4M14 4h4v4M14 16h4v4M4 16v-4h4"/><circle cx="10" cy="10" r="3.2"/><path d="M12.4 12.4l2.1 2.1"/>'},
+    zoomIn:{label:'Zoom in',img:'zoom-in.svg',icon:'<circle cx="9.25" cy="9.25" r="5.25"/><path d="M13.5 13.5L17 17"/><path d="M9.25 7v4.5M7 9.25h4.5"/>'},
+    zoomOut:{label:'Zoom out',img:'zoomout.svg',icon:'<circle cx="9.25" cy="9.25" r="5.25"/><path d="M13.5 13.5L17 17"/><path d="M7 9.25h4.5"/>'},
+    pan:{label:'Pan',img:'pan.svg',icon:'<path d="M8.5 5.5c0-1.2 1-2 2.2-2 .8 0 1.5.4 1.9 1"/><path d="M7 11V7.2c0-1.1.9-2 2-2 .6 0 1.1.3 1.4.7"/><path d="M10 11V5.8c0-1 .8-1.8 1.8-1.8.5 0 1 .2 1.3.6"/><path d="M13 11V7c0-1 .8-1.8 1.8-1.8 1.2 0 2.2 1 2.2 2.2V12c0 2.6-2 4.8-4.6 5.2l-1.2 2.3-1.8-2.7-2.4-.8C5.8 15.4 5 13.8 5 12.2V9.5c0-1 .7-1.8 1.6-2"/>'},
+    undo:{label:'Undo',img:'undo.svg',icon:'<path d="M7 7H4v3"/><path d="M4 10c2-4 10-4 12 0"/>'},
+    redo:{label:'Redo',img:'redo.svg',icon:'<path d="M15 7h3v3"/><path d="M18 10c-2 4-10 4-12 0"/>'},
+    exportPdf:{label:'Export PDF',img:'exportPdf.svg',icon:'<path d="M6 4h8l3 3v13H6z"/>'},
+    exportPdfTiled:{label:'Tiled PDF',img:'exportPdfTiled.svg',icon:'<rect x="5" y="4" width="6" height="8"/><rect x="12" y="4" width="6" height="8"/><rect x="5" y="13" width="6" height="6"/><rect x="12" y="13" width="6" height="6"/>'},
+    exportHpgl:{label:'Export HPGL/PLT',img:'exportHpgl.svg',icon:'<path d="M4 11h14"/><circle cx="4" cy="11" r="1.5" fill="currentColor"/><circle cx="18" cy="11" r="1.5" fill="currentColor"/>'},
+    exportDxf:{label:'Export DXF',img:'exportDxf.svg',icon:'<path d="M4 6l7 5-7 5"/><path d="M12 11h7"/>'},
+    importDxf:{label:'Import DXF',img:'exportDxf.svg',icon:'<path d="M4 6l7 5-7 5"/><path d="M12 11h7"/>'},
+    importPlt:{label:'Import PLT',img:'exportHpgl.svg',icon:'<path d="M4 11h14"/><circle cx="4" cy="11" r="1.5" fill="currentColor"/><circle cx="18" cy="11" r="1.5" fill="currentColor"/>'},
+    importImage:{label:'Import Image',img:'imageTrace.svg',icon:'<rect x="4" y="6" width="14" height="11" rx="1"/><circle cx="8" cy="10" r="1.5"/><path d="M4 15l4-4 3 3 4-5 5 6"/>'},
+    print:{label:'Print',img:'print.svg',icon:'<path d="M5 8h12v8H5z"/><path d="M7 8V5h8v3"/><path d="M7 16h8v3H7z"/>'},
+    printPreview:{label:'Print Preview',img:'print.svg',icon:'<circle cx="9" cy="9" r="5"/><path d="M13 13l3 3"/><rect x="5" y="4" width="10" height="12" rx="1" opacity=".4"/>'},
+    projectInfo:{label:'Project Info',img:'pieceInfo.svg',icon:'<circle cx="11" cy="11" r="8"/><path d="M11 10v5M11 7h.01"/>'},
+    projectSettings:{label:'Project Settings',img:'openSettings.svg',icon:'<circle cx="11" cy="11" r="3"/><path d="M11 2v2M11 18v2M2 11h2M18 11h2"/>'},
+    unitsGrid:{label:'Units & Grid',img:'gridSettings.svg',icon:'<path d="M4 4h14v14H4z"/><path d="M4 11h14M11 4v14"/>'},
+    preferences:{label:'Preferences',img:'openSettings.svg',icon:'<path d="M4 8h16M4 12h10M4 16h14"/>'},
+    recentFiles:{label:'Recent Files',img:'open.svg',icon:'<circle cx="11" cy="11" r="8"/><path d="M11 7v4l3 2"/>'},
+    addText:{label:'Add Text',icon:'<path d="M7 6h8M11 6v12M8 18h6"/>'},
+    insertPiece:{label:'Insert Piece',icon:'<path d="M5 9h12v9H5z"/><path d="M5 9l6-5 6 5"/>'},
+    pieceInfo:{label:'Piece Info',icon:'<circle cx="11" cy="11" r="8"/><path d="M11 10v5M11 7h.01"/>'},
+    clearBg:{label:'Clear BG',icon:'<rect x="4" y="6" width="14" height="11" rx="1"/><path d="M7 17l10-10"/>'},
+    addRect:{label:'Add rect',icon:'<rect x="5" y="7" width="12" height="9" rx="1"/>'},
+    openSettings:{label:'Settings',icon:'<circle cx="11" cy="11" r="3"/><path d="M11 2v2M11 18v2M2 11h2M18 11h2"/>'},
+    about:{label:'About',icon:'<circle cx="11" cy="11" r="8"/><path d="M11 10v5M11 7h.01"/>'},
+    duplicatePiece:{label:'Duplicate',icon:'<rect x="5" y="7" width="8" height="8" rx="1"/><rect x="9" y="5" width="8" height="8" rx="1"/>'},
+    clearSelection:{label:'Clear Sel.',icon:'<path d="M6 6l10 10M16 6L6 16"/>'},
+    flipHorizontal:{label:'Flip H',icon:'<path d="M11 3v18M6 7l5 4-5 4M16 7l-5 4 5 4"/>'},
+    reverseWinding:{label:'Reverse',icon:'<path d="M6 7h10M6 15h10M16 7l-3 3 3 3M6 15l3-3-3-3"/>'},
+    zoomWindow:{label:'Window',icon:'<rect x="5" y="7" width="12" height="10" rx="1"/><path d="M5 7h12"/>'},
+    zoom100:{label:'100%',icon:'<circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6"/>'},
+    zoomPrev:{label:'Prev',icon:'<path d="M8 6l-4 5 4 5M14 6l-4 5 4 5"/>'},
+    zoomNext:{label:'Next',icon:'<path d="M6 6l4 5-4 5M12 6l4 5-4 5"/>'},
+    orbit:{label:'Orbit',icon:'<ellipse cx="11" cy="11" rx="7" ry="4"/><path d="M4 11h14"/>'},
+    fullscreen:{label:'Full Screen',icon:'<path d="M4 9V4h5M18 9V4h-5M4 13v5h5M18 13v5h-5"/>'},
+    gridSettings:{label:'Grid Settings',icon:'<path d="M4 4h14v14H4z"/><path d="M4 11h14M11 4v14"/>'},
+    canvasBackground:{label:'Background',icon:'<rect x="4" y="6" width="14" height="11" rx="1"/><path d="M7 17l10-10"/>'},
+    resetLayout:{label:'Reset Layout',icon:'<path d="M6 4h10v4H6zM6 14h10v4H6z"/><path d="M11 8v8"/>'},
+    toggleLeftToolbar:{label:'Left Toolbar',icon:'<rect x="4" y="5" width="5" height="14" rx="1"/><rect x="11" y="5" width="9" height="14" rx="1" opacity=".35"/>'},
+    toggleRightPanel:{label:'Right Panel',icon:'<rect x="4" y="5" width="9" height="14" rx="1" opacity=".35"/><rect x="15" y="5" width="5" height="14" rx="1"/>'},
+    toggleStatusBar:{label:'Bottom Bar',icon:'<rect x="4" y="4" width="14" height="11" rx="1"/><path d="M4 17h14"/>'},
+  };
+  const RIBBON_PAGES = {
+    home:{
+      groups:[
+        {label:'Project',acts:['newProject','open','save','saveAs']},
+        {label:'Edit',acts:['undo','redo']},
+        {label:'Selection',tools:['select']},
+        {label:'Guides',acts:['addVGuide','addHGuide']},
+        {label:'View',acts:['zoomIn','zoomOut','zoomFit','pan']},
+        {label:'Settings',kind:'homeSettings'},
+      ]
+    },
+    draw:{
+      groups:[
+        {label:'Select',tools:['select','guide']},
+        {label:'Shape Menu',kind:'shapeMenu',tools:SHAPE_MENU_TOOL_IDS},
+        {label:'Piece Tools',tools:['closedPiece','openLine']},
+        {label:'Pieces',tools:['draw','cutline']},
+        {label:'Apparel Tools',tools:['seam','notch','dart','button','cutline','fillet']},
+        {label:'Path Edit',tools:['slash','foldunfold','split','offset']},
+        {label:'Advanced Draw',tools:['freehand','spline','point','text','imageTrace']},
+      ]
+    },
+    modify:{
+      groups:[
+        {label:'Transform', rows:[
+          ['move','rotate','scale','mirror'],
+          ['flipH','align','distribute','duplicate','array'],
+        ]},
+        {label:'Geometry', rows:[
+          ['offset','parallel','extend','trim','merge','split'],
+          ['break','fillet','chamfer','smooth','simplify'],
+        ]},
+        {label:'Pattern', rows:[
+          ['slash','pivot','spread','foldunfold','dart','closeDart'],
+          ['addPoint','removePoint','reverse'],
+        ]},
+        {label:'Seam & Edge', rows:[
+          ['seamAllowance','editPerEdge','walkSeams'],
+          ['trueEdge','notch','notchPlacement'],
+        ]},
+        {label:'Utility', rows:[
+          ['delete','clearSelection','lock','unlock','visibility'],
+          ['group','ungroup','measure','trace','trace2'],
+        ]},
+      ]
+    },
+    production:{
+      groups:[
+        {label:'Grading', tools:['grade','sizeTable','gradeRules','gradeCredits','applyGrade']},
+        {label:'Measure', tools:['measure','dimension','distance','angle','area']},
+        {label:'Trace', tools:['trace','trace2','imageTrace','calibrate','transparency']},
+        {label:'Marker', kind:'markerMenu', tools:MARKER_MENU_TOOL_IDS},
+        {label:'Add / Insert', tools:['addRect','text','insertPiece','pieceInfo']},
+        {label:'Export / Output', kind:'exportMenu', acts:PRODUCTION_EXPORT_MENU_ACTS},
+      ]
+    },
+    view:{
+      groups:[
+        {label:'Zoom', kind:'viewZoom'},
+        {label:'Pan & Navigate', acts:['pan','orbit','fullscreen']},
+        {label:'Display', kind:'viewDisplay'},
+        {label:'Canvas', kind:'viewCanvas'},
+        {label:'Windows', kind:'viewWindows'},
+      ]
+    },
+    file:{
+      groups:[
+        {label:'Project',acts:['blankProject','open','save','saveAs']},
+        {label:'Import',acts:['importDxf','importPlt','importImage']},
+        {label:'Export / Output', kind:'exportMenu', acts:FILE_EXPORT_MENU_ACTS},
+        {label:'Project Management',acts:['projectInfo','projectSettings','unitsGrid','preferences']},
+        {label:'Recent',acts:['recentFiles']},
+      ]
+    },
+  };
+  function makeRibbonActBtn(act){
+    const a = RIBBON_ACTS[act];
+    if(!a) return null;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ribbon-btn ribbon-btn-wide'+(act==='pan' && state.tool==='pan'?' active':'');
+    b.dataset.act = act;
+    b.title = a.label;
+    b.innerHTML = uiIconMarkup(actIconFile(act, a), a.icon)+'<span class="ribbon-btn-label">'+a.label+'</span>';
+    return b;
+  }
+  function makeRibbonToolBtn(t){
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ribbon-btn ribbon-btn-wide'+(ribbonActiveToolId()===t.id?' active':'');
+    b.dataset.tool = t.id;
+    b.title = t.label;
+    b.innerHTML = uiIconMarkup(toolIconFile(t), t.icon)+'<span class="ribbon-btn-label">'+t.label+'</span>';
+    return b;
+  }
+  const RIBBON_GUIDES_GLYPH =
+    '<svg class="ribbon-guides-glyph" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">'+
+    '<path fill="none" stroke="currentColor" stroke-width="1.2" d="M5 5h14v14H5z"/>'+
+    '<circle cx="5" cy="5" r="1.35" fill="currentColor"/>'+
+    '<circle cx="19" cy="5" r="1.35" fill="currentColor"/>'+
+    '<circle cx="5" cy="19" r="1.35" fill="currentColor"/>'+
+    '<circle cx="19" cy="19" r="1.35" fill="currentColor"/>'+
+    '</svg>';
+  function makeRibbonDisplayToggle(key, label, opts){
+    const on = !!state.view[key];
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ribbon-display-btn'+(on?' is-on':'');
+    b.dataset.viewToggle = key;
+    b.title = label+(on?' (on)':' (off)');
+    const icon = document.createElement('span');
+    icon.className = 'ribbon-display-btn__icon';
+    if(opts && opts.icon==='guides'){
+      icon.innerHTML = RIBBON_GUIDES_GLYPH;
+    } else {
+      icon.innerHTML =
+        '<span class="ribbon-toggle-glyph" aria-hidden="true">'+
+        '<span class="ribbon-toggle-track"></span><span class="ribbon-toggle-knob"></span></span>';
+    }
+    const lab = document.createElement('span');
+    lab.className = 'ribbon-display-btn__label';
+    lab.textContent = label;
+    b.append(icon, lab);
+    return b;
+  }
+  function makeRibbonViewCheckbox(key, label){
+    const on = !!state.view[key];
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ribbon-view-check'+(on?' is-on':'');
+    b.dataset.viewToggle = key;
+    b.title = label;
+    const box = document.createElement('span');
+    box.className = 'ribbon-view-check__box';
+    box.setAttribute('aria-hidden', 'true');
+    box.innerHTML =
+      '<svg class="ribbon-view-check__tick" viewBox="0 0 10 10" width="9" height="9">'+
+      '<path fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M2 5.2 4.2 7.4 8 2.8"/>'+
+      '</svg>';
+    const lab = document.createElement('span');
+    lab.className = 'ribbon-view-check__label';
+    lab.textContent = label;
+    b.append(box, lab);
+    return b;
+  }
+  function appendRibbonItem(parent, id){
+    const t = TOOL_BY_ID[id];
+    if(t) parent.appendChild(makeRibbonToolBtn(t));
+    else { const b = makeRibbonActBtn(id); if(b) parent.appendChild(b); }
+  }
+  const HOME_TEMPLATES = [
+    {id:'blank', label:'Blank Project', iconFile:'new.svg'},
+    {id:'shirt', label:'Shirt Block', iconFile:'closedPiece.svg'},
+    {id:'pants', label:'Pants Block', iconFile:'closedPiece.svg'},
+    {id:'dress', label:'Dress Block', iconFile:'closedPiece.svg'},
+    {id:'skirt', label:'Skirt Block', iconFile:'closedPiece.svg'},
+    {id:'sleeve', label:'Sleeve Block', iconFile:'closedPiece.svg'},
+    {id:'collar', label:'Collar Block', iconFile:'closedPiece.svg'},
+    {id:'custom', label:'Custom Size', iconFile:'openSettings.svg'},
+  ];
+  function startProjectFromTemplate(t, btnEl){
+    document.querySelectorAll('.home-template-btn').forEach(x=>x.classList.remove('active'));
+    if(btnEl) btnEl.classList.add('active');
+    if(t.id==='custom'){ openSettingsPopup(); return; }
+    if(t.id==='blank'){ openBlankProjectWorkspace(); return; }
+    if(!newProject()) return;
+    workspaceScreen = 'canvas';
+    ribbonTab = 'home';
+    applyWorkspaceScreen();
+    syncRibbonTabUi();
+    renderChrome();
+    render();
+    modifyRibbonStub(t.label+' template');
+  }
+  const HOME_RECENT_SEED = [
+    {id:'r1', name:'Sample_Bodice.wcs', path:'C:\\WinCAD\\Projects\\', modified:'27-10-2026 10:25 AM', size:'245 KB', pieces:1, desc:'Front bodice pattern'},
+    {id:'r2', name:'Trouser_Base.wcs', path:'C:\\WinCAD\\Projects\\', modified:'26-10-2026 4:10 PM', size:'312 KB', pieces:2, desc:'Trouser block'},
+    {id:'r3', name:'Dress_Block_v2.wcs', path:'C:\\WinCAD\\Projects\\', modified:'25-10-2026 9:00 AM', size:'198 KB', pieces:3, desc:'Dress development'},
+  ];
+  function loadHomeRecentList(){
+    try{
+      const raw = localStorage.getItem('wcs_recent_files');
+      if(raw){
+        const parsed = JSON.parse(raw);
+        if(Array.isArray(parsed) && parsed.length) return parsed;
+      }
+    }catch(_e){}
+    return HOME_RECENT_SEED.slice();
+  }
+  function saveHomeRecentList(list){
+    try{ localStorage.setItem('wcs_recent_files', JSON.stringify(list.slice(0, 24))); }catch(_e){}
+  }
+  function touchHomeRecent(name, path, sizeLabel){
+    const list = loadHomeRecentList().filter(r=>r.name!==name);
+    const entry = {
+      id:'r'+Date.now(),
+      name,
+      path: path || 'C:\\WinCAD\\Projects\\',
+      modified: new Date().toLocaleString(),
+      size: sizeLabel || '—',
+      pieces: state.shapes.length,
+      desc: '',
+    };
+    list.unshift(entry);
+    saveHomeRecentList(list);
+    homeRecentSelectedId = entry.id;
+    return entry;
+  }
+  function syncRibbonTabUi(){
+    document.querySelectorAll('#ribbonTabs .ribbon-tab').forEach(t=>{
+      t.classList.toggle('active', t.dataset.ribbon===ribbonTab);
+    });
+  }
+  function showHomeHub(preferredRibbon){
+    workspaceScreen = 'hub';
+    ribbonTab = preferredRibbon || 'home';
+    applyWorkspaceScreen();
+    renderHomeHub();
+    syncRibbonTabUi();
+    renderChrome();
+  }
+  function showFileLanding(){
+    workspaceScreen = 'hub';
+    ribbonTab = 'file';
+    const recent = loadHomeRecentList();
+    if(recent[0] && !homeRecentSelectedId) homeRecentSelectedId = recent[0].id;
+    applyWorkspaceScreen();
+    syncRibbonTabUi();
+    renderChrome();
+  }
+  function showCanvasWorkspace(){
+    workspaceScreen = 'canvas';
+    applyWorkspaceScreen();
+    renderChrome();
+  }
+  function applyWorkspaceScreen(){
+    const body = document.getElementById('workspaceBody');
+    const shell = document.getElementById('workspaceShell');
+    const onHub = workspaceScreen==='hub';
+    const showFileMenu = onHub && ribbonTab==='file';
+    if(body){
+      body.classList.toggle('workspace-body--hub', onHub);
+      body.classList.toggle('workspace-body--canvas', !onHub);
+    }
+    if(shell) shell.classList.toggle('workspace-shell--file-menu', showFileMenu);
+    const fileNav = document.getElementById('fileNav');
+    if(fileNav) fileNav.hidden = !showFileMenu;
+    if(showFileMenu){
+      document.querySelectorAll('#fileNav .file-nav-item').forEach(btn=>{
+        btn.classList.toggle('active', btn.dataset.fnav==='home');
+      });
+    }
+  }
+  function homeRecentRow(rec){
+    return loadHomeRecentList().find(r=>r.id===rec) || loadHomeRecentList()[0];
+  }
+  function renderHomeFileInfo(rec){
+    const side = document.getElementById('homeFileInfo');
+    if(!side) return;
+    const row = typeof rec==='object' ? rec : homeRecentRow(homeRecentSelectedId);
+    if(!row){ side.innerHTML = '<p class="home-hub-section-title">Select a recent file</p>'; return; }
+    const units = state.unit==='in' ? 'in (Inch)' : 'cm (Centimeter)';
+    side.innerHTML =
+      '<h2 class="home-file-info-title">File Information</h2>'+
+      '<div class="home-file-preview" aria-hidden="true">'+
+      '<svg viewBox="0 0 100 100"><rect x="8" y="8" width="84" height="84" fill="#f8fafc" stroke="#cbd5e1"/>'+
+      '<path d="M30 70 L50 25 L70 70 Z" fill="none" stroke="#2171ed" stroke-width="1.5"/>'+
+      '<circle cx="50" cy="25" r="2" fill="#2171ed"/></svg></div>'+
+      '<dl class="home-file-meta">'+
+      '<dt>File Name</dt><dd>'+row.name+'</dd>'+
+      '<dt>Location</dt><dd>'+row.path+'</dd>'+
+      '<dt>File Size</dt><dd>'+row.size+'</dd>'+
+      '<dt>Last Modified</dt><dd>'+row.modified+'</dd>'+
+      '<dt>Pieces</dt><dd>'+(row.pieces ?? '—')+'</dd>'+
+      '<dt>Units</dt><dd>'+units+'</dd>'+
+      '<dt>Grid Size</dt><dd>0.5 '+state.unit+'</dd>'+
+      '</dl>'+
+      '<label class="home-hub-section-title" for="homeFileDesc">Description</label>'+
+      '<textarea id="homeFileDesc" class="home-file-desc" rows="3">'+((row.desc||'').replace(/</g,'&lt;'))+'</textarea>'+
+      '<button type="button" class="home-file-info-btn" id="homeEditProjectInfoBtn">ⓘ Edit Project Info…</button>';
+    side.querySelector('#homeEditProjectInfoBtn')?.addEventListener('click', ()=>{
+      modifyRibbonStub('Edit project info');
+    });
+  }
+  function renderHomeHub(){
+    const tpl = document.getElementById('homeTemplates');
+    const body = document.getElementById('homeRecentBody');
+    const hubTitle = document.getElementById('homeHubTitle');
+    if(hubTitle) hubTitle.textContent = 'Home';
+    const side = document.getElementById('homeFileInfo');
+    if(side) side.hidden = false;
+    if(!tpl || !body) return;
+    tpl.innerHTML = '';
+    HOME_TEMPLATES.forEach((t, i)=>{
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'home-template-btn'+(i===0?' active':'');
+      b.innerHTML = uiIconMarkup(t.iconFile, '')+'<span>'+t.label+'</span>';
+      b.addEventListener('click', ()=> startProjectFromTemplate(t, b));
+      tpl.appendChild(b);
+    });
+    const q = (homeRecentFilter||'').toLowerCase();
+    const rows = loadHomeRecentList().filter(r=>!q || r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q));
+    if(!homeRecentSelectedId && rows[0]) homeRecentSelectedId = rows[0].id;
+    body.innerHTML = '';
+    rows.forEach(row=>{
+      const tr = document.createElement('tr');
+      if(row.id===homeRecentSelectedId) tr.classList.add('selected');
+      tr.innerHTML = '<td>'+row.name+'</td><td>'+row.path+'</td><td>'+row.modified+'</td><td>'+row.size+'</td>';
+      tr.addEventListener('click', ()=>{
+        homeRecentSelectedId = row.id;
+        renderHomeHub();
+      });
+      tr.addEventListener('dblclick', ()=>{
+        setDocumentTitle(row.name);
+        ribbonTab = 'home';
+        showCanvasWorkspace();
+        modifyRibbonStub('Open '+row.name);
+      });
+      body.appendChild(tr);
+    });
+    renderHomeFileInfo(rows.find(r=>r.id===homeRecentSelectedId) || rows[0]);
+  }
+  function runFileNavAction(id){
+    const goFileTab = ()=>{ ribbonTab='file'; renderChrome(); };
+    switch(id){
+      case 'home': showFileLanding(); return;
+      case 'blankProject': openBlankProjectWorkspace(); return;
+      case 'newProject': openBlankProjectWorkspace(); return;
+      case 'open': MENU_ACTIONS.open(); showCanvasWorkspace(); return;
+      case 'save': MENU_ACTIONS.save(); return;
+      case 'saveAs': MENU_ACTIONS.saveAs(); return;
+      case 'import': goFileTab(); MENU_ACTIONS.importDxf(); return;
+      case 'export': goFileTab(); return;
+      case 'print': MENU_ACTIONS.print(); return;
+      case 'projectInfo': showHomeHub(); return;
+      case 'settings': MENU_ACTIONS.openSettings(); return;
+      case 'exit':
+        document.getElementById('winCloseBtn')?.click();
+        return;
+      default: return;
+    }
+  }
+  function applyViewDisplay(){
+    const v = state.view;
+    if(!v) return;
+    document.getElementById('canvas-area')?.classList.toggle('canvas-rulers-hidden', !v.showRulers);
+    const statusEl = document.getElementById('status');
+    if(statusEl) statusEl.style.display = v.showStatusBar ? '' : 'none';
+    updateSideHandlesFromView();
+  }
+  function updateSideHandlesFromView(){
+    const v = state.view;
+    const sideToolbarEl = document.getElementById('sideToolbar');
+    const panelEl = document.getElementById('panel');
+    const toolbarHandle = document.getElementById('toolbarHandle');
+    const panelHandle = document.getElementById('panelHandle');
+    if(sideToolbarEl) sideToolbarEl.classList.toggle('collapsed', !v.showLeftToolbar);
+    if(panelEl) panelEl.classList.toggle('collapsed', !v.showRightPanel);
+    if(toolbarHandle) toolbarHandle.textContent = v.showLeftToolbar ? '‹' : '›';
+    if(panelHandle) panelHandle.textContent = v.showRightPanel ? '›' : '‹';
+  }
+  function resetWorkspaceLayout(){
+    state.view.showLeftToolbar = true;
+    state.view.showRightPanel = true;
+    state.view.showStatusBar = true;
+    const sideToolbarEl = document.getElementById('sideToolbar');
+    const panelEl = document.getElementById('panel');
+    if(sideToolbarEl){ sideToolbarEl.style.width = ''; localStorage.removeItem('draft_sideToolbar_width'); }
+    if(panelEl){ panelEl.style.width = ''; localStorage.removeItem('draft_panel_width'); }
+    applyViewDisplay();
+    render();
+  }
+  function renderRibbon(){
+    const tb = document.getElementById('toolbar');
+    if(!tb) return;
+    if(ribbonTab!=='draw' && state.shapeMenuOpen) state.shapeMenuOpen = false;
+    if(ribbonTab!=='production' && state.markerMenuOpen) state.markerMenuOpen = false;
+    if(ribbonTab!=='production' && ribbonTab!=='file' && state.exportMenuOpen) state.exportMenuOpen = false;
+    if(state.shapeMenuOpen && state.markerMenuOpen) state.markerMenuOpen = false;
+    if(state.exportMenuOpen && (state.shapeMenuOpen || state.markerMenuOpen)) state.exportMenuOpen = false;
+    const page = RIBBON_PAGES[ribbonTab];
+    tb.innerHTML = '';
+    if(!page) return;
+    page.groups.forEach(grp=>{
+      const gEl = document.createElement('div');
+      gEl.className = 'ribbon-group';
+      const items = document.createElement('div');
+      items.className = 'ribbon-group-items';
+      if(grp.kind==='zoom'){
+        const wrap = document.createElement('div');
+        wrap.className = 'ribbon-view-cluster ribbon-zoom';
+        const pct = Math.max(1, Math.round(100 * VIEW_W / view.w));
+        const zOut = document.createElement('button');
+        zOut.type = 'button';
+        zOut.dataset.act = 'zoomOut';
+        zOut.title = 'Zoom out';
+        zOut.innerHTML = uiIconMarkup('zoomout.svg');
+        wrap.appendChild(zOut);
+        const zPct = document.createElement('button');
+        zPct.type = 'button';
+        zPct.className = 'zoom-pct';
+        zPct.dataset.zoomPct = '';
+        zPct.dataset.act = 'zoom100';
+        zPct.title = '100% zoom';
+        zPct.textContent = pct+'%';
+        wrap.appendChild(zPct);
+        const zIn = document.createElement('button');
+        zIn.type = 'button';
+        zIn.dataset.act = 'zoomIn';
+        zIn.title = 'Zoom in';
+        zIn.innerHTML = uiIconMarkup('zoom-in.svg');
+        wrap.appendChild(zIn);
+        items.appendChild(wrap);
+      } else if(grp.kind==='viewZoom'){
+        ['zoomIn','zoomOut','zoomFit','zoomWindow','zoom100','zoomPrev','zoomNext'].forEach(act=>{
+          const b = makeRibbonActBtn(act);
+          if(b) items.appendChild(b);
+        });
+      } else if(grp.kind==='viewDisplay'){
+        const wrap = document.createElement('div');
+        wrap.className = 'ribbon-view-toggles ribbon-view-toggles--display';
+        const toggles = [
+          ['showRulers','Ruler',null],['showGrid','Grid',null],['showGuides','Guides',{icon:'guides'}],
+          ['showSnap','Snap',null],['showAxis','Axis',null],['showPoints','Show Points',null],
+        ];
+        toggles.forEach(([key,label,opts])=>{
+          wrap.appendChild(makeRibbonDisplayToggle(key, label, opts));
+        });
+        items.appendChild(wrap);
+      } else if(grp.kind==='viewCanvas'){
+        const gs = makeRibbonActBtn('gridSettings');
+        if(gs) items.appendChild(gs);
+        const bg = makeRibbonActBtn('canvasBackground');
+        if(bg) items.appendChild(bg);
+        const ut = document.createElement('div');
+        ut.className = 'unit-toggle';
+        ut.id = 'unitToggle';
+        ut.innerHTML = '<button type="button" data-u="cm" class="'+(state.unit==='cm'?'active':'')+'">cm</button>'+
+          '<button type="button" data-u="in" class="'+(state.unit==='in'?'active':'')+'">in</button>';
+        items.appendChild(ut);
+        const hint = document.createElement('div');
+        hint.className = 'ribbon-grid-hint';
+        hint.textContent = 'Grid: 0.5 '+state.unit;
+        items.appendChild(hint);
+      } else if(grp.kind==='viewWindows'){
+        const cluster = document.createElement('div');
+        cluster.className = 'ribbon-view-windows';
+        const reset = makeRibbonActBtn('resetLayout');
+        if(reset) cluster.appendChild(reset);
+        const wins = document.createElement('div');
+        wins.className = 'ribbon-view-checks';
+        [
+          ['showLeftToolbar','Left Toolbar'],
+          ['showRightPanel','Right Panel'],
+          ['showStatusBar','Bottom Bar'],
+        ].forEach(([key,label])=>{
+          wins.appendChild(makeRibbonViewCheckbox(key, label));
+        });
+        cluster.appendChild(wins);
+        items.appendChild(cluster);
+      } else if(grp.kind==='snap'){
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.id = 'snapToggleBtn';
+        btn.textContent = 'Snap to grid';
+        if(state.snapEnabled) btn.classList.add('active');
+        items.appendChild(btn);
+      } else if(grp.kind==='unit'){
+        const ut = document.createElement('div');
+        ut.className = 'unit-toggle';
+        ut.id = 'unitToggle';
+        ut.innerHTML = '<button type="button" data-u="cm" class="'+(state.unit==='cm'?'active':'')+'">cm</button>'+
+          '<button type="button" data-u="in" class="'+(state.unit==='in'?'active':'')+'">in</button>';
+        items.appendChild(ut);
+      } else if(grp.kind==='homeSettings'){
+        const wrap = document.createElement('div');
+        wrap.className = 'ribbon-view-cluster ribbon-home-settings';
+        const snapBtn = document.createElement('button');
+        snapBtn.type = 'button';
+        snapBtn.id = 'snapToggleBtn';
+        snapBtn.textContent = 'Snap to grid';
+        if(state.snapEnabled) snapBtn.classList.add('active');
+        wrap.appendChild(snapBtn);
+        const ut = document.createElement('div');
+        ut.className = 'unit-toggle';
+        ut.id = 'unitToggle';
+        ut.innerHTML = '<button type="button" data-u="cm" class="'+(state.unit==='cm'?'active':'')+'">cm</button>'+
+          '<button type="button" data-u="in" class="'+(state.unit==='in'?'active':'')+'">in</button>';
+        wrap.appendChild(ut);
+        items.appendChild(wrap);
+        const hint = document.createElement('div');
+        hint.className = 'ribbon-grid-hint';
+        hint.textContent = 'Grid: 0.5 '+state.unit;
+        items.appendChild(hint);
+      } else if(grp.kind==='shapeMenu'){
+        const ids = grp.tools || SHAPE_MENU_TOOL_IDS;
+        const menu = document.createElement('div');
+        menu.className = 'ribbon-shape-menu';
+        const pinnedId = shapeMenuActiveToolId();
+        const pinned = TOOL_BY_ID[pinnedId] || TOOL_BY_ID.rectangle;
+        const mainBtn = makeRibbonToolBtn(pinned);
+        mainBtn.classList.add('ribbon-shape-menu-main');
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'ribbon-shape-menu-toggle'+(state.shapeMenuOpen?' open':'');
+        toggle.title = 'All shapes';
+        toggle.setAttribute('aria-expanded', state.shapeMenuOpen?'true':'false');
+        toggle.innerHTML = '▾';
+        toggle.addEventListener('click', (e)=>{
+          e.stopPropagation();
+          state.shapeMenuOpen = !state.shapeMenuOpen;
+          if(state.shapeMenuOpen) state.markerMenuOpen = false;
+          renderRibbon();
+        });
+        menu.appendChild(mainBtn);
+        menu.appendChild(toggle);
+        items.appendChild(menu);
+      } else if(grp.kind==='markerMenu'){
+        const ids = grp.tools || MARKER_MENU_TOOL_IDS;
+        const menu = document.createElement('div');
+        menu.className = 'ribbon-marker-menu ribbon-shape-menu';
+        const pinnedId = markerMenuActiveToolId();
+        const pinned = TOOL_BY_ID[pinnedId] || TOOL_BY_ID.marker;
+        const mainBtn = makeRibbonToolBtn(pinned);
+        mainBtn.classList.add('ribbon-shape-menu-main');
+        const toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'ribbon-shape-menu-toggle'+(state.markerMenuOpen?' open':'');
+        toggle.title = 'Marker tools';
+        toggle.setAttribute('aria-expanded', state.markerMenuOpen?'true':'false');
+        toggle.innerHTML = '▾';
+        toggle.addEventListener('click', (e)=>{
+          e.stopPropagation();
+          state.markerMenuOpen = !state.markerMenuOpen;
+          if(state.markerMenuOpen) state.shapeMenuOpen = false;
+          renderRibbon();
+        });
+        menu.appendChild(mainBtn);
+        menu.appendChild(toggle);
+        items.appendChild(menu);
+      } else if(grp.kind==='exportMenu'){
+        const actIds = grp.acts || PRODUCTION_EXPORT_MENU_ACTS;
+        const menu = document.createElement('div');
+        menu.className = 'ribbon-export-menu ribbon-shape-menu';
+        const pinnedAct = actIds.includes(state.exportMenuPinnedAct) ? state.exportMenuPinnedAct : actIds[0];
+        state.exportMenuPinnedAct = pinnedAct;
+        const mainBtn = makeRibbonActBtn(pinnedAct);
+        if(mainBtn){
+          mainBtn.classList.add('ribbon-shape-menu-main');
+          mainBtn.addEventListener('click', (e)=>{
+            e.stopPropagation();
+            if(MENU_ACTIONS[pinnedAct]) MENU_ACTIONS[pinnedAct]();
+          });
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = 'ribbon-shape-menu-toggle'+(state.exportMenuOpen?' open':'');
+          toggle.title = 'Export / output options';
+          toggle.setAttribute('aria-expanded', state.exportMenuOpen?'true':'false');
+          toggle.innerHTML = '▾';
+          toggle.addEventListener('click', (e)=>{
+            e.stopPropagation();
+            state.exportMenuOpen = !state.exportMenuOpen;
+            if(state.exportMenuOpen){
+              state.shapeMenuOpen = false;
+              state.markerMenuOpen = false;
+            }
+            renderRibbon();
+          });
+          menu.appendChild(mainBtn);
+          menu.appendChild(toggle);
+          items.appendChild(menu);
+        }
+      } else if(grp.rows){
+        const rowsEl = document.createElement('div');
+        rowsEl.className = 'ribbon-group-rows';
+        grp.rows.forEach(rowIds=>{
+          const row = document.createElement('div');
+          row.className = 'ribbon-group-row';
+          rowIds.forEach(id=> appendRibbonItem(row, id));
+          rowsEl.appendChild(row);
+        });
+        items.appendChild(rowsEl);
+      } else {
+        if(grp.tools) grp.tools.forEach(id=> appendRibbonItem(items, id));
+        if(grp.acts) grp.acts.forEach(act=>{ const b=makeRibbonActBtn(act); if(b) items.appendChild(b); });
+      }
+      const lab = document.createElement('div');
+      lab.className = 'ribbon-group-label';
+      lab.textContent = grp.label;
+      gEl.appendChild(items);
+      gEl.appendChild(lab);
+      tb.appendChild(gEl);
+    });
+    document.querySelectorAll('#ribbonTabs .ribbon-tab').forEach(tab=>{
+      tab.classList.toggle('active', tab.dataset.ribbon===ribbonTab);
+    });
+    if(state.shapeMenuOpen) requestAnimationFrame(()=> mountShapeMenuPortal(SHAPE_MENU_TOOL_IDS));
+    else teardownRibbonMenuPortal('ribbonShapeMenuPortal');
+    if(state.markerMenuOpen) requestAnimationFrame(()=> mountMarkerMenuPortal(MARKER_MENU_TOOL_IDS));
+    else teardownRibbonMenuPortal('ribbonMarkerMenuPortal');
+    const exportActs = ribbonTab==='file' ? FILE_EXPORT_MENU_ACTS : PRODUCTION_EXPORT_MENU_ACTS;
+    if(state.exportMenuOpen) requestAnimationFrame(()=> mountExportMenuPortal(exportActs));
+    else teardownRibbonMenuPortal('ribbonExportMenuPortal');
+    const dropdownOpen = state.shapeMenuOpen || state.markerMenuOpen || state.exportMenuOpen;
+    document.getElementById('ribbonPanel')?.classList.toggle('shape-menu-open', dropdownOpen);
+    document.getElementById('ribbon')?.classList.toggle('shape-menu-open', dropdownOpen);
+    const ribbonPanelEl = document.getElementById('ribbonPanel');
+    ribbonPanelEl?.classList.toggle('ribbon-panel--modify', ribbonTab==='modify');
+    ribbonPanelEl?.classList.toggle('ribbon-panel--view', ribbonTab==='view');
+    ribbonPanelEl?.classList.toggle('ribbon-panel--compact', ribbonTab!=='modify');
+    applyViewDisplay();
+  }
+  const SIDE_TOOL_GROUPS = [
+    {label:'Navigate', ids:['select','pan','guide']},
+    {label:'Draw', ids:['rectangle','line','curve','arc','draw','closedPiece','openLine','cutline']},
+    {label:'Modify', ids:['rotate','offset','mirror','delete']},
+    {label:'Apparel', ids:['seam','notch','dart','button','fillet']},
+    {label:'Path', ids:['slash','foldunfold']},
+    {label:'Tools', ids:['measure','trace','trace2']},
+  ];
+  function renderSideToolbar(){
+    const grid = document.getElementById('sideToolbarGrid');
+    if(!grid) return;
+    grid.innerHTML = '';
+    SIDE_TOOL_GROUPS.forEach(grp=>{
+      const lab = document.createElement('div');
+      lab.className = 'side-tool-section-label';
+      lab.textContent = grp.label;
+      grid.appendChild(lab);
+      grp.ids.forEach(id=>{
+        const t = TOOL_BY_ID[id];
+        if(!t) return;
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'tool-btn'+(ribbonActiveToolId()===t.id?' active':'');
+        b.title = t.label;
+        b.dataset.tool = t.id;
+        b.innerHTML = uiIconMarkup(toolIconFile(t), t.icon)+'<span>'+t.label+'</span>';
+        b.onclick = ()=> selectTool(t.id);
+        grid.appendChild(b);
+      });
+    });
+  }
+  function renderToolbar(){ renderRibbon(); renderSideToolbar(); }
+
+  function renderChrome(){
+    applyWorkspaceScreen();
+    if(workspaceScreen==='hub'){
+      try { renderHomeHub(); } catch(err) { console.error('renderHomeHub failed', err); }
+    }
+    try { renderRibbon(); } catch(err) { console.error('renderRibbon failed', err); }
+    try { renderSideToolbar(); } catch(err) { console.error('renderSideToolbar failed', err); }
+    try { renderPanel(); } catch(err) { console.error('renderPanel failed', err); }
+    try { updateStatus(); } catch(err) { console.error('updateStatus failed', err); }
+    document.querySelectorAll('.right-panel-tabs .rpanel-tab').forEach(t=>{
+      t.classList.toggle('active', t.dataset.rpanel===rightPanelTab);
+    });
+    const clearBgBtnEl = document.getElementById('clearBgBtn');
+    if(clearBgBtnEl) clearBgBtnEl.style.display = state.traceImage ? '' : 'none';
+    const snapRibbon = document.getElementById('snapToggleBtn');
+    if(snapRibbon) snapRibbon.classList.toggle('active', state.snapEnabled);
+  }
+
+  // ---------- draw tool helpers ----------
+  const DRAW_CONNECT_PX = ()=> cmToPxAbs(1.5);
+  const POLYLINE_RUBBER_KINDS = new Set(['line','openLine','closedPiece','polygon']);
+
+  function freshDrawBuffer(curveMode){
+    return {points:[], segCurve:[], curveMode:!!curveMode, attaches:[], joinToPiece:false,
+      previewPos:null, poly:{pinLength:false, pinAngle:false, lengthCm:0, angleDeg:0, angleSnap:'off'}};
+  }
+  function drawUsesPolylinePreview(){
+    if(state.tool!=='draw' || !state.draw || state.draw.curveMode) return false;
+    return POLYLINE_RUBBER_KINDS.has(state.drawRibbonKind || 'line');
+  }
+  function angleSnapCanvasDeg(deg, mode){
+    if(mode==='off') return deg;
+    const step = mode==='15' ? 15 : mode==='45' ? 45 : 90;
+    return Math.round(deg/step)*step;
+  }
+  function computePolylinePreview(from, raw, poly){
+    const dx = raw.x - from.x, dy = raw.y - from.y;
+    let lenPx = Math.hypot(dx, dy);
+    let angleDeg = lenPx > 0.001 ? unitVectorToAngleDeg(dx, dy) : poly.angleDeg;
+    if(poly.pinAngle) angleDeg = poly.angleDeg;
+    else angleDeg = angleSnapCanvasDeg(angleDeg, poly.angleSnap);
+    const rad = angleDeg * Math.PI / 180;
+    const ux = Math.cos(rad), uy = -Math.sin(rad);
+    if(poly.pinLength) lenPx = cmToPx(poly.lengthCm);
+    else lenPx = Math.max(1, Math.abs(dx*ux + dy*uy));
+    const pt = pointAtAngle(from, lenPx, angleDeg);
+    const angleNorm = ((angleDeg % 360) + 360) % 360;
+    return {x:pt.x, y:pt.y, lengthCm:+pxToCm(lenPx).toFixed(1), angleDeg:+angleNorm.toFixed(1)};
+  }
+  function snapDrawMovePoint(pos){
+    const near = findNearestVertexWithin(pos, DRAW_CONNECT_PX());
+    if(near){
+      const s = shapeById(near.shapeId);
+      if(s && s.points[near.index]) return {x:s.points[near.index].x, y:s.points[near.index].y};
+    }
+    let pt = {x:pos.x, y:pos.y};
+    if(state.snapEnabled) pt = snapToGrid(pt);
+    if(state.guides.length) pt = snapToGuides(pt);
+    return pt;
+  }
+  function polylinePathLengthCm(points, previewPos){
+    let px = 0;
+    for(let i=1;i<points.length;i++) px += dist(points[i-1], points[i]);
+    if(previewPos && points.length) px += dist(points[points.length-1], previewPos);
+    return +pxToCm(px).toFixed(1);
+  }
+  function undoLastDrawPoint(){
+    if(!state.draw || !state.draw.points.length) return;
+    state.draw.points.pop();
+    if(state.draw.segCurve.length) state.draw.segCurve.pop();
+    if(state.draw.attaches && state.draw.attaches.length) state.draw.attaches.pop();
+    state.draw.previewPos = null;
+  }
+  function updatePolylinePreviewFromMouse(pos){
+    if(!drawUsesPolylinePreview() || !state.draw.points.length) return false;
+    const last = state.draw.points[state.draw.points.length-1];
+    const prev = computePolylinePreview(last, snapDrawMovePoint(pos), state.draw.poly);
+    state.draw.previewPos = {x:prev.x, y:prev.y};
+    state.draw.poly.lengthCm = prev.lengthCm;
+    state.draw.poly.angleDeg = prev.angleDeg;
+    return true;
+  }
+
+  function shapesShareConnection(shapeA, shapeB){
+    if(!shapeA || !shapeB || shapeA.id === shapeB.id) return false;
+    // Trace 2 / open lines / rectangles-on-canvas move and select alone.
+    if(shapeA.independentSelect || shapeB.independentSelect) return false;
+    if(!shapeA.closed || !shapeB.closed) return false;
+    const tol = DRAW_CONNECT_PX();
+    const testPointOnShape = (pt, host)=>{
+      for(let i=0;i<host.points.length;i++){
+        if(dist(pt, host.points[i]) <= tol) return true;
+      }
+      const sc = segCount(host);
+      for(let i=0;i<sc;i++){
+        if(findNearestPointOnEdge(host, i, pt).dist <= tol) return true;
+      }
+      return false;
+    };
+    for(const pa of shapeA.points){
+      if(testPointOnShape(pa, shapeB)) return true;
+    }
+    for(const pb of shapeB.points){
+      if(testPointOnShape(pb, shapeA)) return true;
+    }
+    return false;
+  }
+
+  function connectedShapeCluster(seedId){
+    const seed = shapeById(seedId);
+    if(!seed) return [seedId];
+    const ids = new Set([seedId]);
+    let changed = true;
+    while(changed){
+      changed = false;
+      state.shapes.forEach(s=>{
+        if(ids.has(s.id)) return;
+        for(const id of ids){
+          const other = shapeById(id);
+          if(other && shapesShareConnection(other, s)){
+            ids.add(s.id);
+            changed = true;
+            break;
+          }
+        }
+      });
+    }
+    return [...ids];
+  }
+
+  function applyShapeSelection(shapeId, clearEdge){
+    const shape = shapeById(shapeId);
+    if(shape && shape.independentSelect){
+      state.selectedShapeId = shapeId;
+      state.selectedPointIndex = null;
+      if(clearEdge !== false) state.selectedEdge = null;
+      state.selectedCutline = null;
+      state.multiSelect = [];
+      clearGradeSubSelections();
+      return;
+    }
+    const cluster = connectedShapeCluster(shapeId);
+    state.selectedShapeId = shapeId;
+    state.selectedPointIndex = null;
+    if(clearEdge !== false) state.selectedEdge = null;
+    state.selectedCutline = null;
+    state.multiSelect = cluster.length > 1 ? cluster : [];
+    clearGradeSubSelections();
+  }
+
+  function beginMultiShapeDrag(pos, ids){
+    const snaps = {};
+    ids.forEach(id=>{
+      const s = shapeById(id);
+      if(!s) return;
+      snaps[id] = {points: s.points.map(p=>({...p})),
+        grainline: s.grainline ? {a:{...s.grainline.a}, b:{...s.grainline.b}} : null,
+        controls: s.segControl.map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null),
+        cutlines: (s.internalLines||[]).map(l=>l.points.map(p=>({...p}))),
+        cutlineControls: (s.internalLines||[]).map(l=>(l.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null)),
+        buttonPoints: (s.buttonPoints||[]).map(bp=>({x:bp.x,y:bp.y}))};
+    });
+    state.drag = {type:'multishape', startMouse:pos, snaps};
+  }
+
+  function resolveDrawPointAttachment(pos, target){
+    if(target && target.getAttribute){
+      const ptShape = target.getAttribute('data-shape-point');
+      if(ptShape!==null && target.hasAttribute('data-point-index')){
+        return {kind:'vertex', shapeId:+ptShape, index:+target.getAttribute('data-point-index')};
+      }
+      const edgeShape = target.getAttribute('data-shape-edge');
+      if(edgeShape!==null && target.hasAttribute('data-edge-index')){
+        const s = shapeById(+edgeShape);
+        const edgeIdx = +target.getAttribute('data-edge-index');
+        if(s){
+          const pick = findNearestPointOnEdge(s, edgeIdx, pos);
+          if(pick.dist <= cmToPx(1.5)){
+            const p = edgePointAndNormal(s, edgeIdx, pick.t).point;
+            return {kind:'edge', shapeId:s.id, edgeIndex:edgeIdx, t:pick.t, point:{x:p.x,y:p.y}};
+          }
+        }
+      }
+    }
+    const near = findNearestVertexWithin(pos, DRAW_CONNECT_PX());
+    if(near) return {kind:'vertex', shapeId:near.shapeId, index:near.index};
+    let bestEdge = null;
+    state.shapes.forEach(s=>{
+      const pick = pickEdgeForNotchTool(s, pos);
+      if(pick && (!bestEdge || pick.dist < bestEdge.dist)) bestEdge = {shapeId:s.id, edgeIndex:pick.edgeIndex, t:pick.t, dist:pick.dist, point: edgePointAndNormal(s, pick.edgeIndex, pick.t).point};
+    });
+    if(bestEdge) return {kind:'edge', shapeId:bestEdge.shapeId, edgeIndex:bestEdge.edgeIndex, t:bestEdge.t, point:{x:bestEdge.point.x,y:bestEdge.point.y}};
+    return null;
+  }
+
+  /** Snap draw clicks to buttons and piece corners without joining into the host piece. */
+  function snapDrawClickPoint(pos, target){
+    if(target && target.getAttribute){
+      const btnShape = target.getAttribute('data-button-point');
+      if(btnShape!==null && target.hasAttribute('data-button-index')){
+        const s = shapeById(+btnShape);
+        const bi = +target.getAttribute('data-button-index');
+        const bp = s && s.buttonPoints && s.buttonPoints[bi];
+        if(bp) return {x:bp.x, y:bp.y};
+      }
+      const ptShape = target.getAttribute('data-shape-point');
+      if(ptShape!==null && target.hasAttribute('data-point-index')){
+        const s = shapeById(+ptShape);
+        const idx = +target.getAttribute('data-point-index');
+        if(s && s.points[idx]) return {x:s.points[idx].x, y:s.points[idx].y};
+      }
+    }
+    const near = findNearestCutlineSnapWithin(pos, DRAW_CONNECT_PX(), null);
+    if(near) return {x:near.point.x, y:near.point.y};
+    let pt = {x:pos.x, y:pos.y};
+    if(state.guides.length) pt = snapToGuides(pt);
+    return pt;
+  }
+
+  function vertexAttachmentAtPos(pos, onlyShapeId){
+    const near = findNearestVertexWithin(pos, DRAW_CONNECT_PX());
+    if(!near) return null;
+    if(onlyShapeId && near.shapeId !== onlyShapeId) return null;
+    return {kind:'vertex', shapeId:near.shapeId, index:near.index};
+  }
+
+  function splitShapeEdgeAtAttachment(shape, attach){
+    if(!attach || attach.kind!=='edge') return null;
+    const edgeIdx = attach.edgeIndex;
+    const [a,b] = edgeEndpoints(shape, edgeIdx);
+    const atEndA = dist(attach.point, a) <= DRAW_CONNECT_PX();
+    const atEndB = dist(attach.point, b) <= DRAW_CONNECT_PX();
+    if(atEndA) return {kind:'vertex', shapeId:shape.id, index: edgeIdx};
+    if(atEndB) return {kind:'vertex', shapeId:shape.id, index: shape.closed ? (edgeIdx+1)%shape.points.length : edgeIdx+1};
+    if(shape.segCurve[edgeIdx]){
+      const ctrl = shape.segControl[edgeIdx] || straightQuadraticControl(a,b);
+      const split = deCasteljauSplit(a, ctrl, b, attach.t);
+      insertPointAfter(shape, edgeIdx, split.point, split);
+      return {kind:'vertex', shapeId:shape.id, index: edgeIdx+1};
+    }
+    insertPointAfter(shape, edgeIdx, {x:attach.point.x, y:attach.point.y}, null);
+    return {kind:'vertex', shapeId:shape.id, index: edgeIdx+1};
+  }
+
+  /** When i1 is the next vertex after i0 along the piece outline. */
+  function edgeIndexIfVerticesAdjacent(shape, i0, i1){
+    const n = shape.points.length;
+    const next = shape.closed ? (i0+1)%n : i0+1;
+    if(next === i1) return i0;
+    const prev = shape.closed ? (i0-1+n)%n : i0-1;
+    if(prev === i1) return i1;
+    return null;
+  }
+
+  /** Insert `pointCount` new vertices evenly between two existing corners (ends are not counted). */
+  function applyDistributePointsAlongLine(shape, i0, i1, pointCount){
+    if(!shape || shape.mirrorOf) return 0;
+    const n = Math.max(1, Math.floor(pointCount));
+    const A = shape.points[i0], B = shape.points[i1];
+    if(!A || !B || i0 === i1) return 0;
+    const edgeIdx = edgeIndexIfVerticesAdjacent(shape, i0, i1);
+    const tol = cmToPx(0.75);
+    const inserts = [];
+    if(edgeIdx !== null){
+      const en = shape.points.length;
+      const ea = shape.points[edgeIdx];
+      const eb = shape.points[shape.closed ? (edgeIdx+1)%en : edgeIdx+1];
+      for(let k=1;k<=n;k++){
+        const t = k/(n+1);
+        if(shape.segCurve[edgeIdx]){
+          const ctrl = shape.segControl[edgeIdx] || straightQuadraticControl(ea, eb);
+          const curveSplit = deCasteljauSplit(ea, ctrl, eb, t);
+          inserts.push({edgeIdx, t, point:curveSplit.point, curveSplit});
+        } else {
+          inserts.push({edgeIdx, t, point:lerpPt(ea, eb, t), curveSplit:null});
+        }
+      }
+      inserts.sort((a,b)=>b.t-a.t);
+      for(const ins of inserts){
+        insertPointAfter(shape, edgeIdx, ins.point, ins.curveSplit);
+      }
+      return inserts.length;
+    }
+    for(let k=1;k<=n;k++){
+      const t = k/(n+1);
+      const pt = lerpPt(A, B, t);
+      const sc = segCount(shape);
+      let best = null;
+      for(let ei=0;ei<sc;ei++){
+        const pick = findNearestPointOnEdge(shape, ei, pt);
+        if(pick.dist <= tol && (!best || pick.dist < best.dist)){
+          const p = edgePointAndNormal(shape, ei, pick.t).point;
+          best = {edgeIdx:ei, t:pick.t, point:{x:p.x,y:p.y}, orderT:t};
+        }
+      }
+      if(best) inserts.push(best);
+    }
+    inserts.sort((a,b)=> a.edgeIdx!==b.edgeIdx ? b.edgeIdx-a.edgeIdx : b.t-a.t);
+    for(const ins of inserts){
+      splitShapeEdgeAtAttachment(shape, {kind:'edge', shapeId:shape.id, edgeIndex:ins.edgeIdx, t:ins.t, point:ins.point});
+    }
+    return inserts.length;
+  }
+
+  function materializeVertexAttachment(attach, pos){
+    if(attach && attach.kind==='vertex') return attach;
+    if(attach && attach.kind==='edge'){
+      const shape = shapeById(attach.shapeId);
+      if(shape) return splitShapeEdgeAtAttachment(shape, attach);
+    }
+    const v = vertexAttachmentAtPos(pos);
+    if(v) return v;
+    let best = null;
+    state.shapes.forEach(s=>{
+      const pick = pickEdgeForNotchTool(s, pos);
+      if(pick && pick.dist <= DRAW_CONNECT_PX()){
+        if(!best || pick.dist < best.dist){
+          const p = edgePointAndNormal(s, pick.edgeIndex, pick.t).point;
+          best = {kind:'edge', shapeId:s.id, edgeIndex:pick.edgeIndex, t:pick.t, point:{x:p.x,y:p.y}, dist:pick.dist};
+        }
+      }
+    });
+    if(best){
+      const shape = shapeById(best.shapeId);
+      if(shape) return splitShapeEdgeAtAttachment(shape, best);
+    }
+    return null;
+  }
+
+  function drawEndpointHost(points, attaches, index){
+    const pos = points[index];
+    const attach = attaches && attaches[index];
+    return materializeVertexAttachment(attach, pos);
+  }
+
+  function insertDrawPointAfter(shape, index, newPt, isCurve){
+    const ga = shape.pointGrades[index];
+    const newGrade = ga ? ga.map(g=>({...g})) : emptyPointGrade();
+    shape.points.splice(index+1, 0, {x:newPt.x, y:newPt.y});
+    shape.segCurve.splice(index+1, 0, false);
+    shape.segControl.splice(index+1, 0, null);
+    shape.edgeSeam.splice(index+1, 0, null);
+    shape.pointGrades.splice(index+1, 0, newGrade);
+    if(shape.cornerStyles) shape.cornerStyles.splice(index+1, 0, 'miter');
+    shape.segCurve[index] = !!isCurve;
+    shape.segControl[index] = isCurve ? null : null;
+  }
+
+  function indicesBetween(shape, startIdx, endIdx, forward){
+    const n = shape.points.length;
+    const out = [];
+    if(forward){
+      let k = (startIdx+1)%n;
+      while(k !== endIdx){ out.push(k); k = (k+1)%n; }
+    } else {
+      let k = (startIdx-1+n)%n;
+      while(k !== endIdx){ out.push(k); k = (k-1+n)%n; }
+    }
+    return out;
+  }
+
+  function spliceDrawAcrossShape(shape, startIdx, endIdx, points, segCurve){
+    if(!shape.closed || startIdx === endIdx) return false;
+    const n = shape.points.length;
+    const fwd = indicesBetween(shape, startIdx, endIdx, true);
+    const bwd = indicesBetween(shape, startIdx, endIdx, false);
+    const removeList = (fwd.length <= bwd.length ? fwd : bwd).slice().sort((a,b)=>b-a);
+    const startRef = shape.points[startIdx];
+    const endRef = shape.points[endIdx];
+    removeList.forEach(idx=> deletePointAt(shape, idx));
+    const newStartIdx = shape.points.indexOf(startRef);
+    const newEndIdx = shape.points.indexOf(endRef);
+    if(newStartIdx === -1 || newEndIdx === -1) return false;
+    const midPts = points.slice(1, points.length-1);
+    let insertAt = newStartIdx;
+    for(let m=0; m<midPts.length; m++){
+      insertDrawPointAfter(shape, insertAt, midPts[m], !!segCurve[m]);
+      insertAt++;
+    }
+    return true;
+  }
+
+  function insertDrawLoopAtVertex(shape, startIdx, points, segCurve, close){
+    let mid = points.slice(1);
+    if(close && mid.length && dist(mid[mid.length-1], points[0]) <= DRAW_CONNECT_PX()) mid = mid.slice(0, -1);
+    if(!mid.length) return false;
+    let insertAt = startIdx;
+    for(let m=0; m<mid.length; m++){
+      insertDrawPointAfter(shape, insertAt, mid[m], !!segCurve[m]);
+      insertAt++;
+    }
+    return true;
+  }
+
+  function addDrawAsInternalLine(shape, startIdx, points, segCurve){
+    const linePts = points.map(p=>({x:p.x,y:p.y}));
+    linePts[0] = {x:shape.points[startIdx].x, y:shape.points[startIdx].y};
+    const sc = segCurve.slice(0, Math.max(0, linePts.length-1));
+    while(sc.length < linePts.length-1) sc.push(false);
+    shape.internalLines = shape.internalLines || [];
+    shape.internalLines.push({
+      points: linePts.map(p=>({x:p.x, y:p.y, pointGrade: emptyPointGrade()})),
+      segCurve: sc, segControl: sc.map(()=>null),
+    });
+    return true;
+  }
+
+  function tryMergeDrawIntoExisting(close){
+    const points = state.draw.points;
+    const segCurve = state.draw.segCurve || [];
+    const attaches = state.draw.attaches || [];
+    if(points.length < 2) return false;
+
+    let workPts = points;
+    let workSeg = segCurve;
+    let startV = drawEndpointHost(workPts, attaches, 0);
+    let endV = drawEndpointHost(workPts, attaches, workPts.length-1);
+
+    if(!startV && endV){
+      workPts = points.slice().reverse();
+      workSeg = segCurve.slice().reverse();
+      startV = endV;
+      endV = drawEndpointHost(points, attaches, 0);
+    }
+    if(!startV) return false;
+
+    const host = shapeById(startV.shapeId);
+    if(!host) return false;
+
+    if(close && dist(workPts[workPts.length-1], workPts[0]) <= DRAW_CONNECT_PX()){
+      endV = startV;
+    }
+
+    if(endV && endV.shapeId === host.id){
+      if(startV.index === endV.index){
+        if(insertDrawLoopAtVertex(host, startV.index, workPts, workSeg, close)){
+          applyShapeSelection(host.id);
+          return true;
+        }
+      } else if(spliceDrawAcrossShape(host, startV.index, endV.index, workPts, workSeg)){
+        applyShapeSelection(host.id);
+        return true;
+      }
+    }
+
+    if(!close && endV && endV.shapeId === host.id && startV.index !== endV.index){
+      if(spliceDrawAcrossShape(host, startV.index, endV.index, workPts, workSeg)){
+        applyShapeSelection(host.id);
+        return true;
+      }
+    }
+
+    if(!close && (!endV || endV.shapeId !== host.id)){
+      if(addDrawAsInternalLine(host, startV.index, workPts, workSeg)){
+        applyShapeSelection(host.id);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  function finishDraw(close){
+    if(!state.draw || state.draw.points.length<2){ state.draw=null; return; }
+    if(state.draw.joinToPiece && tryMergeDrawIntoExisting(close)){
+      state.draw = null;
+      return;
+    }
+    const shape = newShape(state.draw.points, close);
+    shape.segCurve = state.draw.segCurve.slice(0, segCount(shape));
+    while(shape.segCurve.length < segCount(shape)) shape.segCurve.push(false);
+    shape.segControl = shape.segCurve.map(()=>null);
+    shape.edgeSeam = shape.segCurve.map(()=>null);
+    shape.label = close ? 'Piece '+shape.id : 'Line '+shape.id;
+    if(!close) shape.independentSelect = true;
+    state.shapes.push(shape);
+    state.selectedShapeId = shape.id;
+    state.draw = null;
+  }
+  function ensureOpenLinesIndependent(){
+    state.shapes.forEach(s=>{
+      if(!s.closed) s.independentSelect = true;
+    });
+  }
+  function finishDrawAndContinueDrawing(close){
+    finishDraw(close);
+    beginDrawFromRibbon(state.drawRibbonKind || 'line');
+    if(svg) svg.style.cursor = 'crosshair';
+  }
+
+  // ---------- panel ----------
+  function shapeListHTML(){
+    if(!state.shapes.length) return '<div class="empty-hint">No pieces yet. Use the Rectangle or Line/Curve tool to create one.</div>';
+    return '<div class="shape-list">'+state.shapes.map(s=>{
+      const sel = s.id===state.selectedShapeId?' selected':'';
+      return '<div class="shape-row'+sel+'" data-pick-shape="'+s.id+'">'+
+        '<span class="swatch" style="background:'+s.color+'"></span>'+
+        '<span class="name">'+s.label+(s.closed?'':' (open)')+'</span>'+
+        '<button class="del" data-del-shape="'+s.id+'">✕</button></div>';
+    }).join('')+'</div>';
+  }
+
+  function guideListHTML(){
+    if(!state.guides.length) return '<div class="empty-hint">No guides yet. Click the canvas to drop one (Shift-click for horizontal).</div>';
+    return '<div class="shape-list">'+state.guides.map(g=>{
+      const sel = g.id===state.selectedGuideId?' selected':'';
+      const label = (g.type==='v'?'Vertical':'Horizontal')+' @ '+pxToCm(g.pos).toFixed(2)+' '+state.unit;
+      return '<div class="shape-row'+sel+'" data-pick-guide="'+g.id+'">'+
+        '<span class="swatch" style="background:#4fd1ff"></span>'+
+        '<span class="name">'+label+'</span>'+
+        '<button class="del" data-del-guide="'+g.id+'">✕</button></div>';
+    }).join('')+'</div>';
+  }
+  function guidePanelHTML(gd){
+    const isV = gd.type==='v';
+    return '<div class="divider"></div>'+panelH2((isV?'Vertical':'Horizontal')+' Guide', 'Moves the guide by that amount from its current position, positive or negative. The field resets to 0 after each apply so you can keep nudging. Points snap to this line automatically when drawn or dragged within a few pixels of it — you can also just drag the line itself on canvas.')+
+      '<div class="field"><label>Current position</label><div style="font-size:12px;color:var(--accent)">'+
+      (isV?'X ':'Y ')+pxToCm(gd.pos).toFixed(2)+' '+state.unit+'</div></div>'+
+      '<div class="field"><label>Move '+(isV?'X':'Y')+' ('+state.unit+')</label>'+
+      '<input type="number" step="0.1" id="guidePos" value="0"></div>'+
+      '<button class="btn primary" id="applyGuidePos">Apply</button>'+
+      '<button class="btn danger" id="deleteGuide">Delete this guide</button>'+
+      '<button class="btn" id="clearGuideSel">Clear selection</button>';
+  }
+
+  function cornerStyleIconSvg(kind){
+    const s = 'xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"';
+    const piece = '<path d="M4 19h8V7" stroke-opacity=".35" stroke-width="1.2"/>';
+    const icons = {
+      miter: piece+'<path d="M4 15.5h5.5L9.5 9"/>',
+      bevel: piece+'<path d="M4 15.5h4.5l1-3.5H9.5"/>',
+      round: piece+'<path d="M4 15.5h3.5a3 3 0 0 0 3-3V9"/>',
+      'perp-prev': piece+'<path d="M4 15.5h8M4 15.5V11"/>',
+      'perp-next': piece+'<path d="M4 15.5h8M9.5 15.5V11"/>',
+      'perp-sym': piece+'<path d="M4 15.5h8M4 15.5V11M9.5 15.5V11"/>',
+      clip: piece+'<path d="M4 15.5h8M6.5 15.5L8 11.5"/>',
+      notch: piece+'<path d="M4 15.5h8M7 15.5l1.5-3 1.5 3"/>',
+      square: piece+'<path d="M4 15.5h5.5v-5.5"/>',
+      flag: piece+'<path d="M4 15.5h5.5l2-4.5v8"/>'
+    };
+    return '<svg '+s+'>'+(icons[kind]||icons.round)+'</svg>';
+  }
+  function cornerStyleButtonHTML(id, active, kind, label){
+    return '<button type="button" id="'+id+'" class="corner-style-opt'+(active?' active':'')+'">'+
+      '<span class="corner-style-ico">'+cornerStyleIconSvg(kind)+'</span>'+
+      '<span class="corner-style-lbl">'+label+'</span></button>';
+  }
+
+  function panelInfoIcon(html){
+    if(html == null || html === '') return '';
+    return '<span class="panel-info-wrap" role="note">'+
+      '<button type="button" class="panel-info-btn" aria-label="Instructions" tabindex="0">i</button>'+
+      '<div class="panel-info-tip">'+html+'</div></span>';
+  }
+  function panelH2(title, hint){
+    const h = hint ? panelInfoIcon(hint) : '';
+    return '<div class="panel-h2-row"><h2>'+title+'</h2>'+h+'</div>';
+  }
+  function panelHintIcon(hint){
+    return hint ? '<div class="panel-hint-icon-row">'+panelInfoIcon(hint)+'</div>' : '';
+  }
+
+  let panelInfoTipUid = 0;
+  let panelInfoScrollBound = false;
+  function hidePanelInfoTipElement(wrap, tip){
+    if(!tip) return;
+    tip.classList.remove('panel-info-tip--show');
+    tip.style.cssText = '';
+    if(wrap){
+      wrap.classList.remove('panel-info-open');
+      if(tip.parentNode === document.body) wrap.appendChild(tip);
+    } else if(tip.parentNode === document.body) tip.remove();
+  }
+  function hideAllPanelInfoTips(){
+    document.querySelectorAll('.panel-info-wrap.panel-info-open').forEach(w=>{
+      const tip = w.querySelector('.panel-info-tip');
+      hidePanelInfoTipElement(w, tip);
+    });
+    document.querySelectorAll('body > .panel-info-tip.panel-info-tip--show').forEach(tip=>{
+      const home = tip.dataset.panelInfoHome ? document.getElementById(tip.dataset.panelInfoHome) : null;
+      hidePanelInfoTipElement(home, tip);
+    });
+  }
+  function cleanupOrphanPanelInfoTips(){
+    document.querySelectorAll('body > .panel-info-tip').forEach(t=>t.remove());
+    hideAllPanelInfoTips();
+  }
+  function showPanelInfoTip(wrap, btn, tip){
+    hideAllPanelInfoTips();
+    if(!wrap.id) wrap.id = 'panel-info-wrap-'+(++panelInfoTipUid);
+    tip.dataset.panelInfoHome = wrap.id;
+    document.body.appendChild(tip);
+    wrap.classList.add('panel-info-open');
+    tip.classList.add('panel-info-tip--show');
+    positionPanelInfoTip(btn, tip);
+  }
+  function positionPanelInfoTip(btn, tip){
+    const panel = document.getElementById('panelBody');
+    const pr = panel ? panel.getBoundingClientRect() : btn.getBoundingClientRect();
+    const br = btn.getBoundingClientRect();
+    const pad = 10;
+    const w = Math.max(200, Math.floor(pr.width - pad * 2));
+    tip.style.position = 'fixed';
+    tip.style.zIndex = '10050';
+    tip.style.boxSizing = 'border-box';
+    tip.style.width = w + 'px';
+    tip.style.maxWidth = w + 'px';
+    tip.style.left = Math.max(8, pr.left + pad) + 'px';
+    tip.style.top = (br.bottom + 8) + 'px';
+    tip.style.right = 'auto';
+    const tr = tip.getBoundingClientRect();
+    if(tr.bottom > window.innerHeight - 12){
+      tip.style.top = Math.max(8, br.top - tr.height - 8) + 'px';
+    }
+  }
+  function wirePanelInfoTooltips(panel){
+    if(!panel) return;
+    if(!panelInfoScrollBound){
+      panelInfoScrollBound = true;
+      panel.addEventListener('scroll', ()=>hideAllPanelInfoTips(), {passive:true});
+    }
+    panel.querySelectorAll('.panel-info-wrap').forEach(wrap=>{
+      if(wrap.dataset.infoTipWired === '1') return;
+      wrap.dataset.infoTipWired = '1';
+      const btn = wrap.querySelector('.panel-info-btn');
+      let tip = wrap.querySelector('.panel-info-tip');
+      if(!btn || !tip) return;
+      let hideTimer = null;
+      const cancelHide = ()=>{ if(hideTimer){ clearTimeout(hideTimer); hideTimer = null; } };
+      const scheduleHide = ()=>{
+        cancelHide();
+        hideTimer = setTimeout(()=>hidePanelInfoTipElement(wrap, tip), 280);
+      };
+      const show = ()=>{
+        cancelHide();
+        if(!wrap.contains(tip) && tip.parentNode !== document.body) tip = wrap.querySelector('.panel-info-tip');
+        if(!tip) return;
+        showPanelInfoTip(wrap, btn, tip);
+      };
+      btn.addEventListener('mouseenter', show);
+      btn.addEventListener('mouseleave', scheduleHide);
+      btn.addEventListener('focus', show);
+      btn.addEventListener('blur', scheduleHide);
+      tip.addEventListener('mouseenter', cancelHide);
+      tip.addEventListener('mouseleave', scheduleHide);
+    });
+  }
+
+  function renderPanel(){
+    const panel = document.getElementById('panelBody');
+    if(!panel) return;
+    cleanupOrphanPanelInfoTips();
+    let html='';
+    const shape = state.selectedShapeId ? shapeById(state.selectedShapeId) : null;
+
+    if(rightPanelTab==='pieces'){
+      html = '<h2>Piece list</h2>'+shapeListHTML();
+      panel.innerHTML = '<div class="panel-properties-body">'+html+'</div>';
+      bindPanelEvents();
+      return;
+    }
+    if(rightPanelTab==='grading' && state.tool!=='grade' && state.tool!=='measure' && state.tool!=='transform' && state.tool!=='align'){
+      html = panelHintIcon('The <b>Grading</b> tab works with the <b>Grade</b> tool. Click below, then click a corner or edge on the piece.')+
+        '<button class="btn primary" type="button" id="goGradeTool">Open Grade tool</button>'+
+        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
+      panel.innerHTML = '<div class="panel-properties-body">'+html+'</div>';
+      bindPanelEvents();
+      const go = document.getElementById('goGradeTool');
+      if(go) go.addEventListener('click', ()=>{ ribbonTab='production'; rightPanelTab='grading'; selectTool('grade'); });
+      return;
+    }
+
+    else if(state.tool==='move'){
+      html += panelH2('Move piece', 'Hold <b>Ctrl</b> and drag from a corner to move the <b>whole piece</b>. When that corner gets within ~1.5 '+state.unit+' of another corner, it <b>snaps and stays stuck</b> until you Ctrl+drag again. Without Ctrl, drag one corner only (stuck corners won\u2019t drag until you move with Ctrl). Drag inside the piece to move the whole piece.');
+      if(shape && state.selectedPointIndex!==null){
+        const p = shape.points[state.selectedPointIndex];
+        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — vertex '+(state.selectedPointIndex+1)+'</div></div>'+
+          '<div class="field"><label>Position</label><div style="font-size:12px">X '+pxToCm(p.x).toFixed(2)+' · Y '+pxToCm(p.y).toFixed(2)+' '+state.unit+'</div></div>';
+      } else if(shape){
+        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+'</div></div>';
+      } else {
+        html += panelHintIcon('Click a piece, then Ctrl+drag a corner or drag inside the piece to move it.');
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+      panel.innerHTML = '<div class="panel-properties-head"><span class="panel-properties-label">Properties</span><span class="panel-properties-tool">'+((TOOL_BY_ID.move&&TOOL_BY_ID.move.label)||'Move')+'</span></div><div class="panel-properties-body">'+html+'</div>';
+      bindPanelEvents();
+      return;
+    }
+
+    if(state.tool==='select'){
+      html += '<div class="panel-properties-head"><span class="panel-properties-label">Select &amp; Move</span></div>';
+      if(state.multiSelect.length>1){
+        html += '<div class="divider"></div>'+panelH2(state.multiSelect.length+' pieces selected', 'These pieces share a connected point or edge (within 1.5 cm). Drag any selected piece to move them all together.')+
+          '<button class="btn danger" id="deleteMulti">Delete selected</button>'+
+          '<button class="btn" id="clearMulti">Clear selection</button>';
+      } else if(state.selectedCutline){
+        const cs = shapeById(state.selectedCutline.shapeId);
+        const cline = cs ? cs.internalLines[state.selectedCutline.li] : null;
+        html += '<div class="divider"></div><h2>Cut Line selected</h2>'+
+          (cs?('<div class="empty-hint">On piece: '+cs.label+' ('+(cline?cline.points.length:0)+' points). Drag the line itself to move it, drag a point to reshape it, or drag a curve handle to bow a segment.</div>'):'')+
+          '<button class="btn danger" id="deleteSelectedCutline">Delete this cut line</button>'+
+          '<button class="btn" id="clearCutlineSel">Clear selection</button>';
+        if(cline && cline.points.length>=2){
+          html += '<div class="result-box" style="margin-top:10px"><div class="metric"><span class="k">Total line length</span><span class="v">'+formatLengthInDisplayUnit(pxToCm(cutlinePolylineLengthPx(cline)))+'</span></div></div>';
+          html += '<div class="divider"></div>'+panelH2('Segments', 'Toggle any segment of this line between straight and curved.');
+          for(let si=0; si<cline.points.length-1; si++){
+            const isCurved = !!(cline.segCurve && cline.segCurve[si]);
+            const segCm = pxToCm(segmentArcLengthPx(cline.points[si], cline.points[si+1], isCurved, cline.segControl && cline.segControl[si]));
+            html += '<div class="field-row" style="align-items:center;margin-bottom:6px"><div style="flex:1;font-size:11.5px">Segment '+(si+1)+' — '+(isCurved?'curved':'straight')+' · '+formatLengthInDisplayUnit(segCm)+'</div>'+
+              '<button class="btn" data-cutseg-toggle="'+si+'" style="width:auto;margin:0;padding:6px 10px;font-size:11px">'+(isCurved?'Make straight':'Make curved')+'</button></div>';
+          }
+        }
+      } else if(shape && shape.mirrorOf){
+        const src = shapeById(shape.mirrorOf.sourceId);
+        html += '<div class="divider"></div><h2>'+shape.label+'</h2>'+
+          '<div class="field"><label>Name</label><input type="text" id="pieceLabel" value="'+shape.label+'"></div>'+
+          '<div class="btn-row"><button class="btn" id="toFront">Bring to front</button><button class="btn" id="toBack">Send to back</button></div>'+
+          '<div class="empty-hint">This is a live mirror of '+(src?src.label:'another piece')+'. It updates automatically — edit '+(src?src.label:'the source')+' instead. Use the Mirror tool to open it into one full pattern.</div>';
+      } else if(shape){
+        if(state.selectedEdge && state.selectedEdge.shapeId===shape.id){
+          html += edgeLengthResultBoxHTML(shape, state.selectedEdge.index);
+          html += '<div class="empty-hint" style="margin-bottom:10px">Grading is edited on <b>corners</b>, not on the edge itself. Open the <b>Grading</b> tab (or Grade tool), click this edge, then set Step X/Y at its start and end corners.</div>';
+        }
+        const pieceLevel = state.selectedPointIndex===null && !(state.selectedEdge && state.selectedEdge.shapeId===shape.id);
+        html += '<div class="panel-piece-title">'+shape.label+'</div>';
+        if(shape.closed){
+          ensureShapeGrainline(shape);
+          html += grainlinePanelHTML();
+        }
+        if(pieceLevel){
+          html += shapeInspectorHTML(shape);
+          html += '<details class="panel-more"><summary>More options</summary><div class="panel-more-body">';
+        }
+        html += '<div class="field"><label>Name</label><input type="text" id="pieceLabel" value="'+shape.label+'"></div>';
+        if(!state.drag && shapeSelfIntersects(shape)){
+          html += '<div class="empty-hint" style="color:var(--warn);background:rgba(232,97,124,.1);border:1px solid var(--warn);border-radius:6px;padding:8px;margin-bottom:12px">\u26a0 This piece\'s boundary crosses itself \u2014 a curve or point likely got dragged too far. Check its edges and curve handles before exporting.</div>';
+        }
+        if(shape.foldInfo){
+          html += '<div class="empty-hint" style="color:#ffd23f;margin-bottom:8px">This piece is folded. Unfold mirrors the flap back flat; edits you made while folded are kept.</div>'+
+            '<button class="btn primary" id="doUnfoldCrop">Unfold</button>';
+        }
+        html += '<div class="btn-row"><button class="btn" id="toFront">Bring to front</button><button class="btn" id="toBack">Send to back</button></div>';
+        html += '<button class="btn" id="duplicatePiece">Duplicate this piece</button>';
+        html += '<div class="btn-row"><button class="btn" id="flipH">Flip horizontal</button><button class="btn" id="flipV">Flip vertical</button></div>';
+        if(shape.closed){
+          html += '<div class="divider"></div><h2>Piece Info</h2>'+
+            '<div class="field"><label>Fabric</label><input type="text" id="pieceFabric" value="'+(shape.pieceInfo.fabric||'')+'" placeholder="e.g. Main shell"></div>'+
+            '<div class="field-row"><div class="field"><label>Cut qty</label><input type="number" step="1" min="1" id="pieceCutQty" value="'+shape.pieceInfo.cutQty+'"></div>'+
+            '<div class="field"><label>Ply</label><input type="number" step="1" min="1" id="piecePly" value="'+shape.pieceInfo.ply+'"></div></div>'+
+            '<div class="empty-hint">Shown as a small label under the piece name on canvas and in PDF export.</div>';
+        } else {
+          html += '<div class="empty-hint">This is an open reference line — use <b>Finish (closed)</b> when drawing, or a rectangle / closed piece, to get grainline and piece info.</div>';
+        }
+        if(state.selectedPointIndex!==null){
+          const p = shape.points[state.selectedPointIndex];
+          html += '<div class="divider"></div>'+panelH2('Vertex '+(state.selectedPointIndex+1), 'Choose X, Y, or both, then <b>Apply</b> — moves this vertex by that amount from its current position, positive or negative. The fields reset to 0 after each apply so you can keep nudging. You can also drag the corner on the canvas.');
+          html += '<div class="field"><label>Current position</label><div style="font-size:12px;color:var(--accent)">X '+pxToCm(p.x).toFixed(2)+' '+state.unit+', Y '+pxToCm(p.y).toFixed(2)+' '+state.unit+'</div></div>';
+          html += '<div class="check-row"><input type="checkbox" id="useX" '+(state.applyForm.useX?'checked':'')+'> apply X &nbsp;&nbsp; <input type="checkbox" id="useY" '+(state.applyForm.useY?'checked':'')+'> apply Y</div>';
+          html += '<div class="field-row">'+
+            '<div class="field"><label>Move X ('+state.unit+')</label><input type="number" step="0.1" id="ptX" value="0" '+(state.applyForm.useX?'':'disabled')+'></div>'+
+            '<div class="field"><label>Move Y ('+state.unit+')</label><input type="number" step="0.1" id="ptY" value="0" '+(state.applyForm.useY?'':'disabled')+'></div>'+
+            '</div>'+
+            '<button class="btn primary" id="applyPt">Apply</button>';
+          html += '<div class="divider"></div>'+panelH2('Insert point', 'The new point travels along the edge toward the chosen neighbour. Positive = toward it, negative = away from it.')+
+            '<div class="toggle2"><button id="dirNext" class="'+(state.insertForm.dirRef==='next'?'active':'')+'">Toward next (clockwise)</button>'+
+              '<button id="dirPrev" class="'+(state.insertForm.dirRef==='prev'?'active':'')+'">Toward previous (anti-clockwise)</button></div>'+
+            '<div class="field"><label>Distance along outline ('+state.unit+')</label><input type="number" step="0.1" id="insDist" value="'+state.insertForm.distance+'" title="Follows the piece edge; distances longer than one side continue around the boundary."></div>'+
+            '<button class="btn" id="insPt">Add point after this vertex</button>';
+          html += '<div class="divider"></div>'+panelH2('Delete vertex', 'Removes this corner only. The <b>Delete</b> tool does the same when you click a point; click the piece body with Delete to remove the whole piece.')+
+            '<button class="btn danger" id="delPt">Delete this vertex</button>';
+        } else if(state.selectedEdge && state.selectedEdge.shapeId===shape.id){
+          const i = state.selectedEdge.index;
+          const isCurve = shape.segCurve[i];
+          const [ea,eb] = edgeEndpoints(shape,i);
+          html += '<div class="divider"></div><h2>Edge '+(i+1)+'</h2>'+
+            '<div class="empty-hint">Length along this edge is shown at the top of the panel. This edge is currently '+(isCurve?'a smooth curve':'a straight line')+'.</div>'+
+            '<button class="btn primary" id="toggleCurve">'+(isCurve?'Convert to straight line':'Convert to curve')+'</button>';
+          if(isCurve){
+            let ctrl = shape.segControl[i];
+            if(!Array.isArray(ctrl)){
+              // legacy single-handle curve — upgrade to the equivalent 2-handle form on the spot.
+              // Exact quadratic-to-cubic conversion, so the curve's shape doesn't change at all.
+              const q = ctrl || straightQuadraticControl(ea,eb);
+              ctrl = [{x: ea.x+2/3*(q.x-ea.x), y: ea.y+2/3*(q.y-ea.y)}, {x: eb.x+2/3*(q.x-eb.x), y: eb.y+2/3*(q.y-eb.y)}];
+              shape.segControl[i] = ctrl;
+            }
+            {
+              const h1a = curveHandleRelativeUiAngle(shape, i, 0);
+              const h2a = curveHandleRelativeUiAngle(shape, i, 1);
+              const angleBtn = (which, deg, uiAngle)=>{
+                const on = handleAngleMatchesPreset(uiAngle, deg);
+                return '<button type="button" class="btn handle-angle-btn'+(on?' active':'')+'" data-handle-which="'+which+'" data-handle-angle="'+deg+'">'+deg+'°</button>';
+              };
+              const bothAngleBtn = (deg)=>{
+                const on = handleAngleMatchesPreset(h1a, deg) && handleAngleMatchesPreset(h2a, deg);
+                return '<button type="button" class="btn'+(on?' active':'')+'" data-handle-which="both" data-handle-angle="'+deg+'">Both '+deg+'°</button>';
+              };
+              html += '<div class="field-row"><div class="field"><label>Handle 1 X</label><input type="number" step="0.1" id="h1x" value="'+pxToCm(ctrl[0].x).toFixed(2)+'"></div>'+
+                '<div class="field"><label>Handle 1 Y</label><input type="number" step="0.1" id="h1y" value="'+pxToCm(ctrl[0].y).toFixed(2)+'"></div></div>'+
+                '<div class="field-row"><div class="field"><label>Handle 1 angle (°)</label><input type="number" step="0.1" id="h1angle" value="'+h1a.toFixed(1)+'"></div></div>'+
+                '<div class="btn-row handle-angle-row">'+angleBtn(0,0,h1a)+angleBtn(0,90,h1a)+angleBtn(0,180,h1a)+angleBtn(0,270,h1a)+'</div>'+
+                '<div class="field-row"><div class="field"><label>Handle 2 X</label><input type="number" step="0.1" id="h2x" value="'+pxToCm(ctrl[1].x).toFixed(2)+'"></div>'+
+                '<div class="field"><label>Handle 2 Y</label><input type="number" step="0.1" id="h2y" value="'+pxToCm(ctrl[1].y).toFixed(2)+'"></div></div>'+
+                '<div class="field-row"><div class="field"><label>Handle 2 angle (°)</label><input type="number" step="0.1" id="h2angle" value="'+h2a.toFixed(1)+'"></div></div>'+
+                '<div class="btn-row handle-angle-row">'+angleBtn(1,0,h2a)+angleBtn(1,90,h2a)+angleBtn(1,180,h2a)+angleBtn(1,270,h2a)+'</div>'+
+                '<div class="empty-hint">Angles are relative to each corner&apos;s straight edge (0°=along edge, 90°=perpendicular). Use each handle&apos;s field or buttons; both-handle presets below.</div>'+
+                '<div class="btn-row handle-angle-row" style="margin-bottom:8px">'+
+                  bothAngleBtn(0)+bothAngleBtn(90)+bothAngleBtn(180)+bothAngleBtn(270)+
+                '</div>'+
+                '<button class="btn primary" id="applyHandles">Apply coordinates</button>'+
+                '<button class="btn" id="applyHandleAngles">Apply angles</button>'+
+                '<button class="btn" id="resetHandles">Reset handles</button>'+
+                '<div class="empty-hint">Handle 1 shapes the curve near the start point, Handle 2 near the end point. Both are also draggable on canvas.</div>';
+            }
+          }
+        }
+        if(pieceLevel) html += '</div></details>';
+      } else {
+        html += panelHintIcon(state.shapes.length?'Click a piece on the canvas to edit transform and appearance.':'No pieces yet. Use Rectangle or Line/Curve to create one.');
+      }
+      if(state.selectedGuideId!==null){
+        const gd = state.guides.find(g=>g.id===state.selectedGuideId);
+        if(gd) html += guidePanelHTML(gd);
+      }
+      panel.innerHTML = '<div class="panel-properties-body">'+html+'</div>';
+      bindPanelEvents();
+      return;
+    }
+
+    else if(state.tool==='guide'){
+      html += panelH2('Guide lines', 'Click for vertical · Shift+click for horizontal · Drag to move · Points snap when nearby.')+
+        '<div class="btn-row"><button class="btn" id="addVGuide">+ Vertical</button><button class="btn" id="addHGuide">+ Horizontal</button></div>'+
+        '<div class="divider"></div><h2>Active guides</h2>'+guideListHTML();
+      if(state.selectedGuideId!==null){
+        const gd = state.guides.find(g=>g.id===state.selectedGuideId);
+        if(gd) html += guidePanelHTML(gd);
+      }
+    }
+
+    else if(state.tool==='rectangle'){
+      html += panelH2('Rectangle Tool', 'Click the canvas to place a rectangle at the top-left corner using these dimensions.')+
+        '<div class="field-row"><div class="field"><label>Length ('+state.unit+')</label><input type="number" step="0.5" id="rectLen" value="'+state.rectForm.length+'"></div>'+
+        '<div class="field"><label>Width ('+state.unit+')</label><input type="number" step="0.5" id="rectWid" value="'+state.rectForm.width+'"></div></div>'+
+        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
+    }
+
+    else if(state.tool==='circle'){
+      html += panelH2('Circle Tool', 'Click the center, drag outward, and release to set the radius. Hold Shift for a perfect circle from a square drag (same as default).')+
+        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
+    }
+
+    else if(state.tool==='ellipse'){
+      html += panelH2('Ellipse Tool', 'Click one corner of the bounding box, drag to the opposite corner, and release.')+
+        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
+    }
+
+    else if(state.tool==='draw'){
+      const d = state.draw || {points:[],curveMode:false};
+      const kind = state.drawRibbonKind || 'line';
+      const titles = {line:'Line Tool', curve:'Curve Tool', arc:'Arc Tool', polygon:'Polygon Tool', closedPiece:'Closed Piece', openLine:'Open Line'};
+      const hints = {
+        line:'Click to place points — snaps to <b>buttons</b> (purple X) and <b>corners</b> when you click near them. Finish creates a separate line/piece. Hold <b>Ctrl</b> while clicking a corner or edge only when you want to join into that piece.',
+        curve:'Each new segment is a smooth curve (straight until you drag handles). Double-click to finish.',
+        arc:'Place points along the arc; segments are curved. Double-click to finish.',
+        polygon:'Click each corner. Double-click or Finish (closed) when you have at least 3 points.',
+        closedPiece:'Click points around the piece outline, then Finish (closed).',
+        openLine:'Click points for an open path, then Finish (open).',
+      };
+      const closedPrimary = state.drawPreset==='closed';
+      const polyMode = POLYLINE_RUBBER_KINDS.has(kind) && !d.curveMode;
+      const p = d.poly || {pinLength:false, pinAngle:false, lengthCm:0, angleDeg:0, angleSnap:'off'};
+      const totalLen = polylinePathLengthCm(d.points, d.previewPos);
+      const drawTitle = polyMode?'Polyline':(titles[kind]||'Line / Curve Tool');
+      const drawHint = polyMode
+        ? 'Free drawing. Tick a box to pin the length or the angle. Click back on the first point to close the shape. Pins come off on their own once the line is finished.<br><br><b>Enter</b> finishes the line · <b>Backspace</b> removes the last point · <b>Esc</b> starts over'
+        : (hints[kind]||hints.line);
+      html += panelH2(drawTitle, drawHint)+
+        '<div class="toggle2"><button id="segStraight" class="'+(!d.curveMode?'active':'')+'">Straight</button><button id="segCurve" class="'+(d.curveMode?'active':'')+'">Smooth curve</button></div>';
+      if(polyMode){
+        const snapBtns = ['off','15','45','90'].map(m=>'<button type="button" class="poly-ang-snap'+(p.angleSnap===m?' active':'')+'" data-poly-snap="'+m+'">'+(m==='off'?'Off':m+'°')+'</button>').join('');
+        html += ''+
+          '<div class="field"><label style="display:flex;gap:8px;align-items:center;font-weight:500"><input type="checkbox" id="polyPinLen" '+(p.pinLength?'checked':'')+'> Length ('+state.unit+')</label>'+
+          '<input type="number" step="0.1" min="0" id="polyLenIn" value="'+p.lengthCm+'"'+(p.pinLength?'':' disabled')+'></div>'+
+          '<div class="field"><label style="display:flex;gap:8px;align-items:center;font-weight:500"><input type="checkbox" id="polyPinAng" '+(p.pinAngle?'checked':'')+'> Angle (°)</label>'+
+          '<input type="number" step="0.1" id="polyAngIn" value="'+p.angleDeg+'"'+(p.pinAngle?'':' disabled')+'></div>'+
+          '<div class="field"><label>Snap the angle to</label><div class="toggle2">'+snapBtns+'</div></div>'+
+          '<div style="font-size:12px;margin:8px 0 4px;font-family:IBM Plex Mono, monospace">L '+p.lengthCm+' &nbsp; A '+p.angleDeg+'° &nbsp; Total '+totalLen+' '+state.unit+'</div>';
+      }
+      html += '<div class="field"><label>Points placed</label><div style="font-size:12px">'+d.points.length+'</div></div>'+
+        '<button class="btn" id="undoPt" '+(d.points.length?'':'disabled')+'>Undo last point</button>'+
+        '<div class="btn-row"><button class="btn'+(closedPrimary?'':' primary')+'" id="finishOpen">Finish (open)</button><button class="btn'+(closedPrimary?' primary':'')+'" id="finishClosed">Finish (closed)</button></div>'+
+        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
+    }
+
+    else if(state.tool==='seam'){
+      html += panelH2('Seam Allowance', 'Click an edge to set just that edge\'s allowance, or click a first point then a second point along the same piece to set the allowance across every edge between them, going clockwise from the first point to the second — straight and curved edges are each kept exactly as they are.');
+      if(state.selectedEdge){
+        const s = shapeById(state.selectedEdge.shapeId);
+        const i = state.selectedEdge.index;
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' — edge '+(i+1)+'</div></div>'+
+          '<div class="field"><label>Seam allowance ('+state.unit+')</label><input type="number" step="0.1" min="0" id="seamVal" value="'+(pxToCm(s.edgeSeam[i]||cmToPx(1))).toFixed(2)+'"></div>'+
+          '<button class="btn primary" id="applySeam">Apply to this edge</button>'+
+          (s.edgeSeam[i]?'<button class="btn danger" id="removeSeam">Remove from this edge</button>':'')+
+          '<button class="btn" id="applySeamAll">Apply this value to all edges</button>';
+      }
+      if(state.seamRange.shapeId!==null){
+        const sr = state.seamRange;
+        const s = shapeById(sr.shapeId);
+        html += '<div class="divider"></div><h2>Seam Range (2 points)</h2>'+
+          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>'+
+          '<div class="field"><label>Points selected</label><div style="font-size:12px">'+sr.indices.length+' / 2</div></div>';
+        if(s && sr.indices.length===2){
+          const edges = seamRangeEdgeIndices(s, sr.indices[0], sr.indices[1]);
+          html += '<div class="field"><label>Edges covered</label><div style="font-size:12px">'+edges.length+' edge'+(edges.length===1?'':'s')+' (clockwise from the first point)</div></div>';
+          html += '<div class="field"><label>Seam allowance ('+state.unit+')</label><input type="number" step="0.1" min="0" id="seamRangeVal" value="1"></div>'+
+            '<button class="btn primary" id="applySeamRange">Apply to these '+edges.length+' edges</button>';
+        }
+        html += '<button class="btn" id="resetSeamRange">Reset range selection</button>';
+      }
+      if(state.selectedCorner){
+        const s = shapeById(state.selectedCorner.shapeId);
+        const pi = state.selectedCorner.pointIndex;
+        const cur = (s.cornerStyles && s.cornerStyles[pi]) || 'round';
+        const miterCount = (s.cornerStyles||[]).filter(c=>c==='miter').length;
+        html += '<div class="divider"></div>'+panelH2('Corner Style — vertex '+(pi+1), 'How the seam allowance corner is drawn at just this point — other corners on this piece are unaffected.')+
+          '<div class="toggle2"><button id="cornerMiter" class="'+(cur==='miter'?'active':'')+'">Miter / Symmetry</button>'+
+          '<button id="cornerBevel" class="'+(cur==='bevel'?'active':'')+'">Bevel</button>'+
+          '<button id="cornerRound" class="'+(cur==='round'?'active':'')+'">Rounded</button></div>'+
+          '<div class="toggle2"><button id="cornerPerpPrev" class="'+(cur==='perp-prev'?'active':'')+'">Perpendicular (Prev)</button>'+
+          '<button id="cornerPerpNext" class="'+(cur==='perp-next'?'active':'')+'">Perpendicular (Next)</button></div>'+
+          '<div class="toggle2"><button id="cornerPerpSym" class="'+(cur==='perp-sym'?'active':'')+'" style="flex:1">Perpendicular (Symmetric)</button></div>'+
+          '<div class="toggle2"><button id="cornerClip" class="'+(cur==='clip'?'active':'')+'" style="flex:1">Clipped (bulk-reducing notch)</button></div>'+
+          '<div class="toggle2"><button id="cornerNotch" class="'+(cur==='notch'?'active':'')+'" style="flex:1">Notched (for concave/tight corners)</button></div>'+
+          '<div class="toggle2"><button id="cornerSquare" class="'+(cur==='square'?'active':'')+'" style="flex:1">Square / Boxed (folded box corner)</button></div>'+
+          '<div class="toggle2"><button id="cornerFlag" class="'+(cur==='flag'?'active':'')+'" style="flex:1">Flagged (extend to peak, drop vertical)</button></div>'+
+          '<div class="divider"></div><button class="btn" id="applyCornerAll">Set every corner on this piece to \u201c'+cur+'\u201d</button>'+
+          (miterCount>0 ? '<div class="empty-hint" style="color:#ffd23f;margin-top:6px">'+miterCount+' corner(s) on this piece still use Miter, which can overlap itself at sharp or near-tangent points (like a fold tip). Bevel or Rounded avoid that.</div>' : '');
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='notch'){
+      html += panelH2('Notches', 'Click an edge to place a notch, or click an existing notch to edit it. While editing, use <b>Distance from edge start</b> for the base size and the grading table below for each other size — coloured dashed outlines on the canvas show where the notch moves.');
+      if(state.selectedEdge){
+        const s = shapeById(state.selectedEdge.shapeId);
+        const i = state.selectedEdge.index;
+        const [a,b] = edgeEndpoints(s,i);
+        const edgeLenCm = pxToCm(edgeArcLengthPx(s,i));
+        const seamCm = s.edgeSeam[i] ? pxToCm(s.edgeSeam[i]) : null;
+        const editing = state.editingNotch && state.editingNotch.shapeId===s.id && s.notches[state.editingNotch.index] && s.notches[state.editingNotch.index].edgeIndex===i ? state.editingNotch : null;
+        const gradeSz = editing && state.editingNotchGradeSize!=null ? state.gradeSizes[state.editingNotchGradeSize] : null;
+        const distLabel = gradeSz && state.editingNotchGradeSize!==state.baseSizeIndex
+          ? ('Distance from corner — '+gradeSz.name+' ('+state.unit+')')
+          : ('Distance from corner ('+state.unit+')');
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' — edge '+(i+1)+' ('+edgeLenCm.toFixed(1)+' '+state.unit+' long)</div></div>'+
+          (editing ? '<div class="field"><div style="font-size:12px;color:#ffd23f">Editing this notch'+(gradeSz && state.editingNotchGradeSize!==state.baseSizeIndex ? ' on <b>'+gradeSz.name+'</b> grade line' : '')+' — <a href="#" id="cancelEditNotch" style="color:var(--accent)">cancel</a></div>'+
+            (state.editingNotchGradeSize!=null && state.editingNotchGradeSize!==state.baseSizeIndex
+              ? '<div class="empty-hint" style="margin-top:4px">Distance changes apply to this dashed line only — other sizes stay as they are.</div>'
+              : '')+'</div>' : '')+
+          (seamCm!==null
+            ? '<div class="field"><label>Seam allowance on this edge</label><div style="font-size:12px;color:#8fd19e">'+seamCm.toFixed(2)+' '+state.unit+' — <a href="#" id="matchSeamDepth" style="color:var(--accent)">use as notch depth</a></div></div>'
+            : '<div class="field"><label>Seam allowance on this edge</label><div style="font-size:12px;color:#e8617c">none set — add one with the Seam tool so this notch has something to cut into</div></div>')+
+          '<div class="field"><label>Notch shape</label><div class="toggle2">'+
+            '<button data-notch-type="v" class="'+(state.notchForm.type==='v'?'active':'')+'">V (cuts a nick in the seam line)</button>'+
+            '<button data-notch-type="i" class="'+(state.notchForm.type==='i'?'active':'')+'">I (line mark only)</button>'+
+          '</div></div>'+
+          '<div class="field-row"><div class="field"><label>'+distLabel+'</label><input type="number" step="0.1" min="0" id="notchDist" value="'+state.notchForm.dist+'"></div>'+
+          '<div class="field"><label>Depth ('+state.unit+')</label><input type="number" step="0.01" min="0.01" id="notchDepth" value="'+state.notchForm.depth+'"></div></div>'+
+          (state.notchForm.type==='v' ? '<div class="field"><label>Width ('+state.unit+')</label><input type="number" step="0.01" min="0.01" id="notchWidth" value="'+state.notchForm.width+'"></div>' : '')+
+          '<div class="empty-hint" style="margin:6px 0 8px">Distance is measured <b>from the chosen end</b> of this edge — the start corner is the left button, the end corner is the right button.</div>'+
+          '<div class="btn-row">'+
+            '<button class="btn primary" id="addNotchFromLeft">'+(editing?'Save from left':'Add notch from left')+'</button>'+
+            '<button class="btn primary" id="addNotchFromRight">'+(editing?'Save from right':'Add notch from right')+'</button>'+
+          '</div>';
+        if(editing && state.gradeSizes.length>1){
+          html += '<div class="divider"></div><h3 style="margin:0 0 8px;font-size:12px;font-weight:600">Notch grading — distance along edge</h3>';
+          html += gradeNotchRuleTableHTML(s, editing.index);
+        }
+        const onThis = s.notches.map((nt,ni)=>({nt,ni})).filter(({nt})=>nt.edgeIndex===i);
+        if(onThis.length){
+          html += '<div class="divider"></div><h2>Notches on this edge</h2>';
+          if(seamCm!==null && onThis.some(({nt})=>Math.abs(pxToCm(nt.depth)-seamCm)>0.01)){
+            html += '<button class="btn" id="matchAllNotchDepths" style="margin-bottom:8px">Set all these to seam depth ('+seamCm.toFixed(2)+' '+state.unit+')</button>';
+          }
+          onThis.forEach(({nt,ni})=>{
+            const typeLabel = {v:'V',u:'U',t:'T',i:'I'}[nt.type||'v'];
+            const offSeam = seamCm!==null && Math.abs(pxToCm(nt.depth)-seamCm)>0.01;
+            const isEditing = editing && editing.index===ni;
+            html += '<div class="shape-row" style="'+(isEditing?'outline:1px solid #ffd23f':'')+'"><a href="#" data-edit-notch="'+ni+'" class="name" style="cursor:pointer;'+(isEditing?'color:#ffd23f':'')+'">'+typeLabel+' — '+pxToCm(arcLengthPxAtT(s,i,nt.t)).toFixed(1)+' '+state.unit+' in, depth '+pxToCm(nt.depth).toFixed(2)+'</a>'+
+              (offSeam ? ' <a href="#" data-match-notch="'+ni+'" style="color:var(--accent)">match seam</a>' : '')+
+              '<button class="del" data-rm-notch="'+ni+'" data-rm-notch-shape="'+s.id+'">✕</button></div>';
+          });
+        }
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='blend'){
+      const bsel = state.blendSelection;
+      html += panelH2('Blend Curve', 'Click a piece, then click a start point and an end point along it. Every segment in between will be blended into one smooth flowing curve through all the points.');
+      if(bsel.shapeId){
+        const s = shapeById(bsel.shapeId);
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>'+
+          '<div class="field"><label>Points selected</label><div style="font-size:12px">'+bsel.indices.length+' / 2</div></div>'+
+          '<button class="btn primary" id="doBlend" '+(bsel.indices.length===2?'':'disabled')+'>Blend into smooth curve</button>'+
+          '<button class="btn" id="resetBlend">Reset selection</button>';
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(toolIsGradeFamily()){
+      const showMeasurePanel = state.tool==='measure' ||
+        (state.measureEnabled && (state.measurePickArmed || state.measurePoints.length > 0));
+      if(showMeasurePanel){
+        html += measurePanelSectionHTML();
+        html += '<div class="divider"></div>';
+      }
+      const gradeIntro = !shape
+        ? 'Click a piece, then click a <b>corner</b>, <b>notch</b>, <b>button marker</b> (purple X), <b>cut-line point</b>, or an <b>edge</b> to edit grade steps.<br><br>Use <b>Exclude from grading</b> on any point to keep it fixed at the base size (e.g. the middle point of a 3-point line) while other points grade.<br><br>Drag a <b>selection box</b> on empty canvas (or over the piece) to select several corners at once — Step X/Y applies to every selected point. Hold <b>Shift</b> and click to add/remove a corner.<br><br>Dashed coloured <b>loops</b> = piece outline — grade <b>corners</b> to scale the piece.'
+        : (state.selectedPointIndex===null && !(state.gradeMultiCorners.length && state.selectedShapeId===shape.id))
+          ? 'Click a corner, or drag a box to select multiple corners for the same grade rule.'
+          : 'Edit Step X/Y for the selected point, edge, button, or cut-line point below.';
+      html += panelH2('Grading — Rule Editor', gradeIntro);
+      if(shape) if(state.selectedEdge && state.selectedEdge.shapeId===shape.id){
+        const ei = state.selectedEdge.index;
+        const n = shape.points.length;
+        const pEnd = shape.closed ? (ei+1)%n : ei+1;
+        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — edge '+(ei+1)+'</div></div>';
+        html += edgeLengthResultBoxHTML(shape, ei);
+        if(!shape.closed && pEnd>=n){
+          html += '<div class="empty-hint" style="color:var(--warn)">Open pieces have no closing edge — pick an interior edge or click a corner point instead.</div>';
+        } else {
+          html += '<h3 style="margin:14px 0 6px;font-size:12px;font-weight:600">Start corner — point '+(ei+1)+'</h3>';
+          html += gradePointRuleTableHTML(shape, ei, {withCopy:false});
+          html += '<h3 style="margin:14px 0 6px;font-size:12px;font-weight:600">End corner — point '+(pEnd+1)+'</h3>';
+          html += gradePointRuleTableHTML(shape, pEnd, {withCopy:false});
+        }
+        html += '<button class="btn" id="clearGradeEdgeSel" style="margin-top:8px">Clear edge selection</button>';
+      } else if(state.selectedGradeButton != null && shape.buttonPoints && shape.buttonPoints[state.selectedGradeButton]){
+        const bp = shape.buttonPoints[state.selectedGradeButton];
+        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — '+bp.label+'</div></div>';
+        html += gradePointRuleTableHTML(shape, null, {buttonIdx: state.selectedGradeButton, withCopy:false});
+        html += '<button class="btn" id="clearGradeSubSel" style="margin-top:8px">Clear selection</button>';
+      } else if(state.selectedGradeCutline && shape.internalLines && shape.internalLines[state.selectedGradeCutline.li]){
+        const {li, pi} = state.selectedGradeCutline;
+        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — cut line '+(li+1)+', point '+(pi+1)+'</div></div>';
+        html += gradePointRuleTableHTML(shape, null, {cutline: {li, pi}, withCopy:false});
+        html += '<button class="btn" id="clearGradeSubSel" style="margin-top:8px">Clear selection</button>';
+      } else if(state.selectedGradeNotch != null && shape.notches && shape.notches[state.selectedGradeNotch]){
+        const ni = state.selectedGradeNotch;
+        const nt = shape.notches[ni];
+        const edgeLenCm = pxToCm(edgeArcLengthPx(shape, nt.edgeIndex));
+        const distCm = +(nt.t * edgeLenCm).toFixed(2);
+        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — notch on edge '+(nt.edgeIndex+1)+'</div></div>';
+        html += '<div class="field"><label>Base position</label><div style="font-size:12px">'+distCm+' '+state.unit+' from edge start</div></div>';
+        html += '<h3 style="margin:8px 0 6px;font-size:12px;font-weight:600">Notch distance grading</h3>';
+        html += gradeNotchRuleTableHTML(shape, ni);
+        html += '<button class="btn" id="clearGradeSubSel" style="margin-top:8px">Clear selection</button>';
+      } else if(state.selectedPointIndex===null && !(state.gradeMultiCorners.length && state.selectedShapeId===shape.id)){
+        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+'</div></div>';
+      } else {
+        const multi = gradeCornerEditIndices(shape);
+        const pIdx = multi.length ? multi[0] : state.selectedPointIndex;
+        if(multi.length > 1){
+          html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — points '+
+            multi.map(i=>i+1).join(', ')+' ('+multi.length+' selected)</div></div>';
+        } else {
+          html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — point '+(pIdx+1)+'</div></div>';
+        }
+        html += gradePointRuleTableHTML(shape, pIdx);
+        if(multi.length > 1){
+          html += '<button class="btn" id="clearGradeMulti" style="margin-top:8px">Clear point selection</button>';
+        }
+      }
+      html += '<div class="divider"></div>'+panelH2('Size range', 'Select the radio button to set which size is the base/sample — its grade values are fixed at 0/0.');
+      state.gradeSizes.forEach((sz,si)=>{
+        const isBase = si===state.baseSizeIndex;
+        html += '<div class="field-row" style="align-items:center"><div class="field" style="margin-bottom:6px;flex:0 0 22px"><input type="radio" name="baseSize" data-base-pick="'+si+'" '+(isBase?'checked':'')+' style="accent-color:var(--accent)"></div>'+
+          '<div class="field" style="margin-bottom:6px"><input type="text" data-size-name="'+si+'" value="'+sz.name+'"></div>'+
+          '<button class="rm" data-size-rm="'+si+'" style="margin-bottom:6px">✕</button></div>';
+      });
+      html += '<div class="btn-row"><button class="btn" id="addSizeAbove">Add above</button><button class="btn" id="addSizeBelow">Add below</button></div>';
+      if(shape){
+        html += '<div class="divider"></div>'+panelH2('Optional: cut pieces', 'The nested outlines above are just a preview. If you actually need separate, individually-cuttable pieces for each size (e.g. to lay out on fabric), generate them here.')+
+          '<button class="btn primary" id="genGrade">Generate separate cut pieces</button>';
+      }
+      html += '<div class="divider"></div><button class="btn" id="nestAll">Pack pieces into rows (cutting layout)</button>'+
+        panelHintIcon('Packs actual pieces on the canvas tightly into rows to preview fabric-efficient layout.');
+      html += '<div class="divider"></div>'+panelH2('Fabric Yield', 'Estimates efficiency from the pieces\' current layout footprint on the canvas — pack them first for a meaningful number.')+
+        '<button class="btn" id="calcYield">Calculate fabric yield</button>';
+      if(state.yieldResult){
+        const yr = state.yieldResult;
+        html += '<div class="result-box"><div class="metric"><span class="k">Total piece area</span><span class="v">'+yr.pieceArea.toFixed(1)+' '+state.unit+'\u00b2</span></div>'+
+          '<div class="metric"><span class="k">Layout footprint</span><span class="v">'+yr.layoutW.toFixed(1)+' \u00d7 '+yr.layoutH.toFixed(1)+' '+state.unit+'</span></div>'+
+          '<div class="metric"><span class="k">Footprint area</span><span class="v">'+yr.layoutArea.toFixed(1)+' '+state.unit+'\u00b2</span></div>'+
+          '<div class="metric"><span class="k">Efficiency</span><span class="v">'+yr.efficiency.toFixed(1)+'%</span></div></div>';
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='mirror'){
+      html += panelH2('Mirror Pattern', '1. Click a piece, then click <b>two corners</b> on the fold/mirror axis (violet points).<br>2. Or drag on empty canvas to draw the axis.<br>3. Click <b>Finish axis line</b>, then mirror live or open the full pattern.');
+      if(state.mirrorTargetId){
+        const s = shapeById(state.mirrorTargetId);
+        html += '<div class="divider"></div><div class="field"><label>Piece to mirror</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>';
+        const axisLine = activeMirrorAxisLine();
+        const finished = s && s.mirrorAxisFinished;
+        const axisMode = finished ? 'Finished — shown on piece' : (axisLine ? 'Drawn line (not finished)' : (state.mirrorAxis.length ? 'Corner points ('+state.mirrorAxis.length+'/2)' : '—'));
+        html += '<div class="field"><label>Mirror axis</label><div style="font-size:12px">'+axisMode+'</div></div>';
+        const ready = mirrorToolAxisReady();
+        if(finished){
+          html += '<div class="empty-hint" style="color:var(--accent)">Mirror mark locked: solid violet on the fold edge, dotted violet outside — stays for the patternmaster.</div>'+
+            '<button type="button" class="btn" id="editMirrorAxis">Edit axis line</button>';
+        } else if(ready){
+          if(axisLine){
+            const len = pxToCm(Math.hypot(axisLine.B.x-axisLine.A.x, axisLine.B.y-axisLine.A.y));
+            html += '<div class="empty-hint">Line length '+len.toFixed(2)+' '+state.unit+'. Click <b>Finish</b> to lock it in place.</div>';
+          }
+          html += '<button type="button" class="btn primary" id="finishMirrorAxis">Finish axis line</button>';
+        } else {
+          html += '<div class="empty-hint">Drag on the piece (or empty canvas) to place the mirror line.</div>';
+        }
+        const linkedHint = state.mirrorAxisLine
+          ? 'To open the full pattern later, draw the axis along the fold edge (parallel to that edge). Linked mirrors update when you edit the original.'
+          : 'For a linked mirror, axis points must be adjacent (one edge). Editing the original with the Select tool keeps the mirror in sync.';
+        html += '<button class="btn primary" id="doMirrorLinked" '+(ready?'':'disabled')+'>Mirror (linked — updates live)</button>'+
+          panelHintIcon(linkedHint)+
+          '<button class="btn" id="doMirrorCopy" '+(ready?'':'disabled')+'>Mirror (one-off copy)</button>'+
+          '<button class="btn" id="resetMirror">Reset axis</button>';
+        const linked = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===state.mirrorTargetId);
+        if(linked){
+          html += '<div class="divider"></div><div class="empty-hint">This piece has a live mirror: <b>'+linked.label+'</b>. Edit '+(s?s.label:'the original')+' with the Select tool and the mirror updates automatically.</div>'+
+            '<button class="btn primary" id="openFullPattern">Open full pattern (merge into one piece)</button>';
+        }
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='merge'){
+      const m = state.merge;
+      html += panelH2('Merge Pieces', 'Pick the shared edge on A then B (1st→2nd corner each). <b>Merge</b> aligns/flips B to A but keeps <b>two pieces</b>. <b>Combine</b> welds them into <b>one</b> outline (optionally after Merge). Criss-cross: reverse order on B — B flips across the seam.');
+      html += '<div class="divider"></div>';
+      const aName = m.aShapeId ? (shapeById(m.aShapeId)?shapeById(m.aShapeId).label:'—') : '—';
+      const bName = m.bShapeId ? (shapeById(m.bShapeId)?shapeById(m.bShapeId).label:'—') : '—';
+      html += '<div class="field"><label>Piece A</label><div style="font-size:12px;color:var(--accent)">'+aName+' — point '+(m.aIdx.length?m.aIdx.map(i=>i+1).join(' → ')+' (1st→2nd click)':'(click 2 corners)')+'</div></div>';
+      html += '<div class="field"><label>Piece B</label><div style="font-size:12px;color:var(--accent)">'+bName+' — point '+(m.bIdx.length?m.bIdx.map(i=>i+1).join(' → ')+' (1st→2nd click)':'(click 2 corners)')+'</div></div>';
+      if(m.mergeError) html += '<div class="empty-hint" style="color:var(--warn)">'+m.mergeError+'</div>';
+      const mergeReady = mergePanelReady(m);
+      const joinReady = m.aIdx.length===2 && m.bIdx.length===2 && !m.joined;
+      const joinedPair = findJoinedMergePair(m.aShapeId || state.selectedShapeId);
+      const isJoinedAlign = !!(m.joined || (joinedPair && joinedPair.A.mergePartnerId === joinedPair.B.id));
+      const mergedSel = shapeById(state.selectedShapeId);
+      const isCombinedPiece = !!(mergedSel && mergedSel.uncombinePair);
+      if(isCombinedPiece){
+        html += '<div class="empty-hint" style="color:var(--accent)">Combined outline — click <b>Uncombine</b> to restore the two original pieces (aligned).</div>';
+      } else if(isJoinedAlign){
+        html += '<div class="empty-hint" style="color:var(--accent)">Pieces are aligned — click <b>Combine</b> to weld into one outline, or <b>Unmerge</b> to move B back.</div>';
+      }
+      if(isCombinedPiece){
+        html += '<button type="button" class="btn primary" id="doUncombine">Uncombine (back to 2 pieces)</button>';
+      } else if(isJoinedAlign){
+        html += '<button type="button" class="btn primary" id="doMergeCombine" '+(mergeReady?'':'disabled')+'>Combine (single piece)</button>';
+        html += '<button type="button" class="btn" id="doUnmerge">Unmerge (split alignment)</button>';
+      } else {
+        html += '<button type="button" class="btn primary" id="doMergeJoin" '+(joinReady?'':'disabled')+'>Merge (keep 2 pieces)</button>';
+        html += '<button type="button" class="btn" id="doMergeCombine" '+(mergeReady?'':'disabled')+'>Combine (single piece)</button>';
+      }
+      html += '<button type="button" class="btn" id="resetMerge">Reset selection</button>';
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='fold'){
+      const fs = state.foldSelection;
+      const s = fs.shapeId ? shapeById(fs.shapeId) : null;
+      html += panelH2('Fold Line', 'Mark an edge as "place on fold" — click a piece, then two of its adjacent points to pick the edge. That edge gets a fold symbol instead of a boundary, carries no seam allowance, and needs no mirrored copy.');
+      const name = s ? s.label : '—';
+      if(s){
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+' ('+fs.indices.length+'/2 points)</div></div>';
+        if(fs.foldError) html += '<div class="empty-hint" style="color:var(--warn)">'+fs.foldError+'</div>';
+        html += '<button class="btn primary" id="doFold" '+(fs.indices.length===2?'':'disabled')+'>Mark as fold line</button>'+
+          '<button class="btn" id="resetFold">Reset selection</button>';
+        if(s.foldEdge!==null){
+          html += '<div class="divider"></div><div class="empty-hint">This piece currently has a fold line on edge '+(s.foldEdge+1)+'.</div>'+
+            '<button class="btn primary" id="openFoldedPattern">Open full pattern (merge into one piece)</button>'+
+            '<button class="btn" id="doUnfold">Unfold (remove fold line)</button>';
+        }
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='foldunfold'){
+      const fc = state.foldCrop;
+      const foldedPiece = shapeWithFoldInfo(fc.shapeId);
+      const s = foldedPiece || (fc.shapeId!==null ? shapeById(fc.shapeId) : null);
+      html += panelH2('Fold / Unfold', 'Click a piece, then click two of its points to set a fold line. Fold mirrors one side over that line. You can adjust the folded flap while it is folded; <b>Unfold</b> mirrors it back flat and keeps those edits.');
+      if(foldedPiece){
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+foldedPiece.label+'</div></div>'+
+          '<div class="empty-hint" style="color:#ffd23f">This piece is currently folded.</div>'+
+          (!state.drag && shapeSelfIntersects(foldedPiece) ? '<div class="empty-hint" style="color:var(--warn);background:rgba(232,97,124,.1);border:1px solid var(--warn);border-radius:6px;padding:8px;margin-bottom:12px">\u26a0 The folded boundary crosses itself \u2014 use <b>Unfold</b>, then fold again with the other side selected if needed.</div>' : '')+
+          '<button class="btn primary" id="doUnfoldCrop">Unfold</button>';
+      } else if(s){
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' ('+fc.indices.length+'/2 points)</div></div>'+
+          (fc.foldError ? '<div class="empty-hint" style="color:var(--warn)">'+fc.foldError+'</div>' : '');
+        if(fc.indices.length===2){
+          const {forward, backward} = foldSets(s, fc.indices[0], fc.indices[1]);
+          html += '<div class="field"><label>Which side folds over?</label><div class="empty-hint">The highlighted points on the canvas are the side that will move.</div>'+
+            '<div class="toggle2">'+
+              '<button data-fold-side="forward" class="'+(fc.side==='forward'?'active':'')+'">This side ('+forward.length+' pts)</button>'+
+              '<button data-fold-side="backward" class="'+(fc.side==='backward'?'active':'')+'">Other side ('+backward.length+' pts)</button>'+
+            '</div></div>';
+        }
+        html += '<button class="btn primary" id="doFoldCrop" '+(fc.indices.length===2 && fc.side?'':'disabled')+'>Fold</button>'+
+          '<button class="btn" id="resetFoldCrop">Reset selection</button>';
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='slash'){
+      const sl = state.slash;
+      html += panelH2('Slash &amp; Spread', 'Click a piece, then click two of its points to define the slash line. The boundary on one side of that line will be spread apart to add fullness (flare, pleat, gathers).');
+      const name = sl.shapeId ? (shapeById(sl.shapeId)?shapeById(sl.shapeId).label:'—') : '—';
+      if(sl.shapeId){
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+' ('+sl.indices.length+'/2 points)</div></div>'+
+          '<div class="field"><label>Spread amount ('+state.unit+')</label><input type="number" step="0.1" id="slashAmount" value="'+sl.amount+'"></div>'+
+          panelHintIcon('Positive spreads one way, negative the other.')+
+          '<button class="btn primary" id="doSlash" '+(sl.indices.length===2?'':'disabled')+'>Slash &amp; spread</button>'+
+          '<button class="btn" id="resetSlash">Reset selection</button>';
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='split'){
+      const sp = state.split;
+      html += panelH2('Split Piece', 'Click a piece, click a start point, then optionally click extra points anywhere to shape the cut line, then click an end point (on the same piece) to finish. A straight click-to-click cut still works if you skip the extra points.');
+      const name = sp.shapeId ? (shapeById(sp.shapeId)?shapeById(sp.shapeId).label:'—') : '—';
+      if(sp.shapeId){
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
+          '<div class="field"><label>Start point</label><div style="font-size:12px">'+(sp.startIdx!==null?'vertex '+(sp.startIdx+1):'click a vertex')+'</div></div>';
+        if(sp.startIdx!==null && sp.endIdx===null){
+          html += '<div class="toggle2"><button id="splitSegStraight" class="'+(!sp.curveMode?'active':'')+'">Straight</button><button id="splitSegCurve" class="'+(sp.curveMode?'active':'')+'">Smooth curve</button></div>'+
+            '<div class="field"><label>Shape points added</label><div style="font-size:12px">'+sp.midPoints.length+'</div></div>'+
+            '<button class="btn" id="undoSplitPt" '+(sp.midPoints.length?'':'disabled')+'>Undo last shape point</button>'+
+            panelHintIcon('Click the end vertex on this same piece to finish, or keep adding points to shape the cut.');
+        }
+        if(sp.endIdx!==null){
+          html += '<div class="field"><label>End point</label><div style="font-size:12px">vertex '+(sp.endIdx+1)+'</div></div>'+
+            '<button class="btn primary" id="doSplit">Split into two pieces</button>';
+        }
+        html += '<button class="btn" id="resetSplit">Reset selection</button>';
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='offset'){
+      const of = state.offsetSel;
+      html += panelH2('Offset / Parallel Copy', 'Click an edge to set just that edge\\\'s offset, or click a first point then a second point along the same piece to set the offset across every edge between them, going clockwise — different sections can have different amounts before you create one copy that follows them all. Positive expands outward, negative shrinks inward.');
+      if(state.selectedEdge && of.shapeId===state.selectedEdge.shapeId){
+        const s = shapeById(state.selectedEdge.shapeId);
+        const i = state.selectedEdge.index;
+        const curPx = of.edgeAmounts[i];
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' — edge '+(i+1)+'</div></div>'+
+          '<div class="field"><label>Offset ('+state.unit+')</label><input type="number" step="0.1" id="offsetEdgeVal" value="'+(curPx?pxToCm(curPx).toFixed(2):'1.5')+'"></div>'+
+          '<button class="btn primary" id="applyOffsetEdge">Apply to this edge</button>'+
+          (curPx ? '<button class="btn danger" id="removeOffsetEdge">Remove from this edge</button>' : '');
+      }
+      if(of.rangeIndices.length){
+        const s = shapeById(of.shapeId);
+        html += '<div class="divider"></div><h2>Offset Range (2 points)</h2>'+
+          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'\u2014')+'</div></div>'+
+          '<div class="field"><label>Points selected</label><div style="font-size:12px">'+of.rangeIndices.length+' / 2</div></div>';
+        if(s && of.rangeIndices.length===2){
+          const edges = seamRangeEdgeIndices(s, of.rangeIndices[0], of.rangeIndices[1]);
+          html += '<div class="field"><label>Edges covered</label><div style="font-size:12px">'+edges.length+' edge'+(edges.length===1?'':'s')+' (clockwise from the first point)</div></div>'+
+            '<div class="field"><label>Offset ('+state.unit+')</label><input type="number" step="0.1" id="offsetRangeVal" value="1.5"></div>'+
+            '<button class="btn primary" id="applyOffsetRange">Apply to these '+edges.length+' edges</button>';
+        }
+        html += '<button class="btn" id="resetOffsetRange">Reset range selection</button>';
+      }
+      if(of.shapeId){
+        const s = shapeById(of.shapeId);
+        const setCount = Object.keys(of.edgeAmounts).length;
+        html += '<div class="divider"></div><div class="field"><label>Set so far</label><div style="font-size:12px">'+setCount+' / '+(s?segCount(s):0)+' edges (edges left unset get 0 \u2014 no offset there)</div></div>'+
+          '<button class="btn primary" id="doOffset">Create offset copy</button>'+
+          (setCount ? '<button class="btn" id="clearOffsetAmounts">Clear all amounts</button>' : '');
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='align'){
+      const al = state.alignSel;
+      const hasLine = al.shapeId!==null && (al.edgeIndex!==null || al.cutlineIndex!=null);
+      html += panelH2('Align line', 'Click a <b>corner</b>, <b>edge</b>, or <b>internal cut line</b>. Enter the target angle (°), then <b>Apply</b>. Edges rotate the whole piece; cut lines rotate only that line. <span style="color:var(--muted)">0° = horizontal right, 90° = down.</span>');
+      if(hasLine){
+        const s = shapeById(al.shapeId);
+        const cur = s ? currentAlignLineDeg(s, al) : 0;
+        const curR = Math.round(cur * 10) / 10;
+        if(!Number.isFinite(al.targetDeg)) al.targetDeg = curR;
+        const lineLabel = al.cutlineIndex!=null
+          ? 'cut line '+(al.cutlineIndex+1)
+          : 'edge '+(al.edgeIndex+1);
+        html += '<div class="divider"></div>'+
+          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s ? s.label : '—')+' · '+lineLabel+'</div></div>'+
+          '<div class="field"><label>Current angle</label><div style="font-size:12px">'+curR+'°</div></div>'+
+          '<div class="field"><label>Target angle (°)</label><input type="number" step="0.1" id="alignTargetDeg" value="'+(al.targetDeg!=null?al.targetDeg:curR)+'"></div>'+
+          '<div class="btn-row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">'+
+          [0,45,90,135,180,-90].map(deg=>'<button type="button" class="btn" data-align-preset="'+deg+'">'+deg+'°</button>').join('')+
+          '</div>'+
+          '<button class="btn primary" id="doAlign">Apply</button>'+
+          '<button class="btn" id="resetAlignEdge">Clear line pick</button>';
+      } else {
+        html += panelHintIcon('Click directly on an edge or cut line (cyan highlight). Tip: zoom in so the edge is easy to hit.');
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='distribute'){
+      const ds = state.distributeSel;
+      html += panelH2('Distribute Points', 'Click a piece, then click <b>two corners</b>. Enter how many <b>new</b> points to add between them (your two picks stay as they are), then <b>Apply</b>. Spacing is equal along the line. When the corners share one edge, points follow that edge; otherwise each new point snaps to the outline where the line meets it.');
+      if(ds.shapeId){
+        const s = shapeById(ds.shapeId);
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+' ('+ds.indices.length+'/2 points)</div></div>';
+        if(ds.indices.length===2){
+          const distCm = pxToCm(dist(s.points[ds.indices[0]], s.points[ds.indices[1]]));
+          html += '<div class="field"><label>Line length</label><div style="font-size:12px">'+distCm.toFixed(2)+' '+state.unit+'</div></div>';
+        }
+        html += '<div class="field"><label>Number of new points (between ends)</label><input type="number" step="1" min="1" id="distributePointCount" value="'+ds.pointCount+'"></div>'+
+          '<button class="btn primary" id="doDistribute" '+(ds.indices.length===2?'':'disabled')+'>Distribute points</button>'+
+          '<button class="btn" id="resetDistribute">Reset selection</button>';
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='array'){
+      const af = state.arrayForm;
+      const nAll = state.shapes.filter(s=>s.points?.length && !s.mirrorOf).length;
+      const nSel = state.multiSelect.length > 1 ? state.multiSelect.length : (state.selectedShapeId ? 1 : 0);
+      html += panelH2('Array / Assemble', 'Lay pieces out left-to-right on the <b>same canvas</b>. Each row spans at most the width below (default <b>0–200 cm</b> on that row); the next piece wraps to a new row. By default the block starts where your pieces sit now. Tip: hold <b>Space</b> and drag to pan the canvas anytime.');
+      html += '<div class="check-row"><input type="checkbox" id="arrayPinOrigin" '+(af.pinCanvasOrigin?'checked':'')+'><label for="arrayPinOrigin" style="margin:0">Place at canvas origin (0, 0)</label></div>';
+      if(af.pinCanvasOrigin){
+        html += '<div class="field-row">'+
+          '<div class="field"><label>Start X ('+state.unit+')</label><input type="number" step="0.1" id="arrayStartX" value="'+(af.startXcm??0)+'"></div>'+
+          '<div class="field"><label>Start Y ('+state.unit+')</label><input type="number" step="0.1" id="arrayStartY" value="'+(af.startYcm??0)+'"></div></div>';
+      }
+      html += '<div class="field"><label>Gap between pieces ('+state.unit+')</label><input type="number" step="0.1" min="0" id="arrayGap" value="'+(af.gapCm??2)+'"></div>'+
+        '<div class="field"><label>Max row width ('+state.unit+')</label><input type="number" step="1" min="1" id="arrayRowWidth" value="'+(af.rowWidthCm??200)+'"></div>'+
+        '<div class="field"><label>Gap between rows ('+state.unit+')</label><input type="number" step="0.1" min="0" id="arrayRowGap" value="'+(af.rowGapCm??3)+'"></div>';
+      if(nSel > 0){
+        html += '<div class="check-row"><input type="checkbox" id="arrayOnlySel" '+(af.onlySelection?'checked':'')+'><label for="arrayOnlySel" style="margin:0">Selected pieces only ('+nSel+')</label></div>';
+      } else {
+        af.onlySelection = false;
+      }
+      const nRun = af.onlySelection && nSel ? nSel : nAll;
+      html += '<button class="btn primary" id="doArray" '+(nRun?'':'disabled')+'>Assemble '+nRun+' piece'+(nRun===1?'':'s')+'</button>'+
+        panelHintIcon('Order follows the piece list below. Zoom/pan are unchanged — use View \u2192 Zoom fit if you want to reframe.')+
+        '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='transform'){
+      const tr = state.transformSel;
+      const transformHint = !tr.shapeId
+        ? '<b>Step 1 —</b> Click inside a piece or on its outline, or choose one from the list below.<br><br><b>Step 2 —</b> Set angle and scale, then press <b>Apply</b>. Optional: click a corner on that piece to change the pivot.'
+        : 'Set rotate / scale below, then <b>Apply</b>. Optional: click a corner on this piece to move the pivot away from centre.';
+      html += panelH2('Rotate &amp; Scale', transformHint);
+      if(tr.shapeId){
+        const name = shapeById(tr.shapeId) ? shapeById(tr.shapeId).label : '—';
+        html += ''+
+          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
+          '<div class="field"><label>Pivot</label><div style="font-size:12px">'+(tr.pivotIdx!==null?('vertex '+(tr.pivotIdx+1)):'centre (default)')+'</div></div>'+
+          '<div class="field-row"><div class="field"><label>Rotate (°)</label><input type="number" step="1" id="transAngle" value="'+tr.angle+'"></div>'+
+          '<div class="field"><label>Scale (%)</label><input type="number" step="1" id="transScale" value="'+tr.scale+'"></div></div>'+
+          '<button class="btn primary" id="doTransform">Apply</button>'+
+          '<button class="btn" id="resetPivot">Reset pivot to centre</button>';
+      }
+      html += '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
+    }
+
+    else if(state.tool==='fillet'){
+      const fl = state.filletSel;
+      html += panelH2('Fillet Corner', 'Click a piece, then click a sharp corner (vertex) to round it off by a radius.');
+      const name = fl.shapeId ? (shapeById(fl.shapeId)?shapeById(fl.shapeId).label:'—') : '—';
+      if(fl.shapeId && fl.pointIdx!==null){
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+' — vertex '+(fl.pointIdx+1)+'</div></div>'+
+          '<div class="field"><label>Radius ('+state.unit+')</label><input type="number" step="0.1" min="0.1" id="filletRadius" value="'+fl.radius+'"></div>'+
+          '<button class="btn primary" id="doFillet">Round this corner</button>';
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='dart'){
+      const dt = state.dartSel;
+      if(!dt.mode) dt.mode='transfer';
+      const dartHint = dt.mode==='transfer'
+        ? 'Click a piece, click the existing dart\'s tip point (its apex), then click a point elsewhere on the boundary where the new dart should open. The piece rotates around that apex — the standard pattern-drafting \'slash and rotate\' method — so the old dart closes exactly and a new dart with the same angle and leg length opens at the new spot.'
+        : 'Click an edge on a piece to place a new dart on it, then type its exact position, intake (width) and length.';
+      html += panelH2('Dart', dartHint)+
+        '<div class="sw-row" style="border-top:none;gap:6px">'+
+          '<button class="btn'+(dt.mode==='transfer'?' primary':'')+'" data-dart-mode="transfer" style="flex:1">Transfer existing</button>'+
+          '<button class="btn'+(dt.mode==='create'?' primary':'')+'" data-dart-mode="create" style="flex:1">Add new</button>'+
+        '</div>';
+      if(dt.mode==='transfer'){
+        html += '';
+        const name = dt.shapeId ? (shapeById(dt.shapeId)?shapeById(dt.shapeId).label:'—') : '—';
+        if(dt.shapeId){
+          html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
+            '<div class="field"><label>Existing dart tip</label><div style="font-size:12px">'+(dt.tipIdx!==null?('vertex '+(dt.tipIdx+1)):'click the tip vertex')+'</div></div>'+
+            '<div class="field"><label>New dart location</label><div style="font-size:12px">'+(dt.newIdx!==null?('vertex '+(dt.newIdx+1)):'click a boundary point')+'</div></div>'+
+            '<button class="btn primary" id="doDart" '+(dt.tipIdx!==null && dt.newIdx!==null?'':'disabled')+'>Transfer dart</button>'+
+            '<button class="btn" id="resetDart">Reset selection</button>'+
+            panelHintIcon('Closes exactly when the dart\'s two legs are equal length (the normal case). If they\'re noticeably uneven, there may be a small gap or overlap at the fold — true it up with Select if needed.');
+        }
+      } else {
+        html += '';
+        if(dt.shapeId!==null && dt.edgeIdx!==null){
+          const s = shapeById(dt.shapeId);
+          const edgeLenCm = s ? +pxToCm(edgeArcLengthPx(s,dt.edgeIdx)).toFixed(2) : 0;
+          html += '<div class="divider"></div>'+
+            '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>'+
+            '<div class="field"><label>Edge length</label><div style="font-size:12px">'+edgeLenCm+' '+state.unit+'</div></div>'+
+            '<div class="field"><label>Position on edge (from start, '+state.unit+')</label><input type="number" id="dartDist" step="0.1" value="'+dt.distVal+'"></div>'+
+            '<div class="field"><label>Intake / width ('+state.unit+')</label><input type="number" id="dartIntake" step="0.1" value="'+dt.intakeVal+'"></div>'+
+            '<div class="field"><label>Dart length ('+state.unit+')</label><input type="number" id="dartLength" step="0.1" value="'+dt.lengthVal+'"></div>'+
+            '<button class="btn primary" id="addDart">Add Dart</button>'+
+            '<button class="btn" id="resetDartCreate">Reset selection</button>';
+        }
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='button'){
+      const bs = state.buttonSel;
+      html += panelH2('Button / Internal Points', 'Click anywhere inside a piece to drop a marker instantly, or click its boundary to place one at an exact travel distance (which can run past that edge onto the next one). Click an existing marker to select it. Each one is gradable — its own X/Y step per size, just like a boundary point.');
+      const s = bs.shapeId ? shapeById(bs.shapeId) : null;
+      if(s){
+        if(!s.buttonPoints) s.buttonPoints = [];
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+'</div></div>';
+        if(bs.refEdgeIdx!==null){
+          const edgeLenCm = +pxToCm(edgeArcLengthPx(s,bs.refEdgeIdx)).toFixed(2);
+          const previewPx = pointAtBoundaryDistance(s, bs.refEdgeIdx, cmToPx(bs.travelVal));
+          html += '<div class="field"><label>Clicked edge length</label><div style="font-size:12px">'+edgeLenCm+' '+state.unit+'</div></div>'+
+            '<div class="field"><label>Travel along boundary from edge start ('+state.unit+')</label><input type="number" id="buttonTravel" step="0.1" value="'+bs.travelVal+'"></div>'+
+            (previewPx.clamped ? '<div class="empty-hint">That\u2019s past the end of this piece\u2019s boundary — it\u2019ll be placed at the very end.</div>' : (previewPx.edgeIdx!==bs.refEdgeIdx ? '<div class="empty-hint">That distance crosses onto a later edge \u2014 the point will land there, not on the edge you clicked.</div>' : ''))+
+            '<button class="btn primary" id="addButtonAtDistance">Add Point Here</button>'+
+            '<button class="btn" id="cancelButtonTravel">Cancel</button>'+
+            '<div class="divider"></div>';
+        }
+        if(s.buttonPoints.length){
+          html += '<div class="field"><label>Points on this piece</label></div>';
+          s.buttonPoints.forEach((bp,bi)=>{
+            const isSel = bs.selectedIdx===bi;
+            html += '<div class="field-row" style="align-items:center;gap:6px">'+
+              '<button class="btn'+(isSel?' primary':'')+'" data-select-button="'+bi+'" style="flex:1;text-align:left">'+bp.label+'</button>'+
+              '<button class="rm" data-rm-button="'+bi+'">\u2715</button></div>';
+          });
+        } else {
+          html += '<div class="empty-hint">No points on this piece yet — click inside it on the canvas to add one.</div>';
+        }
+        const bp = (bs.selectedIdx!==null) ? s.buttonPoints[bs.selectedIdx] : null;
+        if(bp){
+          html += '<div class="divider"></div>'+
+            '<div class="field"><label>Label</label><input type="text" id="buttonLabel" value="'+bp.label+'"></div>'+
+            '<div class="field"><label>Position from origin ('+state.unit+')</label><div style="font-size:12px">'+pxToCm(bp.x).toFixed(2)+', '+pxToCm(bp.y).toFixed(2)+'</div></div>';
+          html += '<div class="divider"></div><h3 style="margin:0 0 8px">Per-size grade</h3>'+
+            '<table class="grade-table"><thead><tr><th>Size</th><th>Step X</th><th>Step Y</th><th>Total</th></tr></thead><tbody>';
+          state.gradeSizes.forEach((sz,si)=>{
+            const g = bp.pointGrade[si] || {dx:0,dy:0};
+            const isBase = si===state.baseSizeIndex;
+            const total = cumulativeGrade(bp.pointGrade, si, state.baseSizeIndex);
+            html += '<tr style="'+(isBase?'opacity:.55':'')+'">'+
+              '<td style="font-size:11px">'+sz.name+(isBase?' (base)':'')+'</td>'+
+              '<td><input type="number" step="0.1" id="gs-btn'+bs.selectedIdx+'-dx-'+si+'" data-bpg-dx="'+si+'" value="'+(isBase?0:pxToCm(g.dx).toFixed(2))+'" style="width:50px" '+(isBase?'disabled':'')+'></td>'+
+              '<td><input type="number" step="0.1" id="gs-btn'+bs.selectedIdx+'-dy-'+si+'" data-bpg-dy="'+si+'" value="'+(isBase?0:pxToCm(-g.dy).toFixed(2))+'" style="width:50px" '+(isBase?'disabled':'')+'></td>'+
+              '<td style="font-size:10px;color:var(--muted)">'+pxToCm(total.dx).toFixed(1)+', '+pxToCm(-total.dy).toFixed(1)+'</td></tr>';
+          });
+          html += '</tbody></table>'+
+            '<div class="empty-hint">Same convention as piece grading: Step X/Y is the increment from the neighbouring size in the list, and Total is the cumulative offset from base.</div>';
+        }
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='cutline'){
+      const cl = state.cutline;
+      html += panelH2('Internal Cut Line', 'Construction only — does <b>not</b> change the piece outline. Click the piece, then click points for the line (optional snap to corners). Drag the <b>red</b> handles to move it; <b>Shift</b> while dragging snaps to corners; corners stay fixed unless you move them with <b>Select</b>. Use <b>Draw</b> instead if you need to change the outer edge.');
+      const name = cl.shapeId ? (shapeById(cl.shapeId)?shapeById(cl.shapeId).label:'—') : '—';
+      if(cl.shapeId){
+        const s = shapeById(cl.shapeId);
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
+          '<div class="toggle2"><button id="cutlineSegStraight" class="'+(!cl.curveMode?'active':'')+'">Straight</button><button id="cutlineSegCurve" class="'+(cl.curveMode?'active':'')+'">Smooth curve</button></div>'+
+          '<div class="field"><label>Points placed</label><div style="font-size:12px">'+cl.points.length+'</div></div>'+
+          '<button class="btn" id="undoCutPt" '+(cl.points.length?'':'disabled')+'>Undo last point</button>'+
+          '<button class="btn primary" id="finishCutline" '+(cl.points.length>=2?'':'disabled')+'>Finish line</button>'+
+          '<button class="btn" id="cancelCutline">Cancel</button>';
+        if(s && s.internalLines && s.internalLines.length){
+          html += '<div class="divider"></div><h2>Lines on this piece</h2>';
+          s.internalLines.forEach((line,li)=>{
+            const matchIdx = matchLineToBoundary(s, line);
+            html += '<div class="shape-row"><span class="name">Cut line '+(li+1)+' ('+line.points.length+' pts)'+(matchIdx?'':' — ends not on boundary')+'</span><button class="del" data-rm-cutline="'+li+'" data-rm-cutline-shape="'+s.id+'">✕</button></div>'+
+              '<button class="btn" data-split-cutline="'+li+'" data-split-cutline-shape="'+s.id+'" '+(matchIdx?'':'disabled')+' style="margin-bottom:10px">Split into two pieces along this line</button>';
+          });
+        }
+      }
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+
+
+    else if(state.tool==='trace2'){
+      const tr = state.trace;
+      html += panelH2('Trace 2', 'Click corners or edges on existing pieces to copy their outline. Click <b>red cut lines</b> the same way as Trace — each click adds the span along that line. Hold <b>Alt</b> to target a piece underneath. Finish <b>(closed)</b> for a new separate piece.');
+      html += '<div class="field"><label>Points traced</label><div style="font-size:12px">'+tr.points.length+'</div></div>'+
+        '<button class="btn" id="undoTraceEdge" '+(tr.points.length?'':'disabled')+'>Undo last edge</button>'+
+        '<div class="btn-row"><button class="btn" id="finishTraceOpen" '+(tr.points.length>=2?'':'disabled')+'>Finish (open)</button>'+
+        '<button class="btn primary" id="finishTraceClosed" '+(tr.points.length>=2?'':'disabled')+'>Finish (closed)</button></div>'+
+        '<button class="btn" id="cancelTrace" '+(tr.points.length?'':'disabled')+'>Cancel</button>';
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='trace'){
+      const tr = state.trace;
+      html += panelH2('Trace', 'Follow the <b>piece outline only</b> (not internal cut lines). Click an edge to copy the whole segment, or click corner to corner along the boundary. Hold <b>Alt</b> to trace a piece underneath another. Use <b>Trace 2</b> if you need cut lines too.');
+      html += '<div class="field"><label>Points traced</label><div style="font-size:12px">'+tr.points.length+'</div></div>'+
+        '<button class="btn" id="undoTraceEdge" '+(tr.points.length?'':'disabled')+'>Undo last edge</button>'+
+        '<div class="btn-row"><button class="btn" id="finishTraceOpen" '+(tr.points.length>=2?'':'disabled')+'>Finish (open)</button>'+
+        '<button class="btn primary" id="finishTraceClosed" '+(tr.points.length>=2?'':'disabled')+'>Finish (closed)</button></div>'+
+        '<button class="btn" id="cancelTrace" '+(tr.points.length?'':'disabled')+'>Cancel</button>';
+      html += '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    else if(state.tool==='marker'){
+      const util = markerUtilization();
+      html += panelH2('Marker / Fabric Layout', 'Lay pieces out on a fabric marker for cutting. Set the fabric width, add pieces below, then drag each one into place — rotate or mirror it with the controls that appear once it\u2019s selected. Plot exports the whole layout.');
+      html += '<div class="field-row">'+
+        '<div class="field"><label>Fabric width ('+state.unit+')</label><input type="number" step="0.1" min="1" id="markerWidth" value="'+cmToDisplayUnit(state.marker.widthCm).toFixed(2)+'"></div>'+
+        '<div class="field"><label>Length ('+state.unit+')</label><input type="number" step="0.1" min="1" id="markerLength" value="'+cmToDisplayUnit(state.marker.lengthCm).toFixed(2)+'" '+(state.marker.lengthMode==='auto'?'disabled':'')+'></div>'+
+        '</div>'+
+        '<div class="check-row"><input type="checkbox" id="markerAutoLength" '+(state.marker.lengthMode==='auto'?'checked':'')+'><label for="markerAutoLength" style="margin:0">Auto-fit length to layout</label></div>';
+      if(util){
+        html += '<div class="result-box"><div class="metric"><span class="k">Fabric used</span><span class="v">'+util.pct.toFixed(1)+'%</span></div>'+
+          '<div class="metric"><span class="k">Marker size</span><span class="v">'+cmToDisplayUnit(state.marker.widthCm).toFixed(1)+' \u00d7 '+cmToDisplayUnit(state.marker.lengthCm).toFixed(1)+' '+state.unit+'</span></div></div>';
+      }
+      html += '<div class="divider"></div><h2>Add pieces</h2>';
+      const realPieces = state.shapes.filter(s=>s.closed && !s.mirrorOf);
+      if(!realPieces.length){
+        html += '<div class="empty-hint">No closed pattern pieces yet \u2014 create one first with the Rectangle or Line/Curve tool.</div>';
+      } else {
+        html += '<div class="shape-list" style="max-height:170px">'+realPieces.map(s=>
+          '<div class="shape-row" style="cursor:default"><span class="swatch" style="background:'+s.color+'"></span>'+
+          '<span class="name">'+s.label+'</span>'+
+          '<button class="del" data-add-to-marker="'+s.id+'" style="color:var(--accent);font-size:15px">+</button></div>'
+        ).join('')+'</div>';
+      }
+      html += '<div class="divider"></div><h2>Placed on marker ('+state.marker.placements.length+')</h2>';
+      if(!state.marker.placements.length){
+        html += '<div class="empty-hint">Nothing placed yet \u2014 add a piece above, then drag it into position on the marker.</div>';
+      } else {
+        html += '<div class="shape-list" style="max-height:160px">'+state.marker.placements.map(p=>{
+          const s = shapeById(p.shapeId);
+          const sel = p.id===state.marker.selectedId ? ' selected' : '';
+          return '<div class="shape-row'+sel+'" data-pick-placement="'+p.id+'">'+
+            '<span class="swatch" style="background:'+(s?s.color:'#888')+'"></span>'+
+            '<span class="name">'+(s?s.label:'(missing piece)')+(p.mirror?' \u21c4':'')+(p.rot?' '+p.rot+'\u00b0':'')+'</span>'+
+            '<button class="del" data-del-placement="'+p.id+'">\u2715</button></div>';
+        }).join('')+'</div>';
+        const sel = state.marker.selectedId ? markerPlacementById(state.marker.selectedId) : null;
+        if(sel){
+          html += '<div class="divider"></div><h2>Selected piece</h2>'+
+            '<div class="field"><label>Rotation (\u00b0)</label><input type="number" step="1" id="placementRot" value="'+sel.rot+'"></div>'+
+            '<div class="btn-row"><button class="btn" id="rotL90" style="width:auto;flex:1">\u21ba 90\u00b0</button><button class="btn" id="rotR90" style="width:auto;flex:1">\u21bb 90\u00b0</button></div>'+
+            '<div class="check-row"><input type="checkbox" id="placementMirror" '+(sel.mirror?'checked':'')+'><label for="placementMirror" style="margin:0">Mirror (flip)</label></div>'+
+            '<div class="btn-row"><button class="btn" id="duplicatePlacement" style="width:auto;flex:1">Duplicate</button><button class="btn danger" id="deletePlacementBtn" style="width:auto;flex:1">Delete</button></div>';
+        }
+      }
+      html += '<div class="panel-sticky-footer"><div class="divider" style="margin-top:0"></div><h2>Plot</h2>'+
+        '<button class="btn primary" id="exportMarkerPdfBtn">Export Marker PDF</button>'+
+        '<button class="btn" id="exportMarkerHpglBtn">Export Cut Path (.plt / HPGL)</button>'+
+        '<button class="btn danger" id="resetMarkerBtn" style="margin-top:4px">Clear marker layout</button></div>';
+    }
+
+    else if(state.tool==='delete'){
+      html += panelH2('Delete', 'Click a vertex on the canvas to remove just that point, or click a piece\\\'s body/line to delete the whole piece.')+
+        '<div class="divider"></div>'+shapeListHTML();
+    }
+
+    const activeTool = TOOL_BY_ID[ribbonActiveToolId()] || TOOL_BY_ID[state.tool];
+    const badge = activeTool ? activeTool.label : (state.tool || '');
+    panel.innerHTML = '<div class="panel-properties-head"><span class="panel-properties-label">Properties</span><span class="panel-properties-tool">'+badge+'</span></div><div class="panel-properties-body">'+html+'</div>';
+    bindPanelEvents();
+  }
+
+  function bindPanelEvents(){
+    const panel = document.getElementById('panelBody');
+    if(!panel) return;
+    if(!panel.dataset.mirrorPanelWire){
+      panel.dataset.mirrorPanelWire = '1';
+      panel.addEventListener('click', (e)=>{
+        if(e.target.closest('#finishMirrorAxis')){ e.preventDefault(); runFinishMirrorAxis(); return; }
+        if(e.target.closest('#editMirrorAxis')){ e.preventDefault(); runEditMirrorAxis(); }
+      });
+    }
+    if(!panel.dataset.alignPanelWire){
+      panel.dataset.alignPanelWire = '1';
+      panel.addEventListener('click', (e)=>{
+        const preset = e.target.closest('[data-align-preset]');
+        if(preset){
+          e.preventDefault();
+          const deg = parseFloat(preset.getAttribute('data-align-preset'))||0;
+          state.alignSel.targetDeg = deg;
+          const inp = document.getElementById('alignTargetDeg');
+          if(inp) inp.value = String(deg);
+          render();
+          return;
+        }
+        if(e.target.closest('#doAlign')){
+          e.preventDefault();
+          const al = state.alignSel;
+          const shape = shapeById(al.shapeId);
+          const inp = document.getElementById('alignTargetDeg');
+          const target = parseFloat(inp && inp.value ? inp.value : al.targetDeg) || 0;
+          if(!shape) return;
+          al.targetDeg = target;
+          let ok = false;
+          if(al.cutlineIndex!=null) ok = applyAlignCutlineToDegrees(shape, al.cutlineIndex, target);
+          else if(al.edgeIndex!=null) ok = applyAlignEdgeToDegrees(shape, al.edgeIndex, target);
+          if(!ok){ const el = document.getElementById('statSel'); if(el) el.textContent = 'Align — already at '+target+'° (or no line selected)'; }
+          else state.selectedShapeId = shape.id;
+          render();
+          return;
+        }
+        if(e.target.closest('#resetAlignEdge')){
+          e.preventDefault();
+          state.alignSel.edgeIndex = null;
+          state.alignSel.cutlineIndex = null;
+          state.selectedEdge = null;
+          render();
+        }
+      });
+    }
+    wirePanelInfoTooltips(panel);
+    panel.querySelectorAll('[data-pick-shape]').forEach(el=>el.addEventListener('click', ()=>{
+      const id = +el.getAttribute('data-pick-shape');
+      if(state.tool==='transform'){
+        state.transformSel.shapeId = id;
+        state.transformSel.pivotIdx = null;
+        state.selectedShapeId = id;
+        state.selectedPointIndex = null;
+        state.selectedEdge = null;
+      } else if(state.tool==='align'){
+        state.alignSel.shapeId = id;
+        state.alignSel.edgeIndex = null;
+        state.alignSel.cutlineIndex = null;
+        state.selectedShapeId = id;
+        state.selectedPointIndex = null;
+        state.selectedEdge = null;
+      } else {
+        applyShapeSelection(id);
+      }
+      render();
+    }));
+    panel.querySelectorAll('[data-del-shape]').forEach(el=>el.addEventListener('click', (e)=>{
+      e.stopPropagation();
+      const id=+el.getAttribute('data-del-shape');
+      state.shapes = state.shapes.filter(s=>s.id!==id);
+      if(state.selectedShapeId===id){ state.selectedShapeId=null; state.selectedPointIndex=null; }
+      render();
+    }));
+
+    panel.querySelectorAll('[data-pick-guide]').forEach(el=>el.addEventListener('click', ()=>{ state.selectedGuideId=+el.getAttribute('data-pick-guide'); render(); }));
+    panel.querySelectorAll('[data-del-guide]').forEach(el=>el.addEventListener('click', (e)=>{
+      e.stopPropagation();
+      const id=+el.getAttribute('data-del-guide');
+      state.guides = state.guides.filter(g=>g.id!==id);
+      if(state.selectedGuideId===id) state.selectedGuideId=null;
+      render();
+    }));
+    const addVGuide = document.getElementById('addVGuide');
+    if(addVGuide) addVGuide.addEventListener('click', ()=>{
+      let pos = view.x+view.w/2;
+      if(state.snapEnabled) pos = snapToGrid1D(pos);
+      const ng = {id:uid(), type:'v', pos};
+      state.guides.push(ng); state.selectedGuideId=ng.id; render();
+    });
+    const addHGuide = document.getElementById('addHGuide');
+    if(addHGuide) addHGuide.addEventListener('click', ()=>{
+      let pos = view.y+view.h/2;
+      if(state.snapEnabled) pos = snapToGrid1D(pos);
+      const ng = {id:uid(), type:'h', pos};
+      state.guides.push(ng); state.selectedGuideId=ng.id; render();
+    });
+    const applyGuidePos = document.getElementById('applyGuidePos');
+    if(applyGuidePos) applyGuidePos.addEventListener('click', ()=>{
+      const gd = state.guides.find(g=>g.id===state.selectedGuideId);
+      if(!gd) return;
+      const v = parseFloat(document.getElementById('guidePos').value)||0;
+      gd.pos += cmToPx(v);
+      render();
+    });
+    const deleteGuide = document.getElementById('deleteGuide');
+    if(deleteGuide) deleteGuide.addEventListener('click', ()=>{
+      state.guides = state.guides.filter(g=>g.id!==state.selectedGuideId);
+      state.selectedGuideId=null; render();
+    });
+    const clearGuideSel = document.getElementById('clearGuideSel');
+    if(clearGuideSel) clearGuideSel.addEventListener('click', ()=>{ state.selectedGuideId=null; render(); });
+
+    const useX=document.getElementById('useX'), useY=document.getElementById('useY');
+    if(useX) useX.addEventListener('change', ()=>{ state.applyForm.useX=useX.checked; render(); });
+    if(useY) useY.addEventListener('change', ()=>{ state.applyForm.useY=useY.checked; render(); });
+    const applyPt = document.getElementById('applyPt');
+    if(applyPt) applyPt.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedShapeId);
+      if(!shape || state.selectedPointIndex===null) return;
+      const p = {...shape.points[state.selectedPointIndex]};
+      if(state.applyForm.useX) p.x += cmToPx(parseFloat(document.getElementById('ptX').value)||0);
+      if(state.applyForm.useY) p.y += cmToPx(parseFloat(document.getElementById('ptY').value)||0);
+      shape.points[state.selectedPointIndex] = p;
+      render();
+    });
+    const deleteMulti = document.getElementById('deleteMulti');
+    if(deleteMulti) deleteMulti.addEventListener('click', ()=>{
+      state.shapes = state.shapes.filter(s=>!state.multiSelect.includes(s.id));
+      state.multiSelect=[]; render();
+    });
+    const clearMulti = document.getElementById('clearMulti');
+    if(clearMulti) clearMulti.addEventListener('click', ()=>{ state.multiSelect=[]; render(); });
+    const deleteSelectedCutline = document.getElementById('deleteSelectedCutline');
+    if(deleteSelectedCutline) deleteSelectedCutline.addEventListener('click', ()=>{
+      const s = shapeById(state.selectedCutline.shapeId);
+      if(s) s.internalLines.splice(state.selectedCutline.li,1);
+      state.selectedCutline = null;
+      render();
+    });
+    const clearCutlineSel = document.getElementById('clearCutlineSel');
+    if(clearCutlineSel) clearCutlineSel.addEventListener('click', ()=>{ state.selectedCutline=null; render(); });
+    panel.querySelectorAll('[data-cutseg-toggle]').forEach(el=>el.addEventListener('click', ()=>{
+      const s = shapeById(state.selectedCutline.shapeId);
+      const cline = s.internalLines[state.selectedCutline.li];
+      const si = +el.getAttribute('data-cutseg-toggle');
+      if(!cline.segCurve) cline.segCurve = new Array(cline.points.length-1).fill(false);
+      if(!cline.segControl) cline.segControl = cline.segCurve.map(()=>null);
+      const nowCurved = !cline.segCurve[si];
+      cline.segCurve[si] = nowCurved;
+      if(nowCurved && !cline.segControl[si]){
+        cline.segControl[si] = straightCubicControls(cline.points[si], cline.points[si+1]);
+      }
+      render();
+    }));
+    const toFront=document.getElementById('toFront'), toBack=document.getElementById('toBack');
+    if(toFront) toFront.addEventListener('click', ()=>{
+      const i = state.shapes.findIndex(s=>s.id===state.selectedShapeId);
+      if(i>-1){ const [s]=state.shapes.splice(i,1); state.shapes.push(s); render(); }
+    });
+    if(toBack) toBack.addEventListener('click', ()=>{
+      const i = state.shapes.findIndex(s=>s.id===state.selectedShapeId);
+      if(i>-1){ const [s]=state.shapes.splice(i,1); state.shapes.unshift(s); render(); }
+    });
+    const pieceLabel = document.getElementById('pieceLabel');
+    if(pieceLabel) pieceLabel.addEventListener('change', ()=>{
+      const shape = shapeById(state.selectedShapeId);
+      if(shape) shape.label = pieceLabel.value || shape.label;
+      render();
+    });
+    function applyInspectorTransform(){
+      const shape = shapeById(state.selectedShapeId);
+      if(!shape || !shape.closed) return;
+      const bb = getBBox(shape.points);
+      const nx = cmToPx(parseFloat(document.getElementById('inspX')?.value)||0);
+      const ny = cmToPx(parseFloat(document.getElementById('inspY')?.value)||0);
+      const nw = cmToPx(parseFloat(document.getElementById('inspW')?.value)||0);
+      const nh = cmToPx(parseFloat(document.getElementById('inspH')?.value)||0);
+      translateShape(shape, nx - bb.x, ny - bb.y);
+      scaleShapeToBBox(shape, {x:nx, y:ny, w:nw, h:nh}, state.inspector.anchor, state.inspector.maintainAspect);
+      render();
+    }
+    function applyInspectorAppearance(){
+      const shape = shapeById(state.selectedShapeId);
+      if(!shape) return;
+      const stroke = document.getElementById('inspStroke');
+      const fill = document.getElementById('inspFill');
+      const lineType = document.getElementById('inspLineType');
+      const lineW = document.getElementById('inspLineWidth');
+      const op = document.getElementById('inspOpacity');
+      if(stroke) shape.color = stroke.value;
+      if(fill) shape.fillColor = fill.value;
+      if(lineType) shape.lineDash = lineType.value;
+      if(lineW) shape.strokeWidth = cmToPx(parseFloat(lineW.value)||0.01);
+      if(op) shape.fillOpacity = Math.max(0, Math.min(1, (parseFloat(op.value)||0) / 100));
+      render();
+    }
+    const inspMaintain = document.getElementById('inspMaintain');
+    if(inspMaintain) inspMaintain.addEventListener('change', ()=>{
+      state.inspector.maintainAspect = inspMaintain.checked;
+    });
+    panel.querySelectorAll('.anchor-btn[data-anchor]').forEach(btn=>{
+      btn.addEventListener('click', ()=>{
+        state.inspector.anchor = btn.getAttribute('data-anchor');
+        panel.querySelectorAll('.anchor-btn').forEach(b=>b.classList.toggle('active', b===btn));
+      });
+    });
+    ['inspX','inspY','inspW','inspH'].forEach(id=>{
+      const el = document.getElementById(id);
+      if(el) el.addEventListener('change', applyInspectorTransform);
+    });
+    ['inspStroke','inspFill','inspLineType','inspLineWidth'].forEach(id=>{
+      const el = document.getElementById(id);
+      if(el) el.addEventListener('change', applyInspectorAppearance);
+    });
+    const inspOpacity = document.getElementById('inspOpacity');
+    if(inspOpacity){
+      inspOpacity.addEventListener('input', ()=>{
+        const v = document.querySelector('.insp-opacity-val');
+        if(v) v.textContent = inspOpacity.value + '%';
+        applyInspectorAppearance();
+      });
+    }
+    const duplicatePiece = document.getElementById('duplicatePiece');
+    if(duplicatePiece) duplicatePiece.addEventListener('click', ()=> duplicateSelectedShape());
+    const flipH=document.getElementById('flipH'), flipV=document.getElementById('flipV');
+    if(flipH) flipH.addEventListener('click', ()=>{ flipShapeAxis(shapeById(state.selectedShapeId),'h'); render(); });
+    if(flipV) flipV.addEventListener('click', ()=>{ flipShapeAxis(shapeById(state.selectedShapeId),'v'); render(); });
+    const dirNext=document.getElementById('dirNext'), dirPrev=document.getElementById('dirPrev');
+    if(dirNext) dirNext.addEventListener('click', ()=>{ state.insertForm.dirRef='next'; render(); });
+    if(dirPrev) dirPrev.addEventListener('click', ()=>{ state.insertForm.dirRef='prev'; render(); });
+    const insPt = document.getElementById('insPt');
+    if(insPt) insPt.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedShapeId);
+      if(!shape || state.selectedPointIndex===null) return;
+      const dcm = Math.max(0, parseFloat(document.getElementById('insDist').value)||0);
+      state.insertForm.distance = dcm;
+      const baseIdx = state.selectedPointIndex;
+      const distPx = cmToPx(dcm);
+      const dir = state.insertForm.dirRef||'next';
+      const ins = insertPointAlongBoundaryFromVertex(shape, baseIdx, distPx, dir);
+      const n = shape.points.length;
+      const prevEdge = shape.closed ? (baseIdx-1+n)%n : Math.max(0, baseIdx-1);
+      if(dir==='next' && ins.edgeIdx===baseIdx) state.selectedPointIndex = baseIdx;
+      else if(dir==='prev' && ins.edgeIdx===prevEdge) state.selectedPointIndex = baseIdx + 1;
+      else state.selectedPointIndex = ins.newPointIndex;
+      render();
+    });
+    const delPt = document.getElementById('delPt');
+    if(delPt) delPt.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedShapeId);
+      if(!shape || state.selectedPointIndex===null) return;
+      deletePointAt(shape, state.selectedPointIndex);
+      render();
+    });
+    const toggleCurve = document.getElementById('toggleCurve');
+    if(toggleCurve) toggleCurve.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedEdge.shapeId);
+      toggleShapeEdgeCurve(shape, state.selectedEdge.index);
+      render();
+    });
+
+    const applyHandles = document.getElementById('applyHandles');
+    if(applyHandles) applyHandles.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedEdge.shapeId); const i = state.selectedEdge.index;
+      const h1x=cmToPx(parseFloat(document.getElementById('h1x').value)||0), h1y=cmToPx(parseFloat(document.getElementById('h1y').value)||0);
+      const h2x=cmToPx(parseFloat(document.getElementById('h2x').value)||0), h2y=cmToPx(parseFloat(document.getElementById('h2y').value)||0);
+      shape.segControl[i] = [{x:h1x,y:h1y},{x:h2x,y:h2y}];
+      render();
+    });
+    const applyHandleAngles = document.getElementById('applyHandleAngles');
+    if(applyHandleAngles) applyHandleAngles.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedEdge.shapeId);
+      if(!shape || !state.selectedEdge) return;
+      const i = state.selectedEdge.index;
+      const h1a = document.getElementById('h1angle');
+      const h2a = document.getElementById('h2angle');
+      if(h1a) applyCurveHandleRelativeUiAngle(shape, i, 0, parseFloat(h1a.value) || 0);
+      if(h2a) applyCurveHandleRelativeUiAngle(shape, i, 1, parseFloat(h2a.value) || 0);
+      render();
+    });
+    ['h1angle','h2angle'].forEach((id, idx)=>{
+      const el = document.getElementById(id);
+      if(!el) return;
+      el.addEventListener('change', ()=>{
+        if(!state.selectedEdge) return;
+        const shape = shapeById(state.selectedEdge.shapeId);
+        if(!shape) return;
+        applyCurveHandleRelativeUiAngle(shape, state.selectedEdge.index, idx, parseFloat(el.value) || 0);
+        render();
+      });
+    });
+    document.querySelectorAll('[data-handle-angle]').forEach(btn=>{
+      btn.addEventListener('click', ()=>{
+        if(!state.selectedEdge) return;
+        const angleDeg = Number(btn.getAttribute('data-handle-angle'));
+        const which = btn.getAttribute('data-handle-which') || 'both';
+        const shape = shapeById(state.selectedEdge.shapeId);
+        if(!shape) return;
+        const i = state.selectedEdge.index;
+        if(which === 'both') applyBothCurveHandleRelativeAngles(shape, i, angleDeg);
+        else applyCurveHandleRelativeAngle(shape, i, +which, curveHandleRelativeAngleFromButton(angleDeg));
+        render();
+      });
+    });
+    const resetHandles = document.getElementById('resetHandles');
+    if(resetHandles) resetHandles.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedEdge.shapeId); const i = state.selectedEdge.index;
+      const [ea,eb] = edgeEndpoints(shape,i);
+      shape.segControl[i] = straightCubicControls(ea,eb);
+      render();
+    });
+
+    const pieceFabric=document.getElementById('pieceFabric'), pieceCutQty=document.getElementById('pieceCutQty'), piecePly=document.getElementById('piecePly');
+    if(pieceFabric) pieceFabric.addEventListener('change', ()=>{ shapeById(state.selectedShapeId).pieceInfo.fabric = pieceFabric.value; render(); });
+    if(pieceCutQty) pieceCutQty.addEventListener('change', ()=>{ shapeById(state.selectedShapeId).pieceInfo.cutQty = Math.max(1, parseInt(pieceCutQty.value)||1); render(); });
+    if(piecePly) piecePly.addEventListener('change', ()=>{ shapeById(state.selectedShapeId).pieceInfo.ply = Math.max(1, parseInt(piecePly.value)||1); render(); });
+    const resetGrainline = document.getElementById('resetGrainline');
+    if(resetGrainline) resetGrainline.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedShapeId);
+      shape.grainline = defaultGrainline(shape.points);
+      render();
+    });
+    const resetGrainlineH = document.getElementById('resetGrainlineH');
+    if(resetGrainlineH) resetGrainlineH.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedShapeId);
+      shape.grainline = defaultGrainlineHorizontal(shape.points);
+      render();
+    });
+
+    panel.querySelectorAll('[data-notch-type]').forEach(btn=>btn.addEventListener('click', ()=>{
+      state.notchForm.type = btn.getAttribute('data-notch-type');
+      render();
+    }));
+    const matchSeamDepth = document.getElementById('matchSeamDepth');
+    if(matchSeamDepth) matchSeamDepth.addEventListener('click', (ev)=>{
+      ev.preventDefault();
+      const s = shapeById(state.selectedEdge.shapeId);
+      const i = state.selectedEdge.index;
+      if(s.edgeSeam[i]){ state.notchForm.depth = pxToCm(s.edgeSeam[i]); render(); }
+    });
+    panel.querySelectorAll('[data-match-notch]').forEach(el=>el.addEventListener('click', (ev)=>{
+      ev.preventDefault();
+      const s = shapeById(state.selectedEdge.shapeId);
+      const i = state.selectedEdge.index;
+      if(!s.edgeSeam[i]) return;
+      s.notches[+el.getAttribute('data-match-notch')].depth = s.edgeSeam[i];
+      render();
+    }));
+    const matchAllNotchDepths = document.getElementById('matchAllNotchDepths');
+    if(matchAllNotchDepths) matchAllNotchDepths.addEventListener('click', ()=>{
+      const s = shapeById(state.selectedEdge.shapeId);
+      const i = state.selectedEdge.index;
+      if(!s.edgeSeam[i]) return;
+      s.notches.forEach(nt=>{ if(nt.edgeIndex===i) nt.depth = s.edgeSeam[i]; });
+      render();
+    });
+    const cancelEditNotch = document.getElementById('cancelEditNotch');
+    if(cancelEditNotch) cancelEditNotch.addEventListener('click', (ev)=>{ ev.preventDefault(); state.editingNotch=null; state.editingNotchGradeSize=null; render(); });
+    panel.querySelectorAll('[data-edit-notch]').forEach(el=>el.addEventListener('click', (ev)=>{
+      ev.preventDefault();
+      const s = shapeById(state.selectedEdge.shapeId);
+      const ni = +el.getAttribute('data-edit-notch');
+      const nt = s.notches[ni];
+      if(!nt) return;
+      state.editingNotch = {shapeId:s.id, index:ni};
+      state.editingNotchGradeSize = state.baseSizeIndex;
+      state.selectedEdge = {shapeId:s.id, index:nt.edgeIndex};
+      state.selectedShapeId = s.id;
+      syncNotchFormForEditTarget(s, nt);
+      render();
+    }));
+    function activeNotchEditRef(){
+      if(!state.editingNotch) return null;
+      const s = shapeById(state.editingNotch.shapeId);
+      if(!s || !s.notches[state.editingNotch.index]) return null;
+      return state.editingNotch;
+    }
+    function commitNotchFromPanel(fromEnd){
+      const distFromChosenEnd = Math.max(0, parseFloat(document.getElementById('notchDist').value)||0);
+      const depth = cmToPx(parseFloat(document.getElementById('notchDepth').value)||0.6);
+      const type = state.notchForm.type||'v';
+      const widthInput = document.getElementById('notchWidth');
+      const widthCm = widthInput ? (parseFloat(widthInput.value)||0.25) : state.notchForm.width;
+      const width = cmToPx(widthCm);
+      state.notchForm = {dist:distFromChosenEnd, depth: pxToCm(depth), width: widthCm, type};
+      const editRef = activeNotchEditRef();
+      if(editRef){
+        const s = shapeById(editRef.shapeId);
+        const nt = s.notches[editRef.index];
+        const i = nt.edgeIndex;
+        const edgeLenCm = pxToCm(edgeArcLengthPx(s,i));
+        const alongCm = fromEnd
+          ? Math.max(0, Math.min(edgeLenCm, edgeLenCm - distFromChosenEnd))
+          : Math.min(edgeLenCm, distFromChosenEnd);
+        const gsi = state.editingNotchGradeSize != null ? state.editingNotchGradeSize : state.baseSizeIndex;
+        applyNotchDistanceForSize(s, nt, gsi, alongCm);
+        nt.depth = depth;
+        nt.width = width;
+        nt.type = type;
+        state.selectedEdge = {shapeId:s.id, index:i};
+        state.selectedShapeId = s.id;
+      } else {
+        if(!state.selectedEdge){ render(); return; }
+        const s = shapeById(state.selectedEdge.shapeId);
+        const i = state.selectedEdge.index;
+        const edgeLenCm = pxToCm(edgeArcLengthPx(s,i));
+        const alongCm = fromEnd
+          ? Math.max(0, Math.min(edgeLenCm, edgeLenCm - distFromChosenEnd))
+          : Math.min(edgeLenCm, distFromChosenEnd);
+        const t = tFromArcLengthPx(s, i, cmToPx(alongCm));
+        s.notches.push({edgeIndex:i, t, depth, width, type, distGrade: emptyNotchDistGrade()});
+      }
+      state.editingNotch = null;
+      state.editingNotchGradeSize = null;
+      render();
+    }
+    const addNotchFromLeft = document.getElementById('addNotchFromLeft');
+    if(addNotchFromLeft) addNotchFromLeft.addEventListener('click', ()=>commitNotchFromPanel(false));
+    const addNotchFromRight = document.getElementById('addNotchFromRight');
+    if(addNotchFromRight) addNotchFromRight.addEventListener('click', ()=>commitNotchFromPanel(true));
+    panel.querySelectorAll('[data-rm-notch]').forEach(el=>el.addEventListener('click', ()=>{
+      const s = shapeById(+el.getAttribute('data-rm-notch-shape'));
+      s.notches.splice(+el.getAttribute('data-rm-notch'),1);
+      state.editingNotch = null;
+      state.editingNotchGradeSize = null; // indices shift after a delete, so drop any in-progress edit
+      render();
+    }));
+
+    const doBlend = document.getElementById('doBlend');
+    if(doBlend) doBlend.addEventListener('click', ()=>{
+      const bsel = state.blendSelection;
+      const s = shapeById(bsel.shapeId);
+      let [i1,i2] = bsel.indices;
+      if(i1>i2){ const t=i1; i1=i2; i2=t; }
+      for(let i=i1;i<i2;i++){
+        const P0 = s.points[i-1] ?? s.points[i];
+        const P1 = s.points[i];
+        const P2 = s.points[i+1];
+        const P3 = s.points[i+2] ?? s.points[i+1];
+        const C1 = {x:P1.x+(P2.x-P0.x)/6, y:P1.y+(P2.y-P0.y)/6};
+        const C2 = {x:P2.x-(P3.x-P1.x)/6, y:P2.y-(P3.y-P1.y)/6};
+        s.segCurve[i] = true;
+        s.segControl[i] = [C1,C2];
+      }
+      state.blendSelection = {shapeId:null, indices:[]};
+      render();
+    });
+    const resetBlend = document.getElementById('resetBlend');
+    if(resetBlend) resetBlend.addEventListener('click', ()=>{ state.blendSelection={shapeId:null,indices:[]}; render(); });
+
+    const distributePointCount = document.getElementById('distributePointCount');
+    if(distributePointCount) distributePointCount.addEventListener('change', ()=>{
+      const v = parseInt(distributePointCount.value, 10);
+      state.distributeSel.pointCount = Number.isFinite(v) && v>=1 ? v : 1;
+      render();
+    });
+    const doDistribute = document.getElementById('doDistribute');
+    if(doDistribute) doDistribute.addEventListener('click', ()=>{
+      const ds = state.distributeSel;
+      const s = shapeById(ds.shapeId);
+      if(!s || ds.indices.length!==2) return;
+      let [i0,i1] = ds.indices;
+      applyDistributePointsAlongLine(s, i0, i1, ds.pointCount);
+      ds.indices = [];
+      render();
+    });
+    const resetDistribute = document.getElementById('resetDistribute');
+    if(resetDistribute) resetDistribute.addEventListener('click', ()=>{
+      const n = state.distributeSel.pointCount;
+      state.distributeSel = {shapeId:null, indices:[], pointCount:n};
+      render();
+    });
+
+    const arrayPinOrigin = document.getElementById('arrayPinOrigin');
+    if(arrayPinOrigin) arrayPinOrigin.addEventListener('change', ()=>{
+      state.arrayForm.pinCanvasOrigin = arrayPinOrigin.checked;
+      render();
+    });
+    const arrayStartX = document.getElementById('arrayStartX');
+    const arrayStartY = document.getElementById('arrayStartY');
+    const arrayGap = document.getElementById('arrayGap');
+    if(arrayStartX) arrayStartX.addEventListener('change', ()=>{ state.arrayForm.startXcm = parseFloat(arrayStartX.value)||0; });
+    if(arrayStartY) arrayStartY.addEventListener('change', ()=>{ state.arrayForm.startYcm = parseFloat(arrayStartY.value)||0; });
+    if(arrayGap) arrayGap.addEventListener('change', ()=>{ state.arrayForm.gapCm = Math.max(0, parseFloat(arrayGap.value)||0); });
+    const arrayRowWidth = document.getElementById('arrayRowWidth');
+    const arrayRowGap = document.getElementById('arrayRowGap');
+    if(arrayRowWidth) arrayRowWidth.addEventListener('change', ()=>{ state.arrayForm.rowWidthCm = Math.max(1, parseFloat(arrayRowWidth.value)||200); });
+    if(arrayRowGap) arrayRowGap.addEventListener('change', ()=>{ state.arrayForm.rowGapCm = Math.max(0, parseFloat(arrayRowGap.value)||0); });
+    const arrayOnlySel = document.getElementById('arrayOnlySel');
+    if(arrayOnlySel) arrayOnlySel.addEventListener('change', ()=>{ state.arrayForm.onlySelection = arrayOnlySel.checked; render(); });
+    const doArray = document.getElementById('doArray');
+    if(doArray) doArray.addEventListener('click', ()=>{
+      assemblePiecesHorizontalArray();
+      const el = document.getElementById('statSel');
+      if(el) el.textContent = 'Array: pieces assembled';
+      render();
+    });
+
+    const rectLen=document.getElementById('rectLen'), rectWid=document.getElementById('rectWid');
+    if(rectLen) rectLen.addEventListener('change', ()=>{ state.rectForm.length=parseFloat(rectLen.value)||1; });
+    if(rectWid) rectWid.addEventListener('change', ()=>{ state.rectForm.width=parseFloat(rectWid.value)||1; });
+
+    const segStraight=document.getElementById('segStraight'), segCurveBtn=document.getElementById('segCurve');
+    if(segStraight) segStraight.addEventListener('click', ()=>{ if(!state.draw) state.draw=freshDrawBuffer(false); state.draw.curveMode=false; render(); });
+    if(segCurveBtn) segCurveBtn.addEventListener('click', ()=>{ if(!state.draw) state.draw=freshDrawBuffer(true); state.draw.curveMode=true; render(); });
+    const undoPt=document.getElementById('undoPt');
+    if(undoPt) undoPt.addEventListener('click', ()=>{ undoLastDrawPoint(); render(); });
+    const polyPinLen=document.getElementById('polyPinLen');
+    const polyLenIn=document.getElementById('polyLenIn');
+    if(polyPinLen && polyLenIn && state.draw){
+      if(!state.draw.poly) state.draw.poly={pinLength:false,pinAngle:false,lengthCm:0,angleDeg:0,angleSnap:'off'};
+      polyPinLen.addEventListener('change', ()=>{
+        state.draw.poly.pinLength = polyPinLen.checked;
+        polyLenIn.disabled = !polyPinLen.checked;
+        render();
+      });
+      polyLenIn.addEventListener('change', ()=>{
+        state.draw.poly.lengthCm = parseFloat(polyLenIn.value)||0;
+        render();
+      });
+    }
+    const polyPinAng=document.getElementById('polyPinAng');
+    const polyAngIn=document.getElementById('polyAngIn');
+    if(polyPinAng && polyAngIn && state.draw){
+      if(!state.draw.poly) state.draw.poly={pinLength:false,pinAngle:false,lengthCm:0,angleDeg:0,angleSnap:'off'};
+      polyPinAng.addEventListener('change', ()=>{
+        state.draw.poly.pinAngle = polyPinAng.checked;
+        polyAngIn.disabled = !polyPinAng.checked;
+        render();
+      });
+      polyAngIn.addEventListener('change', ()=>{
+        state.draw.poly.angleDeg = parseFloat(polyAngIn.value)||0;
+        render();
+      });
+    }
+    panel.querySelectorAll('[data-poly-snap]').forEach(btn=>btn.addEventListener('click', ()=>{
+      if(!state.draw) return;
+      if(!state.draw.poly) state.draw.poly={pinLength:false,pinAngle:false,lengthCm:0,angleDeg:0,angleSnap:'off'};
+      state.draw.poly.angleSnap = btn.getAttribute('data-poly-snap');
+      render();
+    }));
+    const finOpen=document.getElementById('finishOpen'), finClosed=document.getElementById('finishClosed');
+    if(finOpen) finOpen.addEventListener('click', ()=>{ finishDrawAndContinueDrawing(false); render(); });
+    if(finClosed) finClosed.addEventListener('click', ()=>{ finishDrawAndContinueDrawing(true); render(); });
+
+    const resetFold = document.getElementById('resetFold');
+    if(resetFold) resetFold.addEventListener('click', ()=>{ state.foldSelection={shapeId:null,indices:[]}; render(); });
+    const doFold = document.getElementById('doFold');
+    if(doFold) doFold.addEventListener('click', ()=>{
+      const fs = state.foldSelection;
+      const s = shapeById(fs.shapeId);
+      fs.foldError = null;
+      if(!s){ fs.foldError='Piece not found.'; render(); return; }
+      const iE = adjacentEdgeIndex(s, fs.indices[0], fs.indices[1]);
+      if(iE===null){ fs.foldError='Selected points must be adjacent (form a single edge).'; render(); return; }
+      s.foldEdge = iE;
+      s.edgeSeam[iE] = null; // fold edges are continuous fabric — no seam allowance there
+      fs.indices = []; // keep the piece selected so the panel still shows it (and the Unfold option)
+      render();
+    });
+    const doUnfold = document.getElementById('doUnfold');
+    if(doUnfold) doUnfold.addEventListener('click', ()=>{
+      const s = shapeById(state.foldSelection.shapeId);
+      if(s) s.foldEdge = null;
+      render();
+    });
+    const openFoldedPattern = document.getElementById('openFoldedPattern');
+    if(openFoldedPattern) openFoldedPattern.addEventListener('click', ()=>{
+      const s = shapeById(state.foldSelection.shapeId);
+      if(!s || s.foldEdge===null) return;
+      const axisA = s.foldEdge, axisB = (s.foldEdge+1)%s.points.length;
+      const mirror = buildSyntheticMirror(s, axisA, axisB);
+      const merged = buildMergedOpenPattern(s, mirror, axisA, axisB);
+      if(!merged){ alert('Could not determine the fold edge.'); return; }
+      state.shapes = state.shapes.filter(sh=>sh.id!==s.id);
+      state.shapes.push(merged);
+      state.foldSelection = {shapeId:null, indices:[]};
+      state.selectedShapeId = merged.id;
+      render();
+    });
+
+    panel.querySelectorAll('[data-fold-side]').forEach(btn=>btn.addEventListener('click', ()=>{
+      state.foldCrop.side = btn.getAttribute('data-fold-side');
+      render();
+    }));
+    const resetFoldCrop = document.getElementById('resetFoldCrop');
+    if(resetFoldCrop) resetFoldCrop.addEventListener('click', ()=>{ state.foldCrop={shapeId:null,indices:[],side:null}; render(); });
+    const doFoldCrop = document.getElementById('doFoldCrop');
+    if(doFoldCrop) doFoldCrop.addEventListener('click', ()=>{
+      const fc = state.foldCrop;
+      const s = shapeById(fc.shapeId);
+      fc.foldError = null;
+      if(!s || fc.indices.length!==2 || !fc.side){ return; }
+      const [i1,i2] = fc.indices;
+      if(i1===i2){ fc.foldError='Pick two different points.'; render(); return; }
+      const {forward, backward} = foldSets(s, i1, i2);
+      const pathBIdx = fc.side==='forward' ? forward : backward;
+      if(!pathBIdx.length){ fc.foldError='Pick two points that actually split the piece into two sides.'; render(); return; }
+      const n = s.points.length;
+      const A = s.points[i1], B = s.points[i2];
+      const pathBSet = new Set(pathBIdx);
+      const originals = {};
+      pathBIdx.forEach(idx=>{ originals[idx] = {...s.points[idx]}; });
+      pathBIdx.forEach(idx=>{ s.points[idx] = reflectPoint(originals[idx], A, B); });
+      // Every edge whose endpoints straddle the "moving" side always has its OTHER endpoint be one
+      // of the two axis points themselves — because the moving side is always the contiguous run of
+      // points between the two clicked fold points, so its boundary edges connect right back to them.
+      // A point sitting exactly on the fold axis reflects to itself (reflectPoint is a no-op there),
+      // so reflecting the whole edge — both anchors and both curve handles — as one rigid transform
+      // is always the exact, physically-correct fold shape here, never an approximation. That's what
+      // was actually wrong before: this edge was getting a freshly-invented, guessed-at bow instead
+      // of its own true mirror image, and the guess could bow the wrong way and self-intersect.
+      const origControls = {};
+      const sc = segCount(s);
+      for(let i=0;i<sc;i++){
+        const startFolded = pathBSet.has(i), endFolded = pathBSet.has((i+1)%n);
+        if(!startFolded && !endFolded) continue;
+        const [ea,eb] = edgeEndpoints(s,i);
+        const c = s.segControl[i] || (s.segCurve[i] ? defaultControl(ea,eb) : null);
+        if(c){
+          origControls[i] = Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c};
+          s.segControl[i] = Array.isArray(c) ? [reflectPoint(c[0],A,B), reflectPoint(c[1],A,B)] : reflectPoint(c,A,B);
+        }
+      }
+      s.foldInfo = {indices: pathBIdx, originals, origControls, axisA:i1, axisB:i2};
+      fc.indices = []; fc.side = null; fc.foldError = null;
+      render();
+    });
+    const doUnfoldCrop = document.getElementById('doUnfoldCrop');
+    if(doUnfoldCrop) doUnfoldCrop.addEventListener('click', ()=>{
+      const s = shapeWithFoldInfo(state.foldCrop.shapeId);
+      if(!s || !unfoldFoldedShape(s)) return;
+      state.foldCrop = {shapeId:s.id, indices:[], side:null, foldError:null};
+      state.selectedShapeId = s.id;
+      render();
+    });
+
+    const resetSlash = document.getElementById('resetSlash');
+    if(resetSlash) resetSlash.addEventListener('click', ()=>{ state.slash={shapeId:null,indices:[],amount:state.slash.amount}; render(); });
+    const doSlash = document.getElementById('doSlash');
+    if(doSlash) doSlash.addEventListener('click', ()=>{
+      const sl = state.slash;
+      const shape = shapeById(sl.shapeId);
+      const amountCm = parseFloat(document.getElementById('slashAmount').value)||0;
+      sl.amount = amountCm;
+      let [i1,i2] = sl.indices;
+      if(i1===i2 || !shape) return;
+      const n = shape.points.length;
+      const arcA = []; for(let k=i1;;k=(k+1)%n){ arcA.push(shape.points[k]); if(k===i2) break; }
+      const arcBinterior = []; for(let k=(i2+1)%n; k!==i1; k=(k+1)%n){ arcBinterior.push(shape.points[k]); }
+      const A=shape.points[i1], B=shape.points[i2];
+      const dx=B.x-A.x, dy=B.y-A.y, len=Math.hypot(dx,dy)||1;
+      const nx=dy/len, ny=-dx/len;
+      const spreadPx = cmToPx(amountCm);
+      const shift = {x:nx*spreadPx, y:ny*spreadPx};
+      const arcBtranslated = arcBinterior.map(p=>({x:p.x+shift.x,y:p.y+shift.y}));
+      const bTranslated = {x:B.x+shift.x,y:B.y+shift.y};
+      const aTranslated = {x:A.x+shift.x,y:A.y+shift.y};
+      const newPoints = arcA.concat([bTranslated], arcBtranslated, [aTranslated]);
+      const ns = newShape(newPoints, true);
+      ns.label = shape.label; ns.color = shape.color; ns.pieceInfo = {...shape.pieceInfo};
+      state.shapes = state.shapes.filter(s=>s.id!==shape.id);
+      state.shapes.push(ns);
+      state.slash = {shapeId:null, indices:[], amount:amountCm};
+      state.selectedShapeId = ns.id;
+      render();
+    });
+
+    const resetSplit = document.getElementById('resetSplit');
+    if(resetSplit) resetSplit.addEventListener('click', ()=>{ state.split={shapeId:null,startIdx:null,endIdx:null,midPoints:[],curveFlags:[],curveMode:false}; render(); });
+    const splitSegStraight = document.getElementById('splitSegStraight'), splitSegCurve = document.getElementById('splitSegCurve');
+    if(splitSegStraight) splitSegStraight.addEventListener('click', ()=>{ state.split.curveMode=false; render(); });
+    if(splitSegCurve) splitSegCurve.addEventListener('click', ()=>{ state.split.curveMode=true; render(); });
+    const undoSplitPt = document.getElementById('undoSplitPt');
+    if(undoSplitPt) undoSplitPt.addEventListener('click', ()=>{
+      const sp = state.split;
+      if(sp.midPoints.length){ sp.midPoints.pop(); sp.curveFlags.pop(); }
+      render();
+    });
+    const doSplit = document.getElementById('doSplit');
+    if(doSplit) doSplit.addEventListener('click', ()=>{
+      const sp = state.split;
+      const shape = shapeById(sp.shapeId);
+      const i1 = sp.startIdx, i2 = sp.endIdx;
+      if(!shape || i1===null || i2===null || i1===i2) return;
+      const n = shape.points.length;
+      const arcA = []; for(let k=i1;;k=(k+1)%n){ arcA.push(shape.points[k]); if(k===i2) break; }
+      const arcB = []; for(let k=i2;;k=(k+1)%n){ arcB.push(shape.points[k]); if(k===i1) break; }
+      const mid = sp.midPoints;
+      const cf = sp.curveFlags; // length = mid.length+1, one per cut segment
+
+      // carry the ORIGINAL shape's curve data forward for the edges each arc inherits from it —
+      // walking arcA/arcB above visits the same original edges in the same order, so this just
+      // reads shape.segCurve/segControl in step. Only the brand-new cut-line segments (cf) should
+      // start fresh; the inherited edges must keep whatever curve they already had.
+      const cloneControl = c => c==null ? null : (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c});
+      const arcSegData = (startIdx, len)=>{
+        const curves=[], controls=[];
+        let k = startIdx;
+        for(let j=0;j<len;j++){
+          curves.push(!!shape.segCurve[k]);
+          controls.push(cloneControl(shape.segControl[k]));
+          k=(k+1)%n;
+        }
+        return {curves, controls};
+      };
+      const arcAData = arcSegData(i1, arcA.length-1);
+      const arcBData = arcSegData(i2, arcB.length-1);
+
+      const pieceAPoints = arcA.concat(mid.slice().reverse());
+      const pieceA = newShape(pieceAPoints, true);
+      pieceA.segCurve = arcAData.curves.concat(cf.slice().reverse());
+      pieceA.segControl = arcAData.controls.concat(cf.slice().reverse().map(()=>null));
+
+      const pieceBPoints = arcB.concat(mid);
+      const pieceB = newShape(pieceBPoints, true);
+      pieceB.segCurve = arcBData.curves.concat(cf.slice());
+      pieceB.segControl = arcBData.controls.concat(cf.map(()=>null));
+
+      pieceA.label = shape.label+' A'; pieceB.label = shape.label+' B';
+      pieceA.color = shape.color; pieceB.color = shape.color;
+      state.shapes = state.shapes.filter(s=>s.id!==shape.id);
+      state.shapes.push(pieceA, pieceB);
+      state.split = {shapeId:null, startIdx:null, endIdx:null, midPoints:[], curveFlags:[], curveMode:false};
+      state.selectedShapeId = pieceA.id;
+      render();
+    });
+
+    const applyOffsetEdge = document.getElementById('applyOffsetEdge');
+    if(applyOffsetEdge) applyOffsetEdge.addEventListener('click', ()=>{
+      const se = state.selectedEdge;
+      const of = state.offsetSel;
+      if(!se || se.shapeId !== of.shapeId) return;
+      const i = se.index;
+      const cm = parseFloat(document.getElementById('offsetEdgeVal').value);
+      if(!isNaN(cm)) of.edgeAmounts[i] = cmToPx(cm);
+      render();
+    });
+    const removeOffsetEdge = document.getElementById('removeOffsetEdge');
+    if(removeOffsetEdge) removeOffsetEdge.addEventListener('click', ()=>{
+      const se = state.selectedEdge;
+      if(!se) return;
+      delete state.offsetSel.edgeAmounts[se.index];
+      render();
+    });
+    const applyOffsetRange = document.getElementById('applyOffsetRange');
+    if(applyOffsetRange) applyOffsetRange.addEventListener('click', ()=>{
+      const of = state.offsetSel;
+      const s = shapeById(of.shapeId);
+      const cm = parseFloat(document.getElementById('offsetRangeVal').value);
+      if(s && !isNaN(cm)){
+        const edges = seamRangeEdgeIndices(s, of.rangeIndices[0], of.rangeIndices[1]);
+        edges.forEach(i=> of.edgeAmounts[i] = cmToPx(cm));
+      }
+      of.rangeIndices = [];
+      render();
+    });
+    const resetOffsetRange = document.getElementById('resetOffsetRange');
+    if(resetOffsetRange) resetOffsetRange.addEventListener('click', ()=>{ state.offsetSel.rangeIndices=[]; render(); });
+    const clearOffsetAmounts = document.getElementById('clearOffsetAmounts');
+    if(clearOffsetAmounts) clearOffsetAmounts.addEventListener('click', ()=>{ state.offsetSel.edgeAmounts={}; render(); });
+    const doOffset = document.getElementById('doOffset');
+    if(doOffset) doOffset.addEventListener('click', ()=>{
+      const of = state.offsetSel;
+      const shape = shapeById(of.shapeId);
+      if(!shape) return;
+      const sc = segCount(shape);
+      const edgeAmounts = []; for(let i=0;i<sc;i++) edgeAmounts.push(of.edgeAmounts[i]||0);
+      const built = buildOffsetShapePreserveTopology(shape, edgeAmounts);
+      if(built.points.length < 2){
+        alert('Offset did not produce a valid outline — set at least one edge amount and try again.');
+        return;
+      }
+      const ns = newShape(built.points, shape.closed);
+      ns.segCurve = built.segCurve.slice(0, segCount(ns));
+      ns.segControl = built.segControl.slice(0, segCount(ns));
+      while(ns.segCurve.length < segCount(ns)) ns.segCurve.push(false);
+      while(ns.segControl.length < segCount(ns)) ns.segControl.push(null);
+      ns.cornerStyles = built.cornerStyles;
+      if(shape.grainline){
+        const c = centroid(shape.points);
+        const c2 = centroid(built.points);
+        const dx = c2.x - c.x, dy = c2.y - c.y;
+        ns.grainline = {a:{x:shape.grainline.a.x+dx, y:shape.grainline.a.y+dy}, b:{x:shape.grainline.b.x+dx, y:shape.grainline.b.y+dy}};
+      }
+      ns.label = shape.label+' (offset)';
+      ns.color = shape.color;
+      ns.independentSelect = true;
+      state.shapes.push(ns);
+      state.selectedShapeId = ns.id;
+      state.selectedPointIndex = null;
+      state.selectedEdge = null;
+      state.multiSelect = [];
+      state.tool = 'select';
+      state.ribbonToolId = 'select';
+      rightPanelTab = 'properties';
+      render();
+    });
+
+    const resetPivot = document.getElementById('resetPivot');
+    if(resetPivot) resetPivot.addEventListener('click', ()=>{ state.transformSel.pivotIdx=null; render(); });
+    const transAngle = document.getElementById('transAngle');
+    const transScale = document.getElementById('transScale');
+    if(transAngle) transAngle.addEventListener('change', ()=>{ state.transformSel.angle = parseFloat(transAngle.value)||0; });
+    if(transScale) transScale.addEventListener('change', ()=>{ state.transformSel.scale = parseFloat(transScale.value)||100; });
+    const doTransform = document.getElementById('doTransform');
+    if(doTransform) doTransform.addEventListener('click', ()=>{
+      const tr = state.transformSel;
+      const shape = shapeById(tr.shapeId);
+      if(!shape) return;
+      const angleDeg = parseFloat(transAngle?.value ?? tr.angle) || 0;
+      const scalePct = parseFloat(transScale?.value ?? tr.scale) || 100;
+      tr.angle = angleDeg;
+      tr.scale = scalePct;
+      const pivot = transformPivotForShape(shape, tr.pivotIdx);
+      applyRotateScaleToShape(shape, pivot, angleDeg, scalePct);
+      state.selectedShapeId = shape.id;
+      state.selectedPointIndex = null;
+      render();
+    });
+
+    const alignTargetDeg = document.getElementById('alignTargetDeg');
+    if(alignTargetDeg) alignTargetDeg.addEventListener('change', ()=>{
+      state.alignSel.targetDeg = parseFloat(alignTargetDeg.value)||0;
+    });
+
+    const filletRadius = document.getElementById('filletRadius');
+    if(filletRadius) filletRadius.addEventListener('change', ()=>{ state.filletSel.radius = parseFloat(filletRadius.value)||1; });
+    const doFillet = document.getElementById('doFillet');
+    if(doFillet) doFillet.addEventListener('click', ()=>{
+      const fl = state.filletSel;
+      const shape = shapeById(fl.shapeId);
+      if(!shape || fl.pointIdx===null) return;
+      const radiusCm = parseFloat(document.getElementById('filletRadius').value)||1;
+      fl.radius = radiusCm;
+      const ok = filletCorner(shape, fl.pointIdx, radiusCm);
+      if(!ok) alert('Could not fillet this corner (radius too large or invalid point).');
+      state.filletSel = {shapeId: shape.id, pointIdx:null, radius: radiusCm};
+      render();
+    });
+
+    panel.querySelectorAll('[data-dart-mode]').forEach(btn=>btn.addEventListener('click', ()=>{
+      state.dartSel.mode = btn.getAttribute('data-dart-mode');
+      state.dartSel.shapeId=null; state.dartSel.tipIdx=null; state.dartSel.newIdx=null; state.dartSel.edgeIdx=null;
+      render();
+    }));
+    const resetDart = document.getElementById('resetDart');
+    if(resetDart) resetDart.addEventListener('click', ()=>{ state.dartSel={shapeId:state.dartSel.shapeId,tipIdx:null,newIdx:null,mode:'transfer',edgeIdx:null,distVal:2,intakeVal:2,lengthVal:8}; render(); });
+    const resetDartCreate = document.getElementById('resetDartCreate');
+    if(resetDartCreate) resetDartCreate.addEventListener('click', ()=>{ state.dartSel.shapeId=null; state.dartSel.edgeIdx=null; render(); });
+    const addDart = document.getElementById('addDart');
+    if(addDart) addDart.addEventListener('click', ()=>{
+      const dt = state.dartSel;
+      const s = shapeById(dt.shapeId);
+      if(!s || dt.edgeIdx===null) return;
+      const i = dt.edgeIdx;
+      const edgeLenCm = pxToCm(edgeArcLengthPx(s,i));
+      const distCm = Math.max(0, Math.min(edgeLenCm, parseFloat(document.getElementById('dartDist').value)||edgeLenCm/2));
+      const intakeCm = Math.max(0.1, parseFloat(document.getElementById('dartIntake').value)||2);
+      const lengthCm = Math.max(0.1, parseFloat(document.getElementById('dartLength').value)||8);
+      dt.distVal=distCm; dt.intakeVal=intakeCm; dt.lengthVal=lengthCm;
+
+      const distPx = cmToPx(distCm), halfIntakePx = cmToPx(intakeCm)/2, lengthPx = cmToPx(lengthCm);
+      const edgePx = edgeArcLengthPx(s,i);
+      const tA = tFromArcLengthPx(s, i, Math.max(0, distPx-halfIntakePx));
+      const tB = tFromArcLengthPx(s, i, Math.min(edgePx, distPx+halfIntakePx));
+      const tCenter = tFromArcLengthPx(s, i, distPx);
+      if(tA<=0 || tB>=1 || tA>=tB){
+        alert('The dart doesn\u2019t fit on this edge at that position/width \u2014 try a smaller intake or move it away from the edge\u2019s corners.');
+        return;
+      }
+      const legA = edgePointAndNormal(s,i,tA).point;
+      const legB = edgePointAndNormal(s,i,tB).point;
+      const centerData = edgePointAndNormal(s,i,tCenter);
+      // dart tip points INTO the piece — the opposite of the edge's outward normal
+      const tip = {x: centerData.point.x - centerData.nx*lengthPx, y: centerData.point.y - centerData.ny*lengthPx};
+      const [origA, origB] = edgeEndpoints(s, i);
+      const wasCurved = !!s.segCurve[i];
+
+      const n = s.points.length;
+      const newPoints=[], newSegCurve=[], newSegControl=[];
+      const cloneControl = c => c==null?null:(Array.isArray(c)?[{...c[0]},{...c[1]}]:{...c});
+      for(let k=0;k<n;k++){
+        newPoints.push(s.points[k]);
+        if(k===i){
+          // splits edge k->k+1 into four: [k->legA], [legA->tip], [tip->legB], [legB->k+1] — the
+          // two dart legs are straight (like any dart); the two outer pieces keep this edge's
+          // original curve or straightness, freshly bowed to their new (shorter) endpoints if curved
+          newSegCurve.push(wasCurved); newSegControl.push(wasCurved ? defaultControl(origA, legA) : null);
+          newPoints.push(legA);
+          newSegCurve.push(false); newSegControl.push(null);
+          newPoints.push(tip);
+          newSegCurve.push(false); newSegControl.push(null);
+          newPoints.push(legB);
+          newSegCurve.push(wasCurved); newSegControl.push(wasCurved ? defaultControl(legB, origB) : null);
+        } else {
+          newSegCurve.push(!!s.segCurve[k]); newSegControl.push(cloneControl(s.segControl[k]));
+        }
+      }
+      const ns = newShape(newPoints, s.closed);
+      ns.segCurve = newSegCurve;
+      ns.segControl = newSegControl;
+      ns.label = s.label; ns.color = s.color; ns.pieceInfo = {...s.pieceInfo};
+      state.shapes = state.shapes.filter(sh=>sh.id!==s.id);
+      state.shapes.push(ns);
+      state.dartSel = {shapeId:null, tipIdx:null, newIdx:null, mode:'create', edgeIdx:null, distVal:2, intakeVal:intakeCm, lengthVal:lengthCm};
+      state.selectedShapeId = ns.id;
+      render();
+    });
+    const doDart = document.getElementById('doDart');
+    if(doDart) doDart.addEventListener('click', ()=>{
+      const dt = state.dartSel;
+      const shape = shapeById(dt.shapeId);
+      if(!shape || dt.tipIdx===null || dt.newIdx===null) return;
+      const n = shape.points.length;
+      const tipIdx = dt.tipIdx;
+      const legAIdx = (tipIdx-1+n)%n, legBIdx = (tipIdx+1)%n;
+      if(dt.newIdx===tipIdx || dt.newIdx===legAIdx || dt.newIdx===legBIdx){
+        alert('Pick a boundary point outside the existing dart to open the new one there.');
+        return;
+      }
+      const pivot = shape.points[tipIdx]; // the dart's apex — the fixed pivot the whole rotation happens around
+      const legA = shape.points[legAIdx], legB = shape.points[legBIdx];
+
+      // True "slash and rotate" dart transfer, same method used on paper: cut from the new dart
+      // point straight to the apex, then swing that flap closed around the apex by the old dart's
+      // own angle. The old dart closes exactly (legA lands on legB) and a new dart with the SAME
+      // angle and leg length opens automatically at the cut — no averaging, no guessing direction.
+      const angA = Math.atan2(legA.y-pivot.y, legA.x-pivot.x);
+      const angB = Math.atan2(legB.y-pivot.y, legB.x-pivot.x);
+      let theta = angB-angA;
+      while(theta<=-Math.PI) theta+=2*Math.PI;
+      while(theta>Math.PI) theta-=2*Math.PI;
+      const cosT=Math.cos(theta), sinT=Math.sin(theta);
+      const rotate = p=>({
+        x: pivot.x + (p.x-pivot.x)*cosT - (p.y-pivot.y)*sinT,
+        y: pivot.y + (p.x-pivot.x)*sinT + (p.y-pivot.y)*cosT
+      });
+
+      // walk the boundary the long way around (through every point except the dart tip), split
+      // into two flaps at the new dart location: B-side stays put, A-side gets rotated
+      const arrayA=[]; for(let k=dt.newIdx;;k=(k+1)%n){ arrayA.push(k); if(k===legAIdx) break; }
+      const arrayB=[]; for(let k=legBIdx;;k=(k+1)%n){ arrayB.push(k); if(k===dt.newIdx) break; }
+      const cloneControl = c => c==null ? null : (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c});
+
+      const newPoints=[], newSegCurve=[], newSegControl=[];
+      // B-side: legB through the new dart point, unrotated, keeping its own real edges (curved or not)
+      arrayB.forEach((k,j)=>{
+        newPoints.push(shape.points[k]);
+        if(j<arrayB.length-1){ newSegCurve.push(!!shape.segCurve[k]); newSegControl.push(cloneControl(shape.segControl[k])); }
+      });
+      // the new dart itself: two straight legs meeting at the same apex, like any dart
+      newPoints.push(pivot);
+      newSegCurve.push(false); newSegControl.push(null); // new-dart-point(fixed) -> apex
+      newSegCurve.push(false); newSegControl.push(null); // apex -> new-dart-point(rotated)
+      // A-side: the new dart point through legA, rotated — legA is dropped since it now lands
+      // exactly on legB, which is already the first point of this list, closing the loop
+      arrayA.forEach((k,j)=>{
+        if(j===arrayA.length-1) return;
+        newPoints.push(rotate(shape.points[k]));
+        newSegCurve.push(!!shape.segCurve[k]);
+        const c = shape.segControl[k];
+        newSegControl.push(c==null?null:(Array.isArray(c)?[rotate(c[0]),rotate(c[1])]:rotate(c)));
+      });
+
+      const ns = newShape(newPoints, shape.closed);
+      ns.segCurve = newSegCurve;
+      ns.segControl = newSegControl;
+      ns.label = shape.label; ns.color = shape.color; ns.pieceInfo = {...shape.pieceInfo};
+      state.shapes = state.shapes.filter(s=>s.id!==shape.id);
+      state.shapes.push(ns);
+      state.dartSel = {shapeId:null, tipIdx:null, newIdx:null};
+      state.selectedShapeId = ns.id;
+      render();
+    });
+
+    const cutlineSegStraight = document.getElementById('cutlineSegStraight'), cutlineSegCurve = document.getElementById('cutlineSegCurve');
+    if(cutlineSegStraight) cutlineSegStraight.addEventListener('click', ()=>{ state.cutline.curveMode=false; render(); });
+    if(cutlineSegCurve) cutlineSegCurve.addEventListener('click', ()=>{ state.cutline.curveMode=true; render(); });
+    const undoCutPt = document.getElementById('undoCutPt');
+    if(undoCutPt) undoCutPt.addEventListener('click', ()=>{
+      if(state.cutline.points.length){ state.cutline.points.pop(); if(state.cutline.segCurve.length) state.cutline.segCurve.pop(); }
+      render();
+    });
+    const finishCutline = document.getElementById('finishCutline');
+    if(finishCutline) finishCutline.addEventListener('click', ()=>{
+      const cl = state.cutline;
+      const shape = shapeById(cl.shapeId);
+      if(shape && cl.points.length>=2){
+        dropMergeHalvesAfterBoundaryEdit(shape);
+        shape.internalLines = shape.internalLines || [];
+        shape.internalLines.push({
+          points: cl.points.map(p=>({x:+p.x, y:+p.y, pointGrade: emptyPointGrade()})),
+          segCurve: cl.segCurve.slice(),
+          segControl: cl.segCurve.map(()=>null),
+        });
+      }
+      state.cutline = {shapeId:null, points:[], segCurve:[], curveMode:false};
+      render();
+    });
+    const cancelCutline = document.getElementById('cancelCutline');
+    if(cancelCutline) cancelCutline.addEventListener('click', ()=>{ state.cutline={shapeId:null,points:[],segCurve:[],curveMode:false}; render(); });
+
+    panel.querySelectorAll('[data-rm-cutline]').forEach(el=>el.addEventListener('click', ()=>{
+      const s = shapeById(+el.getAttribute('data-rm-cutline-shape'));
+      s.internalLines.splice(+el.getAttribute('data-rm-cutline'),1);
+      render();
+    }));
+    panel.querySelectorAll('[data-split-cutline]').forEach(el=>el.addEventListener('click', ()=>{
+      const shape = shapeById(+el.getAttribute('data-split-cutline-shape'));
+      const li = +el.getAttribute('data-split-cutline');
+      const line = shape.internalLines[li];
+      const m = matchLineToBoundary(shape, line);
+      if(!m){ alert('This line\'s ends are not close enough to the piece boundary to split along it.'); return; }
+      const {startIdx:i1, endIdx:i2} = m;
+      const n = shape.points.length;
+      const arcA = []; for(let k=i1;;k=(k+1)%n){ arcA.push(shape.points[k]); if(k===i2) break; }
+      const arcB = []; for(let k=i2;;k=(k+1)%n){ arcB.push(shape.points[k]); if(k===i1) break; }
+      const mid = line.points.slice(1, -1); // interior points of the cut line, excluding the matched boundary ends
+      const cf = line.segCurve || new Array(Math.max(0,line.points.length-1)).fill(false); // one flag per segment along the cut line
+
+      const pieceA = newShape(arcA.concat(mid.slice().reverse()), true);
+      pieceA.segCurve = new Array(arcA.length-1).fill(false).concat(cf.slice().reverse());
+      pieceA.segControl = pieceA.segCurve.map(()=>null);
+
+      const pieceB = newShape(arcB.concat(mid), true);
+      pieceB.segCurve = new Array(arcB.length-1).fill(false).concat(cf.slice());
+      pieceB.segControl = pieceB.segCurve.map(()=>null);
+
+      pieceA.label = shape.label+' A'; pieceB.label = shape.label+' B';
+      pieceA.color = shape.color; pieceB.color = shape.color;
+      state.shapes = state.shapes.filter(s=>s.id!==shape.id);
+      state.shapes.push(pieceA, pieceB);
+      state.selectedShapeId = pieceA.id;
+      render();
+    }));
+
+    const applySeam=document.getElementById('applySeam');
+    if(applySeam) applySeam.addEventListener('click', ()=>{
+      const s = shapeById(state.selectedEdge.shapeId); const i = state.selectedEdge.index;
+      s.edgeSeam[i] = cmToPx(parseFloat(document.getElementById('seamVal').value)||0);
+      render();
+    });
+    const removeSeam=document.getElementById('removeSeam');
+    if(removeSeam) removeSeam.addEventListener('click', ()=>{
+      const s = shapeById(state.selectedEdge.shapeId); const i = state.selectedEdge.index;
+      s.edgeSeam[i] = null; render();
+    });
+    const applySeamAll=document.getElementById('applySeamAll');
+    if(applySeamAll) applySeamAll.addEventListener('click', ()=>{
+      const s = shapeById(state.selectedEdge.shapeId);
+      const val = cmToPx(parseFloat(document.getElementById('seamVal').value)||0);
+      s.edgeSeam = s.edgeSeam.map(()=>val); render();
+    });
+    const applySeamRange = document.getElementById('applySeamRange');
+    if(applySeamRange) applySeamRange.addEventListener('click', ()=>{
+      const sr = state.seamRange;
+      const s = shapeById(sr.shapeId);
+      if(!s || sr.indices.length!==2) return;
+      const val = cmToPx(parseFloat(document.getElementById('seamRangeVal').value)||0);
+      seamRangeEdgeIndices(s, sr.indices[0], sr.indices[1]).forEach(i=>{ s.edgeSeam[i]=val; });
+      state.seamRange = {shapeId:null, indices:[]};
+      render();
+    });
+    const resetSeamRange = document.getElementById('resetSeamRange');
+    if(resetSeamRange) resetSeamRange.addEventListener('click', ()=>{ state.seamRange={shapeId:null,indices:[]}; render(); });
+    function setCornerStyle(val){
+      const s = shapeById(state.selectedCorner.shapeId);
+      if(!s.cornerStyles) s.cornerStyles = s.points.map(()=>'miter');
+      s.cornerStyles[state.selectedCorner.pointIndex] = val;
+      render();
+    }
+    const cornerMiter=document.getElementById('cornerMiter'), cornerBevel=document.getElementById('cornerBevel'), cornerRound=document.getElementById('cornerRound');
+    if(cornerMiter) cornerMiter.addEventListener('click', ()=>setCornerStyle('miter'));
+    if(cornerBevel) cornerBevel.addEventListener('click', ()=>setCornerStyle('bevel'));
+    if(cornerRound) cornerRound.addEventListener('click', ()=>setCornerStyle('round'));
+    const cornerPerpPrev=document.getElementById('cornerPerpPrev'), cornerPerpNext=document.getElementById('cornerPerpNext');
+    if(cornerPerpPrev) cornerPerpPrev.addEventListener('click', ()=>setCornerStyle('perp-prev'));
+    if(cornerPerpNext) cornerPerpNext.addEventListener('click', ()=>setCornerStyle('perp-next'));
+    const cornerPerpSym=document.getElementById('cornerPerpSym');
+    if(cornerPerpSym) cornerPerpSym.addEventListener('click', ()=>setCornerStyle('perp-sym'));
+    const cornerClip=document.getElementById('cornerClip');
+    if(cornerClip) cornerClip.addEventListener('click', ()=>setCornerStyle('clip'));
+    const cornerNotch=document.getElementById('cornerNotch');
+    if(cornerNotch) cornerNotch.addEventListener('click', ()=>setCornerStyle('notch'));
+    const cornerSquare=document.getElementById('cornerSquare');
+    if(cornerSquare) cornerSquare.addEventListener('click', ()=>setCornerStyle('square'));
+    const cornerFlag=document.getElementById('cornerFlag');
+    if(cornerFlag) cornerFlag.addEventListener('click', ()=>setCornerStyle('flag'));
+    const applyCornerAll = document.getElementById('applyCornerAll');
+    if(applyCornerAll) applyCornerAll.addEventListener('click', ()=>{
+      const s = shapeById(state.selectedCorner.shapeId);
+      const cur = (s.cornerStyles && s.cornerStyles[state.selectedCorner.pointIndex]) || 'round';
+      s.cornerStyles = s.cornerStyles.map(()=>cur);
+      render();
+    });
+
+    panel.querySelectorAll('[data-pg-dx]').forEach(el=>bindPointGradeStepInput(el, 'dx'));
+    panel.querySelectorAll('[data-pg-dy]').forEach(el=>bindPointGradeStepInput(el, 'dy'));
+    panel.querySelectorAll('[data-ng-dist]').forEach(el=>{
+      const apply = ()=>{
+        const target = notchGradeEditTarget();
+        if(!target) return false;
+        const nt = target.shape.notches[target.ni];
+        if(!nt) return false;
+        ensureNotchDistGrades(nt);
+        const si = +el.getAttribute('data-ng-dist');
+        if(si===state.baseSizeIndex) return false;
+        nt.distGrade[si].dd = cmToPx(parseFloat(el.value)||0);
+        return true;
+      };
+      el.addEventListener('input', ()=>{ if(apply()) renderPreserveFocus({skipHistory:true}); });
+      el.addEventListener('change', ()=>{ if(apply()) renderPreserveFocus(); });
+    });
+    const clearGradeEdgeSel = document.getElementById('clearGradeEdgeSel');
+    if(clearGradeEdgeSel) clearGradeEdgeSel.addEventListener('click', ()=>{ state.selectedEdge = null; render(); });
+    const clearGradeSubSel = document.getElementById('clearGradeSubSel');
+    if(clearGradeSubSel) clearGradeSubSel.addEventListener('click', ()=>{ clearGradeSubSelections(); render(); });
+    const clearGradeMulti = document.getElementById('clearGradeMulti');
+    if(clearGradeMulti) clearGradeMulti.addEventListener('click', ()=>{ clearGradeMultiCorners(); state.selectedPointIndex = null; render(); });
+    panel.querySelectorAll('[data-select-button]').forEach(el=>el.addEventListener('click', ()=>{
+      state.buttonSel.selectedIdx = +el.getAttribute('data-select-button');
+      render();
+    }));
+    const buttonTravel = document.getElementById('buttonTravel');
+    if(buttonTravel) buttonTravel.addEventListener('change', ()=>{
+      state.buttonSel.travelVal = parseFloat(buttonTravel.value)||0;
+      render();
+    });
+    const addButtonAtDistance = document.getElementById('addButtonAtDistance');
+    if(addButtonAtDistance) addButtonAtDistance.addEventListener('click', ()=>{
+      const bs = state.buttonSel;
+      const s = shapeById(bs.shapeId);
+      if(!s || bs.refEdgeIdx===null) return;
+      const result = pointAtBoundaryDistance(s, bs.refEdgeIdx, cmToPx(bs.travelVal));
+      if(!s.buttonPoints) s.buttonPoints = [];
+      s.buttonPoints.push({id:uid(), x:result.point.x, y:result.point.y, label:'Button '+(s.buttonPoints.length+1), pointGrade:emptyPointGrade()});
+      bs.selectedIdx = s.buttonPoints.length-1;
+      bs.refEdgeIdx = null;
+      render();
+    });
+    const cancelButtonTravel = document.getElementById('cancelButtonTravel');
+    if(cancelButtonTravel) cancelButtonTravel.addEventListener('click', ()=>{
+      state.buttonSel.refEdgeIdx = null;
+      render();
+    });
+    panel.querySelectorAll('[data-rm-button]').forEach(el=>el.addEventListener('click', ()=>{
+      const s = shapeById(state.buttonSel.shapeId); if(!s) return;
+      const bi = +el.getAttribute('data-rm-button');
+      s.buttonPoints.splice(bi,1);
+      if(state.buttonSel.selectedIdx===bi) state.buttonSel.selectedIdx = null;
+      else if(state.buttonSel.selectedIdx>bi) state.buttonSel.selectedIdx -= 1;
+      render();
+    }));
+    const buttonLabel = document.getElementById('buttonLabel');
+    if(buttonLabel) buttonLabel.addEventListener('change', ()=>{
+      const s = shapeById(state.buttonSel.shapeId);
+      if(s && state.buttonSel.selectedIdx!==null) s.buttonPoints[state.buttonSel.selectedIdx].label = buttonLabel.value;
+      render();
+    });
+    function bindButtonGradeStepInput(el, axis){
+      el.addEventListener('input', ()=>{
+        const s = shapeById(state.buttonSel.shapeId);
+        if(!s || state.buttonSel.selectedIdx===null) return;
+        const si = +(axis==='dx' ? el.getAttribute('data-bpg-dx') : el.getAttribute('data-bpg-dy'));
+        if(si===state.baseSizeIndex) return;
+        ensureButtonPointGrades(s.buttonPoints[state.buttonSel.selectedIdx]);
+        const arr = s.buttonPoints[state.buttonSel.selectedIdx].pointGrade;
+        if(!arr[si]) arr[si] = {dx:0,dy:0};
+        if(axis==='dx') arr[si].dx = cmToPx(parseFloat(el.value)||0);
+        else arr[si].dy = -cmToPx(parseFloat(el.value)||0);
+        renderPreserveFocus({skipHistory:true});
+      });
+      el.addEventListener('change', ()=>{
+        const s = shapeById(state.buttonSel.shapeId);
+        if(!s || state.buttonSel.selectedIdx===null) return;
+        const si = +(axis==='dx' ? el.getAttribute('data-bpg-dx') : el.getAttribute('data-bpg-dy'));
+        if(si===state.baseSizeIndex) return;
+        ensureButtonPointGrades(s.buttonPoints[state.buttonSel.selectedIdx]);
+        const arr = s.buttonPoints[state.buttonSel.selectedIdx].pointGrade;
+        if(!arr[si]) arr[si] = {dx:0,dy:0};
+        if(axis==='dx') arr[si].dx = cmToPx(parseFloat(el.value)||0);
+        else arr[si].dy = -cmToPx(parseFloat(el.value)||0);
+        renderPreserveFocus();
+      });
+    }
+    panel.querySelectorAll('[data-bpg-dx]').forEach(el=>bindButtonGradeStepInput(el, 'dx'));
+    panel.querySelectorAll('[data-bpg-dy]').forEach(el=>bindButtonGradeStepInput(el, 'dy'));
+    const applyToAllPoints = document.getElementById('applyToAllPoints');
+    if(applyToAllPoints) applyToAllPoints.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedShapeId);
+      const rule = shape.pointGrades[state.selectedPointIndex].map(g=>({...g}));
+      ensureGradePointExcluded(shape);
+      shape.pointGrades = shape.points.map((_,pi)=> isCornerGradeExcluded(shape, pi)
+        ? (shape.pointGrades[pi] || rule).map(g=>({...g}))
+        : rule.map(g=>({...g})));
+      render();
+    });
+    panel.querySelectorAll('[data-grade-exclude-corner]').forEach(el=>{
+      el.addEventListener('change', ()=>{
+        const shape = shapeById(state.selectedShapeId);
+        if(!shape) return;
+        ensureGradePointExcluded(shape);
+        const multi = gradeCornerEditIndices(shape);
+        const pIdx = +el.getAttribute('data-grade-exclude-corner');
+        const targets = multi.length > 1 && multi.includes(pIdx) ? multi : [pIdx];
+        targets.forEach(i=>{
+          shape.pointGradeExcluded[i] = el.checked;
+          if(el.checked && shape.pointGrades[i]){
+            shape.pointGrades[i] = shape.pointGrades[i].map((_,gsi)=>({dx:0,dy:0}));
+          }
+        });
+        render();
+      });
+    });
+    panel.querySelectorAll('[data-grade-exclude-cutline]').forEach(el=>{
+      el.addEventListener('change', ()=>{
+        const shape = shapeById(state.selectedShapeId);
+        if(!shape) return;
+        const li = +el.getAttribute('data-grade-exclude-cutline');
+        const pi = +el.getAttribute('data-grade-exclude-cpt');
+        const line = shape.internalLines && shape.internalLines[li];
+        if(line && line.points[pi]){
+          line.points[pi].gradeExcluded = el.checked;
+          if(el.checked && line.points[pi].pointGrade){
+            line.points[pi].pointGrade = line.points[pi].pointGrade.map(()=>({dx:0,dy:0}));
+          }
+        }
+        render();
+      });
+    });
+    panel.querySelectorAll('[data-grade-exclude-button]').forEach(el=>{
+      el.addEventListener('change', ()=>{
+        const shape = shapeById(state.selectedShapeId);
+        if(!shape) return;
+        const bi = +el.getAttribute('data-grade-exclude-button');
+        if(shape.buttonPoints && shape.buttonPoints[bi]) shape.buttonPoints[bi].gradeExcluded = el.checked;
+        render();
+      });
+    });
+
+    const gradeSelectAll = document.getElementById('gradeSelectAll');
+    if(gradeSelectAll) gradeSelectAll.addEventListener('change', ()=>{
+      state.gradeSelectedSizes = gradeSelectAll.checked ? state.gradeSizes.map((sz,si)=>si) : [];
+      render();
+    });
+    panel.querySelectorAll('[data-pg-sel]').forEach(el=>el.addEventListener('change', ()=>{
+      const si = +el.getAttribute('data-pg-sel');
+      if(el.checked){
+        if(!state.gradeSelectedSizes.includes(si)) state.gradeSelectedSizes.push(si);
+      } else {
+        state.gradeSelectedSizes = state.gradeSelectedSizes.filter(x=>x!==si);
+      }
+      render();
+    }));
+    const gradeCopyXY = document.getElementById('gradeCopyXY');
+    if(gradeCopyXY) gradeCopyXY.addEventListener('click', ()=>{
+      const shape = shapeById(state.selectedShapeId);
+      const ctx = getGradeEditContext(shape);
+      if(!ctx || ctx.pIdx==null) return;
+      const pIdx = ctx.pIdx;
+      const sizesToCopy = state.gradeSelectedSizes.length ? state.gradeSelectedSizes : state.gradeSizes.map((sz,si)=>si);
+      const clip = {};
+      sizesToCopy.forEach(si=>{
+        const g = shape.pointGrades[pIdx][si] || {dx:0,dy:0};
+        clip[si] = {dx:g.dx, dy:g.dy};
+      });
+      state.gradeClipboard = clip;
+      render();
+    });
+    function pasteGrade(useX, useY){
+      const shape = shapeById(state.selectedShapeId);
+      const ctx = getGradeEditContext(shape);
+      if(!state.gradeClipboard || !ctx) return;
+      const multi = ctx.multiCornerIndices;
+      if(multi && multi.length > 1){
+        Object.keys(state.gradeClipboard).forEach(key=>{
+          const si = +key;
+          if(si===state.baseSizeIndex) return;
+          const clip = state.gradeClipboard[si];
+          multi.forEach(pIdx=>{
+            const cur = shape.pointGrades[pIdx][si] || {dx:0,dy:0};
+            shape.pointGrades[pIdx][si] = {
+              dx: useX ? clip.dx : cur.dx,
+              dy: useY ? clip.dy : cur.dy
+            };
+          });
+        });
+        render();
+        return;
+      }
+      const arr = ctx.pointGrade;
+      Object.keys(state.gradeClipboard).forEach(key=>{
+        const si = +key;
+        if(si===state.baseSizeIndex) return;
+        const cur = arr[si] || {dx:0,dy:0};
+        const clip = state.gradeClipboard[si];
+        arr[si] = {
+          dx: useX ? clip.dx : cur.dx,
+          dy: useY ? clip.dy : cur.dy
+        };
+      });
+      render();
+    }
+    const gradePasteX = document.getElementById('gradePasteX');
+    if(gradePasteX) gradePasteX.addEventListener('click', ()=>pasteGrade(true, false));
+    const gradePasteY = document.getElementById('gradePasteY');
+    if(gradePasteY) gradePasteY.addEventListener('click', ()=>pasteGrade(false, true));
+    const gradePasteXY = document.getElementById('gradePasteXY');
+    if(gradePasteXY) gradePasteXY.addEventListener('click', ()=>pasteGrade(true, true));
+    panel.querySelectorAll('[data-base-pick]').forEach(el=>el.addEventListener('change', ()=>{
+      const si = +el.getAttribute('data-base-pick');
+      if(si !== state.baseSizeIndex){
+        state.shapes.forEach(s=>{
+          const shifts = s.points.map((p,pi)=>cumulativeGrade(s.pointGrades[pi], si, state.baseSizeIndex)); // new base's offset from the old base, already in internal px
+          s.points.forEach((p,pi)=>{ p.x += shifts[pi].dx; p.y += shifts[pi].dy; });
+          // curve handles and grainline are anchored to specific points — approximate their shift using
+          // the average of the two points that define them, so they move along with the size swap instead
+          // of staying put and warping the curve / misaligning the grainline
+          const n = s.points.length;
+          s.segControl = s.segControl.map((c,i)=>{
+            if(!c) return c;
+            const shiftFor = (idx)=>{
+              const a=idx, b=(idx+1)%n;
+              return {dx:(shifts[a].dx+shifts[b].dx)/2, dy:(shifts[a].dy+shifts[b].dy)/2};
+            };
+            const sh = shiftFor(i);
+            return Array.isArray(c) ? [{x:c[0].x+sh.dx,y:c[0].y+sh.dy},{x:c[1].x+sh.dx,y:c[1].y+sh.dy}] : {x:c.x+sh.dx,y:c.y+sh.dy};
+          });
+          if(s.grainline && shifts.length){
+            const avg = shifts.reduce((acc,sh)=>({dx:acc.dx+sh.dx,dy:acc.dy+sh.dy}),{dx:0,dy:0});
+            avg.dx/=shifts.length; avg.dy/=shifts.length;
+            s.grainline = {a:{x:s.grainline.a.x+avg.dx,y:s.grainline.a.y+avg.dy}, b:{x:s.grainline.b.x+avg.dx,y:s.grainline.b.y+avg.dy}};
+          }
+          (s.buttonPoints||[]).forEach(bp=>{
+            ensureButtonPointGrades(bp);
+            const g = cumulativeGrade(bp.pointGrade, si, state.baseSizeIndex);
+            bp.x += g.dx; bp.y += g.dy;
+          });
+          (s.internalLines||[]).forEach(l=>{
+            ensureCutlinePointGrades(l);
+            l.points.forEach(p=>{
+              const g = cumulativeGrade(p.pointGrade, si, state.baseSizeIndex);
+              p.x += g.dx; p.y += g.dy;
+            });
+          });
+        });
+        state.baseSizeIndex = si;
+      }
+      render();
+    }));
+    panel.querySelectorAll('[data-size-name]').forEach(el=>el.addEventListener('change', ()=>{ state.gradeSizes[+el.getAttribute('data-size-name')].name = el.value; }));
+    panel.querySelectorAll('[data-size-rm]').forEach(el=>el.addEventListener('click', ()=>{
+      const si = +el.getAttribute('data-size-rm');
+      state.gradeSizes.splice(si,1);
+      state.shapes.forEach(s=>{
+        s.pointGrades.forEach(pg=>pg.splice(si,1));
+        (s.buttonPoints||[]).forEach(bp=>bp.pointGrade.splice(si,1));
+        (s.internalLines||[]).forEach(l=> l.points.forEach(p=>{ if(p.pointGrade) p.pointGrade.splice(si,1); }));
+      });
+      if(state.baseSizeIndex>=state.gradeSizes.length) state.baseSizeIndex = Math.max(0, state.gradeSizes.length-1);
+      else if(si < state.baseSizeIndex) state.baseSizeIndex -= 1;
+      render();
+    }));
+    const addSizeAbove = document.getElementById('addSizeAbove');
+    const addSizeBelow = document.getElementById('addSizeBelow');
+    if(addSizeAbove) addSizeAbove.addEventListener('click', ()=>{
+      insertGradeSizeAt(0);
+      render();
+    });
+    if(addSizeBelow) addSizeBelow.addEventListener('click', ()=>{
+      insertGradeSizeAt(state.gradeSizes.length);
+      render();
+    });
+    const genGrade=document.getElementById('genGrade');
+    if(genGrade) genGrade.addEventListener('click', ()=>{
+      const base = shapeById(state.selectedShapeId); if(!base) return;
+      const mirrorPartner = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===base.id);
+      const bbox = getBBox(base.points);
+      let offsetX = pxToCm(bbox.x+bbox.w) + 8;
+      state.gradeSizes.forEach((sz,si)=>{
+        const gradedPts = gradedPoints(base, si);
+        const s = newShape(gradedPts.map(p=>({...p})), base.closed);
+        s.color = base.color;
+        s.segCurve=[...base.segCurve]; s.segControl=base.segControl.map(()=>null); s.edgeSeam=[...base.edgeSeam];
+        s.pointGradeExcluded = (base.pointGradeExcluded||[]).slice();
+        s.label = sz.name;
+        const sbbox = getBBox(s.points);
+        const dx = cmToPx(offsetX) - sbbox.x, dy = bbox.y - sbbox.y;
+        s.points = s.points.map(p=>({x:p.x+dx,y:p.y+dy}));
+        s.buttonPoints = (base.buttonPoints||[]).map(bp=>{
+          const pos = gradedMarkerPoint(base, bp, bp.pointGrade, si, bp.gradeExcluded);
+          return {id:uid(), x:pos.x+dx, y:pos.y+dy, label:bp.label, pointGrade:bp.pointGrade.map(gg=>({...gg}))};
+        });
+        s.internalLines = (base.internalLines||[]).map(l=>{
+          const gpts = gradedInternalLinePoints(base, l, si);
+          const points = l.points.map((p,pi)=>{
+            const pos = gpts[pi];
+            const pg = p.pointGrade || emptyPointGrade();
+            return {x:pos.x+dx, y:pos.y+dy, pointGrade: pg.map(gg=>({...gg}))};
+          });
+          return {points, segCurve: (l.segCurve||[]).slice(), segControl: (l.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null)};
+        });
+        const gradedPtsForNotch = pts;
+        s.notches = (base.notches||[]).map(nt=>{
+          const geo = resolveGradedNotchGeo(base, gradedPtsForNotch, nt, si);
+          return {
+            edgeIndex: geo ? geo.edgeIndex : nt.edgeIndex,
+            t: geo ? geo.t : nt.t,
+            depth: nt.depth, width: nt.width, type: nt.type||'v',
+            distGrade: (nt.distGrade||emptyNotchDistGrade()).map(g=>({...g}))
+          };
+        });
+        state.shapes.push(s);
+        let rowWidth = pxToCm(sbbox.w);
+
+        // if this piece has a live mirror, generate its graded-and-reflected counterpart alongside it
+        if(mirrorPartner){
+          const axisEnds = mirrorAxisEndpointsFromMeta(base, mirrorPartner.mirrorOf);
+          if(axisEnds){
+            const A = axisEnds[0], B = axisEnds[1];
+            const mirroredPts = gradedPts.map(p=>reflectPoint(p,A,B));
+            const ms = newShape(mirroredPts.map(p=>({...p})), base.closed);
+            ms.color = mirrorPartner.color;
+            ms.segCurve=[...base.segCurve]; ms.segControl=base.segControl.map(()=>null); ms.edgeSeam=[...base.edgeSeam];
+            ms.label = sz.name+' (mirror)';
+            ms.points = ms.points.map(p=>({x:p.x+dx,y:p.y+dy}));
+            ms.buttonPoints = (base.buttonPoints||[]).map(bp=>{
+              const g = cumulativeGrade(bp.pointGrade, si, state.baseSizeIndex);
+              const reflected = reflectPoint({x:bp.x+g.dx, y:bp.y+g.dy}, A, B);
+              return {id:uid(), x:reflected.x+dx, y:reflected.y+dy, label:bp.label, pointGrade:bp.pointGrade.map(gg=>({...gg}))};
+            });
+            ms.notches = (base.notches||[]).map(nt=>{
+              const geo = resolveGradedNotchGeo(base, gradedPts, nt, si);
+              const mEdge = geo ? geo.edgeIndex : nt.edgeIndex;
+              const mT = geo ? geo.t : nt.t;
+              return {
+                edgeIndex:mEdge, t:mT, depth:nt.depth, width:nt.width, type:nt.type||'v',
+                distGrade: (nt.distGrade||emptyNotchDistGrade()).map(g=>({...g}))
+              };
+            });
+            state.shapes.push(ms);
+            const mbbox = getBBox(ms.points);
+            rowWidth = Math.max(rowWidth, pxToCm(mbbox.x+mbbox.w-sbbox.x));
+          }
+        }
+        offsetX += rowWidth + 5;
+      });
+      render();
+    });
+    const nestAll=document.getElementById('nestAll');
+    if(nestAll) nestAll.addEventListener('click', ()=>{ nestShapes(); render(); });
+    const calcYield = document.getElementById('calcYield');
+    if(calcYield) calcYield.addEventListener('click', ()=>{ state.yieldResult = computeYield(); render(); });
+
+    ['p1x','p1y','p2x','p2y'].forEach(id=>{
+      const el=document.getElementById(id);
+      if(!el) return;
+      el.addEventListener('change', ()=>{
+        const p1x=parseFloat(document.getElementById('p1x').value)||0, p1y=parseFloat(document.getElementById('p1y').value)||0;
+        const p2x=parseFloat(document.getElementById('p2x').value)||0, p2y=parseFloat(document.getElementById('p2y').value)||0;
+        state.measurePoints=[{x:cmToPx(p1x),y:cmToPx(p1y)},{x:cmToPx(p2x),y:cmToPx(p2y)}]; render();
+      });
+    });
+    const clearM=document.getElementById('clearMeasure');
+    if(clearM) clearM.addEventListener('click', ()=>{ clearMeasureSession(); render(); });
+    const measureEnabledChk = document.getElementById('measureEnabledChk');
+    if(measureEnabledChk) measureEnabledChk.addEventListener('change', ()=>{
+      state.measureEnabled = measureEnabledChk.checked;
+      if(!state.measureEnabled) state.measurePickArmed = false;
+      render();
+    });
+    const measurePickBtn = document.getElementById('measurePickBtn');
+    if(measurePickBtn) measurePickBtn.addEventListener('click', ()=>{
+      state.measureEnabled = true;
+      state.measurePickArmed = !state.measurePickArmed;
+      if(!toolIsGradeFamily()) selectTool('measure');
+      else { state.tool = 'measure'; rightPanelTab = 'grading'; }
+      render();
+    });
+
+    const doMirrorLinked=document.getElementById('doMirrorLinked');
+    if(doMirrorLinked) doMirrorLinked.addEventListener('click', ()=>{
+      const s = shapeById(state.mirrorTargetId);
+      if(!s){ alert('Select a piece to mirror first.'); return; }
+      const ends = currentMirrorToolAxisEndpoints(s);
+      if(!ends){ alert('Draw a mirror line or pick two corner points on the axis.'); return; }
+      const A = ends[0], B = ends[1];
+      if(state.mirrorAxis.length===2){
+        const [i1,i2] = state.mirrorAxis;
+        if(adjacentEdgeIndex(s, i1, i2)===null){
+          alert('Axis points must be adjacent (one edge) for a linked mirror — draw a line along the fold edge instead.');
+          return;
+        }
+      }
+      const mirrored = newShape(s.points.map(p=>reflectPoint(p,A,B)), s.closed);
+      mirrored.mirrorOf = state.mirrorAxisLine
+        ? {sourceId: s.id, axisLine: {A:{...A}, B:{...B}}}
+        : {sourceId: s.id, axisA: state.mirrorAxis[0], axisB: state.mirrorAxis[1]};
+      mirrored.grainline = null;
+      mirrored.label = s.label+' (mirror)';
+      mirrored.color = s.color;
+      state.shapes.push(mirrored);
+      state.mirrorAxis = [];
+      persistMirrorAxisOnShape(s);
+      finishMirrorAxisOnShape(s);
+      if(mirrored.mirrorOf.axisLine) state.mirrorAxisLine = {A:{...A}, B:{...B}};
+      render();
+    });
+    const doMirrorCopy=document.getElementById('doMirrorCopy');
+    if(doMirrorCopy) doMirrorCopy.addEventListener('click', ()=>{
+      const s = shapeById(state.mirrorTargetId);
+      if(!s) return;
+      const ends = currentMirrorToolAxisEndpoints(s);
+      if(!ends) return;
+      const A = ends[0], B = ends[1];
+      const mirrored = newShape(s.points.map(p=>reflectPoint(p,A,B)), s.closed);
+      mirrored.segCurve = [...s.segCurve]; mirrored.edgeSeam = [...s.edgeSeam];
+      mirrored.segControl = s.segControl.map(c=> c? (Array.isArray(c) ? [reflectPoint(c[0],A,B), reflectPoint(c[1],A,B)] : reflectPoint(c,A,B)) : null);
+      mirrored.grainline = null;
+      mirrored.label = s.label+' (mirrored copy)';
+      mirrored.isMirrorPiece = true;
+      state.shapes.push(mirrored);
+      state.mirrorAxis=[];
+      state.mirrorAxisLine = null;
+      state.selectedShapeId=mirrored.id;
+      render();
+    });
+  // Builds the single merged "full pattern" shape from a source half and its mirror image (real,
+  // linked-mirror shape from the Mirror tool, or a synthetic one-off reflection like the Fold Line
+  // tool uses). Carries seam allowance, curves, corner styles, grading, and notches across from
+  // both halves. Returns the new shape — does not touch state.shapes itself.
+  function buildMergedOpenPattern(source, mirror, axisA, axisB){
+    const n = source.points.length;
+    const iSrc = adjacentEdgeIndex(source, axisA, axisB);
+    if(iSrc===null) return null;
+
+    const aIdx = []; for(let p=0;p<n;p++) aIdx.push((iSrc+1+p)%n);
+    const rotatedA = aIdx.map(i=>source.points[i]);
+    const bIdx = [];
+    let k = iSrc;
+    for(let step=0; step<n-2; step++){ k=(k-1+n)%n; bIdx.push(k); }
+    const contMirror = bIdx.map(i=>mirror.points[i]);
+    const mergedPoints = rotatedA.concat(contMirror);
+    const tags = aIdx.map(idx=>({side:'A', idx})).concat(bIdx.map(idx=>({side:'B', idx})));
+    const total = tags.length;
+
+    const baseA = source.points[axisA], baseB = source.points[axisB];
+    function cloneControl(c, reverse){
+      if(!c) return null;
+      if(Array.isArray(c)) return reverse ? [{...c[1]},{...c[0]}] : [{...c[0]},{...c[1]}];
+      return {...c};
+    }
+    function reflectedGradeSteps(oi){
+      const abs = state.gradeSizes.map((sz,si)=>{
+        if(si===state.baseSizeIndex) return {x:0,y:0};
+        const gp = gradedPoints(source, si);
+        const refl = reflectPoint(gp[oi], gp[axisA], gp[axisB]);
+        const basePos = reflectPoint(source.points[oi], baseA, baseB);
+        return {x: refl.x-basePos.x, y: refl.y-basePos.y};
+      });
+      const steps = state.gradeSizes.map(()=>({dx:0,dy:0}));
+      for(let si=state.baseSizeIndex+1; si<state.gradeSizes.length; si++) steps[si] = {dx: abs[si].x-abs[si-1].x, dy: abs[si].y-abs[si-1].y};
+      for(let si=state.baseSizeIndex-1; si>=0; si--) steps[si] = {dx: abs[si+1].x-abs[si].x, dy: abs[si+1].y-abs[si].y};
+      return steps;
+    }
+
+    const segCurve=[], segControl=[], edgeSeam=[], cornerStyles=[], pointGrades=[], edgeMeta=[];
+    for(let p=0;p<total;p++){
+      const cur = tags[p], nxt = tags[(p+1)%total];
+      cornerStyles.push(source.cornerStyles[cur.idx]);
+      pointGrades.push(cur.side==='A' ? source.pointGrades[cur.idx].map(g=>({...g})) : reflectedGradeSteps(cur.idx));
+      if(nxt.idx===(cur.idx+1)%n){
+        segCurve.push(source.segCurve[cur.idx]);
+        segControl.push(cloneControl(source.segControl[cur.idx], false));
+        edgeSeam.push(source.edgeSeam[cur.idx]);
+        edgeMeta.push({arr:'source', idx:cur.idx});
+      } else {
+        const ei = nxt.idx;
+        segCurve.push(mirror.segCurve[ei]);
+        segControl.push(cloneControl(mirror.segControl[ei], true));
+        edgeSeam.push(mirror.edgeSeam[ei]);
+        edgeMeta.push({arr:'mirror', idx:ei});
+      }
+    }
+
+    const merged = newShape(mergedPoints, true);
+    merged.segCurve = segCurve;
+    merged.segControl = segControl;
+    merged.edgeSeam = edgeSeam;
+    merged.cornerStyles = cornerStyles;
+    merged.pointGrades = pointGrades;
+    merged.pieceInfo = {...source.pieceInfo};
+    merged.label = 'Full pattern '+merged.id;
+    merged.color = source.color;
+
+    merged.notches = [];
+    source.notches.forEach(nt=>{
+      edgeMeta.forEach((em,pos)=>{
+        const dg = (nt.distGrade||emptyNotchDistGrade()).map(g=>({...g}));
+        if(em.arr==='source' && em.idx===nt.edgeIndex) merged.notches.push({edgeIndex:pos, t:nt.t, depth:nt.depth, width:nt.width, type:nt.type, distGrade:dg});
+        else if(em.arr==='mirror' && em.idx===nt.edgeIndex) merged.notches.push({edgeIndex:pos, t:1-nt.t, depth:nt.depth, width:nt.width, type:nt.type, distGrade:dg});
+      });
+    });
+
+    const cloneLine = (l,reflect)=>({
+      points: l.points.map(p=> reflect ? reflectPoint(p,baseA,baseB) : {...p}),
+      segCurve: [...l.segCurve],
+      segControl: l.segControl.map(c=> c ? (reflect ? reflectPoint(c,baseA,baseB) : {...c}) : null)
+    });
+    merged.internalLines = (source.internalLines||[]).map(l=>cloneLine(l,false))
+      .concat((source.internalLines||[]).map(l=>cloneLine(l,true)));
+
+    if(source.grainline) merged.grainline = {a:{...source.grainline.a}, b:{...source.grainline.b}};
+    else if(mirror.grainline) merged.grainline = {a:{...mirror.grainline.a}, b:{...mirror.grainline.b}};
+    else merged.grainline = defaultGrainline(mergedPoints);
+
+    if(source.mirrorAxisFinished && source.mirrorDraftAxis){
+      merged.mirrorAxisFinished = true;
+      merged.mirrorDraftAxis = {A:{...source.mirrorDraftAxis.A}, B:{...source.mirrorDraftAxis.B}};
+      if(source.mirrorAxisCorner) merged.mirrorAxisCorner = source.mirrorAxisCorner.slice();
+    }
+
+    return merged;
+  }
+
+  // A synthetic one-off mirror image of a shape across the line through points[axisA]/[axisB] —
+  // same reflection syncMirroredShapes does for a real linked mirror piece, but built on the fly
+  // and never added to state.shapes, so buildMergedOpenPattern can treat a Fold Line edge exactly
+  // like a real Mirror-tool axis without the user ever having to create a second piece.
+  function buildSyntheticMirror(shape, axisA, axisB){
+    const A = shape.points[axisA], B = shape.points[axisB];
+    return {
+      points: shape.points.map(p=>reflectPoint(p,A,B)),
+      segCurve: [...shape.segCurve],
+      segControl: shape.segControl.map(c=> c ? (Array.isArray(c) ? [reflectPoint(c[0],A,B),reflectPoint(c[1],A,B)] : reflectPoint(c,A,B)) : null),
+      edgeSeam: [...shape.edgeSeam]
+    };
+  }
+    const openFullPattern=document.getElementById('openFullPattern');
+    if(openFullPattern) openFullPattern.addEventListener('click', ()=>{
+      const source = shapeById(state.mirrorTargetId);
+      const mirror = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===source.id);
+      if(!source || !mirror) return;
+      const axisPair = resolveOpenPatternAxisVertices(source, mirror);
+      if(!axisPair){
+        alert('Could not match the mirror axis to a fold edge. Draw the line along the centre/fold edge, or pick two adjacent corner points.');
+        return;
+      }
+      const [axisA, axisB] = axisPair;
+      const merged = buildMergedOpenPattern(source, mirror, axisA, axisB);
+      if(!merged){ alert('Could not determine the shared fold edge.'); return; }
+      state.shapes = state.shapes.filter(sh=>sh.id!==source.id && sh.id!==mirror.id);
+      state.shapes.push(merged);
+      state.mirrorTargetId=null; state.mirrorAxis=[]; state.mirrorAxisLine=null;
+      state.selectedShapeId = merged.id;
+      render();
+    });
+    const finishMirrorAxis=document.getElementById('finishMirrorAxis');
+    if(finishMirrorAxis) finishMirrorAxis.addEventListener('click', (e)=>{ e.preventDefault(); runFinishMirrorAxis(); });
+    const editMirrorAxis=document.getElementById('editMirrorAxis');
+    if(editMirrorAxis) editMirrorAxis.addEventListener('click', (e)=>{ e.preventDefault(); runEditMirrorAxis(); });
+    const resetMirror=document.getElementById('resetMirror');
+    if(resetMirror) resetMirror.addEventListener('click', ()=>{
+      const s = shapeById(state.mirrorTargetId);
+      state.mirrorAxis=[]; state.mirrorAxisLine=null; state.mirrorAxisEditing=true;
+      if(s){ s.mirrorDraftAxis=null; s.mirrorAxisFinished=false; s.mirrorAxisCorner=null; }
+      render();
+    });
+
+    // ---------- marker panel ----------
+    panel.querySelectorAll('[data-add-to-marker]').forEach(el=>el.addEventListener('click', ()=>{
+      addPieceToMarker(+el.getAttribute('data-add-to-marker'), 1); render();
+    }));
+    panel.querySelectorAll('[data-pick-placement]').forEach(el=>el.addEventListener('click', ()=>{
+      state.marker.selectedId = +el.getAttribute('data-pick-placement'); render();
+    }));
+    panel.querySelectorAll('[data-del-placement]').forEach(el=>el.addEventListener('click', (e)=>{
+      e.stopPropagation(); deleteMarkerPlacement(+el.getAttribute('data-del-placement')); render();
+    }));
+    const markerWidth = document.getElementById('markerWidth');
+    if(markerWidth) markerWidth.addEventListener('change', ()=>{
+      const v = parseFloat(markerWidth.value);
+      if(!isNaN(v) && v>0) state.marker.widthCm = displayUnitToCm(v);
+      state.marker.packCursor = {x:0,y:0,rowH:0};
+      if(state.marker.lengthMode==='auto') fitMarkerLength();
+      render();
+    });
+    const markerLength = document.getElementById('markerLength');
+    if(markerLength) markerLength.addEventListener('change', ()=>{
+      const v = parseFloat(markerLength.value);
+      if(!isNaN(v) && v>0) state.marker.lengthCm = displayUnitToCm(v);
+      render();
+    });
+    const markerAutoLength = document.getElementById('markerAutoLength');
+    if(markerAutoLength) markerAutoLength.addEventListener('change', ()=>{
+      state.marker.lengthMode = markerAutoLength.checked ? 'auto' : 'fixed';
+      if(state.marker.lengthMode==='auto') fitMarkerLength();
+      render();
+    });
+    const placementRot = document.getElementById('placementRot');
+    if(placementRot) placementRot.addEventListener('change', ()=>{
+      const p = markerPlacementById(state.marker.selectedId);
+      if(p){ let v = parseFloat(placementRot.value); if(isNaN(v)) v=0; p.rot = ((v%360)+360)%360; if(state.marker.lengthMode==='auto') fitMarkerLength(); }
+      render();
+    });
+    const rotL90 = document.getElementById('rotL90');
+    if(rotL90) rotL90.addEventListener('click', ()=>{
+      const p = markerPlacementById(state.marker.selectedId);
+      if(p){ p.rot = ((p.rot-90)%360+360)%360; if(state.marker.lengthMode==='auto') fitMarkerLength(); }
+      render();
+    });
+    const rotR90 = document.getElementById('rotR90');
+    if(rotR90) rotR90.addEventListener('click', ()=>{
+      const p = markerPlacementById(state.marker.selectedId);
+      if(p){ p.rot = (p.rot+90)%360; if(state.marker.lengthMode==='auto') fitMarkerLength(); }
+      render();
+    });
+    const placementMirror = document.getElementById('placementMirror');
+    if(placementMirror) placementMirror.addEventListener('change', ()=>{
+      const p = markerPlacementById(state.marker.selectedId);
+      if(p) p.mirror = placementMirror.checked;
+      render();
+    });
+    const duplicatePlacement = document.getElementById('duplicatePlacement');
+    if(duplicatePlacement) duplicatePlacement.addEventListener('click', ()=>{ duplicateMarkerPlacement(state.marker.selectedId); render(); });
+    const deletePlacementBtn = document.getElementById('deletePlacementBtn');
+    if(deletePlacementBtn) deletePlacementBtn.addEventListener('click', ()=>{ deleteMarkerPlacement(state.marker.selectedId); render(); });
+    const exportMarkerPdfBtn = document.getElementById('exportMarkerPdfBtn');
+    if(exportMarkerPdfBtn) exportMarkerPdfBtn.addEventListener('click', exportMarkerPdf);
+    const exportMarkerHpglBtn = document.getElementById('exportMarkerHpglBtn');
+    if(exportMarkerHpglBtn) exportMarkerHpglBtn.addEventListener('click', exportMarkerHpgl);
+    const resetMarkerBtn = document.getElementById('resetMarkerBtn');
+    if(resetMarkerBtn) resetMarkerBtn.addEventListener('click', ()=>{
+      if(!confirm('Clear all pieces placed on the marker? This does not delete the pattern pieces themselves.')) return;
+      state.marker.placements = []; state.marker.selectedId=null; state.marker.packCursor={x:0,y:0,rowH:0};
+      render();
+    });
+  }
+
+  function arrayToolTargetShapes(){
+    const af = state.arrayForm;
+    if(af.onlySelection){
+      if(state.multiSelect.length > 1){
+        const set = new Set(state.multiSelect);
+        return state.shapes.filter(s=>set.has(s.id));
+      }
+      if(state.selectedShapeId){
+        const s = shapeById(state.selectedShapeId);
+        return s ? [s] : [];
+      }
+    }
+    return state.shapes.filter(s=>s.points && s.points.length && !s.mirrorOf);
+  }
+
+  /** Place pieces in rows, left to right; wrap to the next row when a row would exceed `rowWidthCm`. */
+  function assemblePiecesHorizontalArray(){
+    const af = state.arrayForm;
+    const list = arrayToolTargetShapes().filter(s=>!s.mirrorOf);
+    if(!list.length) return;
+    const gapPx = cmToPx(Math.max(0, af.gapCm ?? 0));
+    const rowGapPx = cmToPx(Math.max(0, af.rowGapCm ?? 3));
+    const maxRowW = cmToPx(Math.max(1, af.rowWidthCm ?? 200));
+    const sheetMargin = cmToPx(4);
+    let startX, startY;
+    if(af.pinCanvasOrigin){
+      startX = Math.max(0, cmToPx(af.startXcm ?? 0));
+      startY = Math.max(0, cmToPx(af.startYcm ?? 0));
+    } else {
+      const pts = [];
+      list.forEach(s=>s.points.forEach(p=>pts.push(p)));
+      const groupBb = getBBox(pts);
+      startX = groupBb.x < sheetMargin ? sheetMargin : groupBb.x;
+      startY = groupBb.y < sheetMargin ? sheetMargin : groupBb.y;
+    }
+    const rowLeft = startX;
+    let cursorX = startX;
+    let cursorY = startY;
+    let rowH = 0;
+    list.forEach(s=>{
+      if(!s.points.length) return;
+      const bb = getBBox(s.points);
+      const usedW = cursorX - rowLeft;
+      if(usedW > 0.5 && usedW + bb.w > maxRowW + 0.5){
+        cursorX = rowLeft;
+        cursorY += rowH + rowGapPx;
+        rowH = 0;
+      }
+      const dx = cursorX - bb.x;
+      const dy = cursorY - bb.y;
+      translateShape(s, dx, dy);
+      rowH = Math.max(rowH, bb.h);
+      cursorX += bb.w + gapPx;
+    });
+  }
+
+  function nestShapes(){
+    const maxW = cmToPx(140);
+    let cursorX = cmToPx(4), cursorY = cmToPx(4), rowH = 0;
+    state.shapes.forEach((s,i)=>{
+      const bbox = getBBox(s.points);
+      if(cursorX + bbox.w > maxW && cursorX > cmToPx(4)){ cursorX=cmToPx(4); cursorY += rowH + cmToPx(3); rowH=0; }
+      const dx = cursorX - bbox.x, dy = cursorY - bbox.y;
+      s.points = s.points.map(p=>({x:p.x+dx, y:p.y+dy}));
+      if(s.grainline) s.grainline = {a:{x:s.grainline.a.x+dx,y:s.grainline.a.y+dy}, b:{x:s.grainline.b.x+dx,y:s.grainline.b.y+dy}};
+      s.segControl = s.segControl.map(c=>{
+        if(!c) return null;
+        return Array.isArray(c) ? [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}] : {x:c.x+dx,y:c.y+dy};
+      });
+      if(s.internalLines) s.internalLines.forEach(l=>{
+        l.points = l.points.map(p=>({x:p.x+dx,y:p.y+dy}));
+        if(l.segControl) l.segControl = l.segControl.map(c=>{
+          if(!c) return null;
+          return Array.isArray(c) ? [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}] : {x:c.x+dx,y:c.y+dy};
+        });
+      });
+      if(s.buttonPoints) s.buttonPoints.forEach(bp=>{ bp.x+=dx; bp.y+=dy; });
+      rowH = Math.max(rowH, bbox.h);
+      cursorX += bbox.w + cmToPx(2.5);
+    });
+  }
+  function polygonAreaPx(points){
+    let a=0; const n=points.length;
+    for(let i=0;i<n;i++){ const p1=points[i], p2=points[(i+1)%n]; a += p1.x*p2.y - p2.x*p1.y; }
+    return Math.abs(a)/2;
+  }
+  function pxAreaToUnit(areaPx){
+    const cmFactor = PX_PER_CM*PX_PER_CM;
+    const areaCm2 = areaPx/cmFactor;
+    return state.unit==='in' ? areaCm2/(CM_PER_INCH*CM_PER_INCH) : areaCm2;
+  }
+  function computeYield(){
+    const closedShapes = state.shapes.filter(s=>s.closed && s.points.length>=3);
+    if(!closedShapes.length) return null;
+    const totalPieceArea = closedShapes.reduce((sum,s)=>sum+polygonAreaPx(s.points), 0);
+    let allPts = []; state.shapes.forEach(s=>s.points.forEach(p=>allPts.push(p)));
+    const bb = getBBox(allPts);
+    const layoutArea = bb.w*bb.h;
+    const efficiency = layoutArea>0 ? (totalPieceArea/layoutArea*100) : 0;
+    return {
+      pieceArea: pxAreaToUnit(totalPieceArea),
+      layoutArea: pxAreaToUnit(layoutArea),
+      layoutW: pxToCm(bb.w), layoutH: pxToCm(bb.h),
+      efficiency
+    };
+  }
+
+  // ---------- marker (fabric layout) ----------
+  // The marker is a separate rectangle of fabric, placed below the working canvas the first time
+  // it's used, so it never overlaps pieces being drafted. Placements reference a piece by id and
+  // store where its centroid sits on the marker (in real cm) plus rotation/mirror — the piece's
+  // own geometry (including seam allowance and notches) is transformed on the fly at render/export
+  // time, never copied, so edits to a piece automatically show up wherever it's placed.
+  function ensureMarkerOrigin(){
+    if(state.marker.originSet) return;
+    let maxY = 0, anyPts = false;
+    state.shapes.forEach(s=>s.points.forEach(p=>{ maxY = Math.max(maxY, p.y); anyPts = true; }));
+    state.marker.originPx = {x:0, y: anyPts ? maxY + cmToPxAbs(15) : 0};
+    state.marker.originSet = true;
+  }
+  function markerPlacementById(id){ return state.marker.placements.find(p=>p.id===id); }
+  function shapeFootprint(shape){
+    const cut = buildCutPath(shape);
+    return {
+      cut, net: buildNetPath(shape),
+      grain: shape.grainline ? {a:{...shape.grainline.a}, b:{...shape.grainline.b}} : null,
+      pivot: centroid(shape.points),
+      bbox: getBBox(cut.length ? cut : shape.points),
+    };
+  }
+  // Maps one point from a piece's own absolute canvas space onto the marker: rotate/mirror about
+  // the piece's centroid, then translate so that centroid lands at the placement's stored x/y (cm
+  // from the marker's top-left corner).
+  function markerTransformPoint(pt, pivot, placement){
+    let dx = pt.x - pivot.x, dy = pt.y - pivot.y;
+    if(placement.mirror) dx = -dx;
+    const rad = placement.rot*Math.PI/180;
+    const rx = dx*Math.cos(rad) - dy*Math.sin(rad);
+    const ry = dx*Math.sin(rad) + dy*Math.cos(rad);
+    return {
+      x: state.marker.originPx.x + cmToPxAbs(placement.x) + rx,
+      y: state.marker.originPx.y + cmToPxAbs(placement.y) + ry
+    };
+  }
+  function markerPlacementGeometry(placement){
+    const shape = shapeById(placement.shapeId);
+    if(!shape) return null;
+    const fp = shapeFootprint(shape);
+    const map = pt => markerTransformPoint(pt, fp.pivot, placement);
+    const notches = (shape.notches||[]).map(nt=>{
+      const {point, nx, ny} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
+      const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
+      return {a: map(point), b: map({x:point.x+inx*nt.depth, y:point.y+iny*nt.depth})};
+    });
+    const internal = (shape.internalLines||[]).map(l=> sampleInternalLine(l).map(map));
+    const buttons = (shape.buttonPoints||[]).map(bp=> map({x:bp.x,y:bp.y}));
+    return {
+      shape, cut: fp.cut.map(map), net: fp.net.map(map),
+      grain: fp.grain ? {a:map(fp.grain.a), b:map(fp.grain.b)} : null,
+      notches, internal, buttons,
+      labelPos: map(fp.pivot)
+    };
+  }
+  function fitMarkerLength(){
+    let maxY = 0;
+    state.marker.placements.forEach(p=>{
+      const geo = markerPlacementGeometry(p);
+      if(!geo) return;
+      geo.cut.forEach(pt=>{ maxY = Math.max(maxY, pxToCmAbs(pt.y - state.marker.originPx.y)); });
+    });
+    state.marker.lengthCm = Math.max(20, maxY + 5);
+  }
+  function addPieceToMarker(shapeId, copies){
+    const shape = shapeById(shapeId);
+    if(!shape) return;
+    ensureMarkerOrigin();
+    copies = Math.max(1, copies||1);
+    for(let k=0;k<copies;k++){
+      const fp = shapeFootprint(shape);
+      const wCm = pxToCmAbs(fp.bbox.w), hCm = pxToCmAbs(fp.bbox.h);
+      const gap = 1.5; // cm between pieces on the marker
+      const cur = state.marker.packCursor;
+      if(cur.x>0 && cur.x+wCm > state.marker.widthCm){ cur.x=0; cur.y+=cur.rowH+gap; cur.rowH=0; }
+      const pivotOffX = pxToCmAbs(fp.pivot.x - fp.bbox.x), pivotOffY = pxToCmAbs(fp.pivot.y - fp.bbox.y);
+      const placement = {id: uid(), shapeId, rot:0, mirror:false, x: cur.x+pivotOffX, y: cur.y+pivotOffY};
+      state.marker.placements.push(placement);
+      state.marker.selectedId = placement.id;
+      cur.x += wCm + gap;
+      cur.rowH = Math.max(cur.rowH, hCm);
+    }
+    if(state.marker.lengthMode==='auto') fitMarkerLength();
+  }
+  function duplicateMarkerPlacement(id){
+    const p = markerPlacementById(id);
+    if(!p) return;
+    const np = {...p, id:uid(), x:p.x+3, y:p.y+3};
+    state.marker.placements.push(np);
+    state.marker.selectedId = np.id;
+    if(state.marker.lengthMode==='auto') fitMarkerLength();
+  }
+  function deleteMarkerPlacement(id){
+    state.marker.placements = state.marker.placements.filter(p=>p.id!==id);
+    if(state.marker.selectedId===id) state.marker.selectedId=null;
+    if(state.marker.lengthMode==='auto') fitMarkerLength();
+  }
+  function markerUtilization(){
+    if(!state.marker.placements.length) return null;
+    let pieceAreaPx = 0;
+    state.marker.placements.forEach(p=>{
+      const shape = shapeById(p.shapeId);
+      if(shape && shape.closed) pieceAreaPx += polygonAreaPx(buildCutPath(shape));
+    });
+    const pieceAreaCm2 = pieceAreaPx/(PX_PER_CM*PX_PER_CM);
+    const markerAreaCm2 = state.marker.widthCm * state.marker.lengthCm;
+    return {pieceAreaCm2, markerAreaCm2, pct: markerAreaCm2>0 ? (pieceAreaCm2/markerAreaCm2*100) : 0};
+  }
+  // ---------- marker export (PDF + HPGL/.plt) ----------
+  // Draws every placement's cut path (seam allowance + notches already baked in), net line, grain
+  // axis and label onto a jsPDF doc sized exactly to the marker, in true cm — same physical-accuracy
+  // approach as the regular pattern PDF export.
+  function exportMarkerPdf(){
+    if(!window.jspdf){ alert('PDF library did not load — check your internet connection and try again.'); return; }
+    if(!state.marker.placements.length){ alert('No pieces placed on the marker yet.'); return; }
+    const { jsPDF } = window.jspdf;
+    const wCm = state.marker.widthCm, hCm = state.marker.lengthCm;
+    const doc = new jsPDF({unit:'cm', format:[wCm,hCm]});
+    doc.setLineWidth(0.02);
+    doc.setDrawColor(40,40,40);
+    doc.rect(0,0,wCm,hCm);
+    state.marker.placements.forEach(p=>{
+      const geo = markerPlacementGeometry(p);
+      if(!geo) return;
+      const rel = pt => [pxToCmAbs(pt.x-state.marker.originPx.x), pxToCmAbs(pt.y-state.marker.originPx.y)];
+      doc.setDrawColor(20,20,20); doc.setLineWidth(0.035);
+      if(geo.cut.length>1){
+        for(let i=1;i<geo.cut.length;i++) doc.line(...rel(geo.cut[i-1]), ...rel(geo.cut[i]));
+        if(geo.shape.closed) doc.line(...rel(geo.cut[geo.cut.length-1]), ...rel(geo.cut[0]));
+      }
+      doc.setDrawColor(140,140,140); doc.setLineWidth(0.018);
+      if(geo.net.length>1){
+        for(let i=1;i<geo.net.length;i++) doc.line(...rel(geo.net[i-1]), ...rel(geo.net[i]));
+        if(geo.shape.closed) doc.line(...rel(geo.net[geo.net.length-1]), ...rel(geo.net[0]));
+      }
+      if(geo.grain){
+        doc.setDrawColor(80,80,80); doc.setLineWidth(0.02);
+        doc.line(...rel(geo.grain.a), ...rel(geo.grain.b));
+      }
+      doc.setDrawColor(200,60,60); doc.setLineWidth(0.02);
+      geo.notches.forEach(nt=> doc.line(...rel(nt.a), ...rel(nt.b)));
+      doc.setDrawColor(90,90,90); doc.setLineWidth(0.016);
+      geo.internal.forEach(pts=>{
+        for(let i=1;i<pts.length;i++) doc.line(...rel(pts[i-1]), ...rel(pts[i]));
+      });
+      const [cx,cy] = rel(geo.labelPos);
+      doc.setFontSize(9); doc.setTextColor(40,40,40);
+      doc.text(geo.shape.label+(p.mirror?' (mirrored)':'')+(p.rot?' '+p.rot+'\u00b0':''), cx, cy, {align:'center'});
+    });
+    doc.save('marker-layout.pdf');
+  }
+  function exportMarkerHpgl(){
+    if(!state.marker.placements.length){ alert('No pieces placed on the marker yet.'); return; }
+    const HU_PER_MM = 40; // standard HPGL plotter unit: 1/40 mm
+    const ox = state.marker.originPx.x, oy = state.marker.originPx.y;
+    // HPGL Y increases upward, so flip relative to the marker's own origin (same convention the
+    // regular cut-path exporter uses relative to the page).
+    const pathCmds = (pts, closed)=>{
+      if(!pts || pts.length<2) return [];
+      const rel = p => ({x:pxToCmAbs(p.x-ox), y:pxToCmAbs(p.y-oy)});
+      const r0 = rel(pts[0]);
+      const out = ['PU'+Math.round(r0.x*10*HU_PER_MM)+','+Math.round(-r0.y*10*HU_PER_MM)+';'];
+      pts.slice(1).forEach(p=>{ const r=rel(p); out.push('PD'+Math.round(r.x*10*HU_PER_MM)+','+Math.round(-r.y*10*HU_PER_MM)+';'); });
+      if(closed){ out.push('PD'+Math.round(r0.x*10*HU_PER_MM)+','+Math.round(-r0.y*10*HU_PER_MM)+';'); }
+      return out;
+    };
+    // vertical step between stacked label lines (piece name, then fabric/qty/ply), same spacing
+    // convention as the DXF text export
+    const LABEL_STEP_PX = cmToPxAbs(0.7);
+    const labelCmds = (pos, lines)=>{
+      const out = [];
+      lines.forEach((text, li)=>{
+        const r = {x:pxToCmAbs(pos.x-ox), y:pxToCmAbs((pos.y+li*LABEL_STEP_PX)-oy)};
+        out.push('PU'+Math.round(r.x*10*HU_PER_MM)+','+Math.round(-r.y*10*HU_PER_MM)+';', 'LB'+text+'\u0003;');
+      });
+      return out;
+    };
+    const L = state.hpglLayers;
+    const byPen = {};
+    // pen 0 means "off / not exported" — skip those elements entirely instead of writing them
+    // into an SP0; group, which most HPGL viewers/plotters treat as no pen selected and drop.
+    const emit = (pen, pts, closed)=>{
+      if(pen===0) return;
+      const c = pathCmds(pts, closed);
+      if(c.length) (byPen[pen]=byPen[pen]||[]).push(...c);
+    };
+    state.marker.placements.forEach(p=>{
+      const geo = markerPlacementGeometry(p);
+      if(!geo) return;
+      emit(L.cut, geo.cut, !!geo.shape.closed);        // outer boundary — seam allowance + notch V-nicks baked in
+      emit(L.seam, geo.net, !!geo.shape.closed);        // net/stitch line
+      geo.notches.forEach(nt=> emit(L.notch, [nt.a, nt.b], false));  // notch tick marks
+      if(geo.grain) emit(L.grain, [geo.grain.a, geo.grain.b], false);
+      geo.internal.forEach(pts=> emit(L.internal, pts, false));      // any internal/style cut lines on the piece
+      const crossPx = cmToPxAbs(0.35);
+      (geo.buttons||[]).forEach(pt=>{                                // button/internal marker points, drawn as a small X
+        emit(L.button, [{x:pt.x-crossPx,y:pt.y-crossPx},{x:pt.x+crossPx,y:pt.y+crossPx}], false);
+        emit(L.button, [{x:pt.x+crossPx,y:pt.y-crossPx},{x:pt.x-crossPx,y:pt.y+crossPx}], false);
+      });
+      if(L.text!==0){
+        const labelLines = [(geo.shape.label||('Piece '+geo.shape.id)).replace(/[\r\n;]/g,' ')];
+        if(geo.shape.pieceInfo){
+          const info = [geo.shape.pieceInfo.fabric, geo.shape.pieceInfo.cutQty>1?('Cut '+geo.shape.pieceInfo.cutQty):'', geo.shape.pieceInfo.ply>1?('Ply '+geo.shape.pieceInfo.ply):'']
+            .filter(Boolean).join(' \u00b7 ').replace(/[\r\n;]/g,' ');
+          if(info) labelLines.push(info);
+        }
+        (byPen[L.text]=byPen[L.text]||[]).push(...labelCmds(geo.labelPos, labelLines));
+      }
+    });
+    let out = 'IN;';
+    Object.keys(byPen).sort((a,b)=>a-b).forEach(pen=>{ out += 'SP'+pen+';\n'+byPen[pen].join('\n')+'\n'; });
+    out += 'PU;SP0;\n';
+    const blob = new Blob([out], {type:'text/plain'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'marker-cut-path.plt';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  function updateStatus(){
+    const toolDef = TOOL_BY_ID[state.tool];
+    const toolLabel = toolDef ? toolDef.label : (state.tool || '');
+    document.getElementById('statTool').textContent = toolLabel;
+    const shape = state.selectedShapeId ? shapeById(state.selectedShapeId) : null;
+    let selText = 'No selection';
+    if(state.multiSelect.length>1) selText = 'Selected: '+state.multiSelect.length+' pieces';
+    else if(shape){
+      const pts = shape.points.length;
+      selText = 'Selected: '+shape.label+(shape.closed?' ('+pts+' points)':'');
+      if(state.selectedPointIndex!==null) selText += ' · vertex '+(state.selectedPointIndex+1);
+    }
+    document.getElementById('statSel').textContent = selText;
+    const snapEl = document.getElementById('statSnap');
+    if(snapEl) snapEl.textContent = 'Snap: '+(state.snapEnabled?'ON':'OFF');
+    const unitsEl = document.getElementById('statUnits');
+    if(unitsEl) unitsEl.textContent = 'Units: '+state.unit;
+    const cu = document.getElementById('statCoordUnit');
+    const cu2 = document.getElementById('statCoordUnit2');
+    if(cu) cu.textContent = state.unit;
+    if(cu2) cu2.textContent = state.unit;
+  }
+
+  // ---------- mouse ----------
+  function svgPointFromClient(clientX, clientY){
+    const stage = getStage();
+    if(!stage) return {x:view.x,y:view.y};
+    const pt = stage.createSVGPoint();
+    pt.x = clientX;
+    pt.y = clientY;
+    const m = stage.getScreenCTM();
+    if(!m) return {x:view.x,y:view.y};
+    const p = pt.matrixTransform(m.inverse());
+    return {x:p.x, y:p.y};
+  }
+  function mousePos(e){
+    return svgPointFromClient(e.clientX, e.clientY);
+  }
+  function svgViewPointToClient(svgX, svgY){
+    const stage = getStage();
+    if(!stage) return {x:0,y:0};
+    const pt = stage.createSVGPoint();
+    pt.x = svgX;
+    pt.y = svgY;
+    const m = stage.getScreenCTM();
+    if(!m) return {x:0,y:0};
+    const p = pt.matrixTransform(m);
+    return {x:p.x, y:p.y};
+  }
+  let measurePopupDrag = null;
+  let measurePopupHooksBound = false;
+  function ensureMeasureFloatPopup(){
+    const vp = document.getElementById('canvas-viewport');
+    if(!vp) return null;
+    let el = document.getElementById('measureFloatPopup');
+    if(!el){
+      el = document.createElement('div');
+      el.id = 'measureFloatPopup';
+      el.className = 'measure-float-popup';
+      el.hidden = true;
+      el.innerHTML =
+        '<div class="measure-float-head">'+
+        '<div class="measure-float-head-text"><span class="measure-float-title">Measure</span>'+
+        '<span class="measure-float-sub">Point to point</span></div>'+
+        '<button type="button" class="measure-float-close" title="Clear measurement" aria-label="Clear measurement">&times;</button></div>'+
+        '<div class="measure-float-body"></div>';
+      vp.appendChild(el);
+    }
+    if(!measurePopupHooksBound){
+      measurePopupHooksBound = true;
+      const head = el.querySelector('.measure-float-head');
+      head.addEventListener('mousedown', (e)=>{
+        if(e.button!==0 || e.target.closest('.measure-float-close')) return;
+        e.preventDefault();
+        const box = el.getBoundingClientRect();
+        const vpR = vp.getBoundingClientRect();
+        measurePopupDrag = {
+          startX: e.clientX, startY: e.clientY,
+          origLeft: box.left - vpR.left, origTop: box.top - vpR.top,
+        };
+      });
+      document.addEventListener('mousemove', (e)=>{
+        if(!measurePopupDrag) return;
+        const vpEl = document.getElementById('canvas-viewport');
+        if(!vpEl) return;
+        const dx = e.clientX - measurePopupDrag.startX;
+        const dy = e.clientY - measurePopupDrag.startY;
+        state.measurePopupPos = {
+          x: Math.max(0, measurePopupDrag.origLeft + dx),
+          y: Math.max(0, measurePopupDrag.origTop + dy),
+        };
+        const pop = document.getElementById('measureFloatPopup');
+        if(pop){
+          pop.style.left = state.measurePopupPos.x + 'px';
+          pop.style.top = state.measurePopupPos.y + 'px';
+        }
+      });
+      document.addEventListener('mouseup', ()=>{ measurePopupDrag = null; });
+      el.querySelector('.measure-float-close').addEventListener('click', (e)=>{
+        e.stopPropagation();
+        dismissMeasurePopup();
+        render();
+      });
+    }
+    return el;
+  }
+  function syncMeasureFloatPopup(){
+    const el = ensureMeasureFloatPopup();
+    if(!el) return;
+    const show = state.tool!=='select' && state.measurePoints.length===2 &&
+      (state.tool==='measure' || (state.tool==='grade' && state.measureEnabled));
+    el.hidden = !show;
+    if(!show) return;
+    const [a,b] = state.measurePoints;
+    const body = el.querySelector('.measure-float-body');
+    if(body) body.innerHTML = measureResultMetricsInnerHTML(a,b);
+    el.classList.toggle('measure-float-popup--compact', !measureResultIsGradedTable(a,b));
+    el.classList.toggle('measure-float-popup--wide', measureResultIsGradedTable(a,b));
+    const vp = document.getElementById('canvas-viewport');
+    if(!vp) return;
+    const vpR = vp.getBoundingClientRect();
+    if(state.measurePopupPos){
+      el.style.left = state.measurePopupPos.x + 'px';
+      el.style.top = state.measurePopupPos.y + 'px';
+      return;
+    }
+    const midClient = svgViewPointToClient((a.x+b.x)/2, (a.y+b.y)/2);
+    const w = el.offsetWidth || 220;
+    const h = el.offsetHeight || 120;
+    let left = midClient.x - vpR.left - w/2;
+    let top = midClient.y - vpR.top - h - 12;
+    left = Math.max(8, Math.min(vpR.width - w - 8, left));
+    top = Math.max(8, Math.min(vpR.height - h - 8, top));
+    state.measurePopupPos = {x:left, y:top};
+    el.style.left = left + 'px';
+    el.style.top = top + 'px';
+  }
+  function findNearestVertex(pos){
+    let best=null,bestD=SNAP;
+    state.shapes.forEach(s=>s.points.forEach((p,idx)=>{ const d=dist(p,pos); if(d<bestD){ bestD=d; best={shapeId:s.id,index:idx,point:p}; } }));
+    return best;
+  }
+  function measurePointFromVertex(shape, idx){
+    const p = shape.points[idx];
+    return {x:p.x, y:p.y, shapeId:shape.id, index:idx};
+  }
+  /** Measure tool: prefer the vertex/control actually clicked, then cm-based snap (not the tiny SNAP px radius). */
+  function resolveMeasureClick(pos, target){
+    if(target && target.getAttribute){
+      const ptShape = target.getAttribute('data-shape-point');
+      if(ptShape!==null && target.hasAttribute('data-point-index')){
+        const s = shapeById(+ptShape);
+        const idx = +target.getAttribute('data-point-index');
+        if(s && s.points[idx]) return measurePointFromVertex(s, idx);
+      }
+      const btnShape = target.getAttribute('data-button-point');
+      if(btnShape!==null && target.hasAttribute('data-button-index')){
+        const s = shapeById(+btnShape);
+        const bi = +target.getAttribute('data-button-index');
+        const bp = s && s.buttonPoints && s.buttonPoints[bi];
+        if(bp) return {x:bp.x, y:bp.y, shapeId:s.id, buttonIndex:bi};
+      }
+    }
+    const vPick = pickVertexAtClick(pos, false);
+    if(vPick){
+      const s = shapeById(vPick.shapeId);
+      if(s && s.points[vPick.index]) return measurePointFromVertex(s, vPick.index);
+    }
+    const markerSnap = findNearestCutlineSnapWithin(pos, cmToPxAbs(1.35), null);
+    if(markerSnap){
+      const pt = markerSnap.point;
+      if(markerSnap.kind==='vertex') return {x:pt.x, y:pt.y, shapeId:markerSnap.shapeId, index:markerSnap.index};
+      return {x:pt.x, y:pt.y, shapeId:markerSnap.shapeId, buttonIndex:markerSnap.index};
+    }
+    let bestEdge = null;
+    state.shapes.forEach(s=>{
+      if(s.mirrorOf) return;
+      const ep = pickEdgeForNotchTool(s, pos);
+      if(!ep) return;
+      const cand = {shapeId:s.id, edgeIndex:ep.edgeIndex, t:ep.t, dist:ep.dist};
+      if(!bestEdge || cand.dist < bestEdge.dist) bestEdge = cand;
+    });
+    if(bestEdge && bestEdge.dist <= cmToPxAbs(1.25)){
+      const s = shapeById(bestEdge.shapeId);
+      const {point} = edgePointAndNormal(s, bestEdge.edgeIndex, bestEdge.t);
+      return {x:point.x, y:point.y, shapeId:s.id, edgeIndex:bestEdge.edgeIndex, edgeT:bestEdge.t};
+    }
+    let pt = {x:pos.x, y:pos.y};
+    if(state.snapEnabled) pt = snapToGrid(pt);
+    if(state.guides.length) pt = snapToGuides(pt);
+    return pt;
+  }
+  // Same idea as findNearestVertex but with a caller-chosen radius — used to stick a dragged cut-line
+  // point onto a nearby piece vertex once it gets within that distance.
+  function findNearestVertexWithin(pos, maxPx){
+    let best=null,bestD=maxPx;
+    state.shapes.forEach(s=>s.points.forEach((p,idx)=>{ const d=dist(p,pos); if(d<bestD){ bestD=d; best={shapeId:s.id,index:idx,point:p}; } }));
+    return best;
+  }
+  /** Snap a moved vertex onto another corner (any piece) — skips the dragged point. */
+  function findNearestStickVertex(pos, fromShapeId, skipIdx, maxPx){
+    let best=null, bestD=maxPx;
+    state.shapes.forEach(s=>{
+      s.points.forEach((p,idx)=>{
+        if(s.id===fromShapeId && idx===skipIdx) return;
+        const d = dist(p, pos);
+        if(d<bestD){ bestD=d; best={shapeId:s.id, index:idx, point:{x:p.x,y:p.y}}; }
+      });
+    });
+    return best;
+  }
+  /** Nearest piece vertex or button/internal marker — for cut-line snapping on one piece. */
+  function findNearestCutlineSnapWithin(pos, maxPx, onlyShapeId){
+    let best=null, bestD=maxPx;
+    state.shapes.forEach(s=>{
+      if(onlyShapeId!=null && s.id!==onlyShapeId) return;
+      s.points.forEach((p,idx)=>{
+        const d=dist(p,pos);
+        if(d<bestD) bestD=d, best={shapeId:s.id, kind:'vertex', index:idx, point:{x:p.x,y:p.y}};
+      });
+      (s.buttonPoints||[]).forEach((bp,bi)=>{
+        const d=dist(bp,pos);
+        if(d<bestD) bestD=d, best={shapeId:s.id, kind:'button', index:bi, point:{x:bp.x,y:bp.y}};
+      });
+    });
+    return best;
+  }
+  /** Internal cut lines stay independent — boundary edits must not drag them (and vice versa). */
+  function moveGluedCutlinePoints(_shape, _oldPt, _newPt, _gluePx){ /* intentionally disabled */ }
+  function distPointToSegment(p, a, b){
+    const dx=b.x-a.x, dy=b.y-a.y;
+    const len2=dx*dx+dy*dy;
+    if(len2<1e-12) return dist(p,a);
+    let t=((p.x-a.x)*dx+(p.y-a.y)*dy)/len2;
+    t=Math.max(0, Math.min(1, t));
+    const qx=a.x+t*dx, qy=a.y+t*dy;
+    return Math.hypot(p.x-qx, p.y-qy);
+  }
+  /** Prefer dragging an internal cut line when the click is on or near it (avoids moving the whole piece). */
+  function pickNearestInternalCutline(shape, pos, maxPx){
+    if(!shape || !shape.internalLines) return null;
+    let best=null;
+    shape.internalLines.forEach((line, li)=>{
+      if(!line.points || line.points.length<2) return;
+      for(let i=0;i<line.points.length-1;i++){
+        const d = distPointToSegment(pos, line.points[i], line.points[i+1]);
+        if(d<=maxPx && (!best || d<best.dist)) best = {li, dist:d};
+      }
+    });
+    return best;
+  }
+  function beginCutlineLineDrag(shapeId, li, pos){
+    const shape = shapeById(shapeId);
+    if(!shape || !shape.internalLines || !shape.internalLines[li]) return false;
+    const line = shape.internalLines[li];
+    state.selectedShapeId = shapeId;
+    state.selectedCutline = {shapeId, li};
+    rightPanelTab = 'properties';
+    state.drag = {type:'cutline-move', shapeId, li,
+      startMouse:pos,
+      startPoints: line.points.map(p=>({...p})),
+      startControls: line.segControl ? line.segControl.map(c=> c ? (Array.isArray(c)?[{...c[0]},{...c[1]}]:{...c}) : null) : []};
+    return true;
+  }
+  /** Merged pieces keep old half-outline snapshots; drop them once the outer boundary is edited. */
+  function dropMergeHalvesAfterBoundaryEdit(shape){
+    if(shape && shape.mergeHalves && shape.mergeHalves.length) shape.mergeHalves = null;
+  }
+  const CUTLINE_VERTEX_BLOCK_PX = ()=> cmToPxAbs(0.55);
+  function cutlinePointsNearVertex(shape, vtx, eps){
+    if(!shape || !shape.internalLines) return false;
+    eps = eps != null ? eps : CUTLINE_VERTEX_BLOCK_PX();
+    for(let li=0; li<shape.internalLines.length; li++){
+      const line = shape.internalLines[li];
+      if(!line.points) continue;
+      for(let pi=0; pi<line.points.length; pi++){
+        if(dist(line.points[pi], vtx) <= eps) return {li, pi};
+      }
+    }
+    return null;
+  }
+  function pickCutlinePointAt(pos, maxPx, onlyShapeId){
+    let best=null;
+    state.shapes.forEach(s=>{
+      if(s.mirrorOf) return;
+      if(onlyShapeId!=null && s.id!==onlyShapeId) return;
+      (s.internalLines||[]).forEach((line, li)=>{
+        if(!line.points) return;
+        line.points.forEach((p, pi)=>{
+          const d = dist(p, pos);
+          if(d<=maxPx && (!best || d<best.dist)) best = {shapeId:s.id, li, pi, dist:d};
+        });
+      });
+    });
+    return best;
+  }
+  function beginCutlinePointDrag(shapeId, li, pi, pos){
+    const shape = shapeById(shapeId);
+    if(!shape || !shape.internalLines || !shape.internalLines[li]) return false;
+    const p = shape.internalLines[li].points[pi];
+    state.selectedShapeId = shapeId;
+    state.selectedPointIndex = null;
+    state.selectedCutline = {shapeId, li};
+    state.drag = {type:'cutline-point', shapeId, li, pi, startMouse:pos, start:{...p},
+      startPointGrade: p.pointGrade ? p.pointGrade.map(g=>({...g})) : null};
+    return true;
+  }
+  function matchLineToBoundary(shape, line){
+    if(line.points.length<2) return null;
+    const startP = line.points[0], endP = line.points[line.points.length-1];
+    let startIdx=-1, endIdx=-1, bestS=SNAP, bestE=SNAP;
+    shape.points.forEach((p,idx)=>{
+      const ds = dist(p,startP); if(ds<bestS){ bestS=ds; startIdx=idx; }
+      const de = dist(p,endP); if(de<bestE){ bestE=de; endIdx=idx; }
+    });
+    if(startIdx===-1 || endIdx===-1 || startIdx===endIdx) return null;
+    return {startIdx, endIdx};
+  }
+
+  let panWindowMoveAttached = false;
+  function onPanWindowMove(e){
+    if(!state.drag || state.drag.type!=='pan') return;
+    const p0 = svgPointFromClient(state.drag.startClient.x, state.drag.startClient.y);
+    const p1 = svgPointFromClient(e.clientX, e.clientY);
+    view.x = state.drag.startView.x - (p1.x - p0.x);
+    view.y = state.drag.startView.y - (p1.y - p0.y);
+    applyView();
+  }
+  function detachPanWindowMove(){
+    if(!panWindowMoveAttached) return;
+    window.removeEventListener('mousemove', onPanWindowMove);
+    panWindowMoveAttached = false;
+  }
+  function attachPanWindowMove(){
+    if(panWindowMoveAttached) return;
+    window.addEventListener('mousemove', onPanWindowMove);
+    panWindowMoveAttached = true;
+  }
+  function targetIsCanvasBackground(target){
+    if(!target) return true;
+    if(target === svg || target.id === 'stage') return true;
+    const tag = (target.tagName||'').toLowerCase();
+    if(tag === 'svg') return true;
+    if((tag === 'line' || tag === 'rect' || tag === 'text') && target.getAttribute('pointer-events') === 'none') return true;
+    return false;
+  }
+  function canvasPointerOnEmptySpace(pos, target, altKey){
+    if(state.tool==='draw' && state.draw && state.draw.points.length) return false;
+    if(targetIsCanvasBackground(target)) return true;
+    return !resolveSelectClick(pos, target, altKey);
+  }
+  function beginPanDrag(e){
+    state.drag = {type:'pan', startClient:{x:e.clientX,y:e.clientY}, startView:{x:view.x,y:view.y}};
+    attachPanWindowMove();
+    if(svg) svg.style.cursor = 'grabbing';
+    if(e && e.preventDefault) e.preventDefault();
+  }
+  function tryBeginPanFromPointer(e, pos, target){
+    if(e.button !== 0 && e.button !== 1 && e.button !== 2) return false;
+    if(e.button===1 || e.button===2){
+      beginPanDrag(e);
+      return true;
+    }
+    const onEmpty = canvasPointerOnEmptySpace(pos, target, e.altKey);
+    const panActive = state.tool==='pan' || state.spacePanHeld;
+    if(panActive){
+      beginPanDrag(e);
+      return true;
+    }
+    if(onEmpty){
+      const now = performance.now();
+      const quick = now - state.lastEmptyPanClick.t < 550 &&
+        Math.hypot(pos.x - state.lastEmptyPanClick.x, pos.y - state.lastEmptyPanClick.y) < cmToPx(2);
+      state.lastEmptyPanClick = {t:now, x:pos.x, y:pos.y};
+      if(quick || (e.detail && e.detail >= 2)){
+        if(state.tool !== 'pan') selectTool('pan');
+        beginPanDrag(e);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  svg = getStage();
+  if(svg){
+  svg.addEventListener('mousedown',(e)=>{
+    const pos = mousePos(e);
+    const target = e.target;
+
+    if(tryBeginPanFromPointer(e, pos, target)) return;
+
+    if(state.tool==='marker'){
+      const placementAttr = target.getAttribute('data-placement');
+      if(placementAttr!==null){
+        const p = markerPlacementById(+placementAttr);
+        if(p){
+          state.marker.selectedId = p.id;
+          state.drag = {type:'placement', placementId:p.id, startMouse:pos, startX:p.x, startY:p.y};
+        }
+      } else {
+        state.marker.selectedId = null;
+      }
+      render();
+      return;
+    }
+
+    if(state.tool==='select' || state.tool==='guide'){
+      const guideAttr = target.getAttribute('data-guide');
+      if(guideAttr!==null){
+        const gd = state.guides.find(g=>g.id===+guideAttr);
+        if(gd){
+          state.selectedGuideId = gd.id;
+          state.drag = {type:'guide', guideId:gd.id, startMouse:pos, startPos:gd.pos};
+          render();
+          return;
+        }
+      }
+      if(state.tool==='guide'){
+        // clicked empty canvas while in the Guide tool — drop a new one. Shift+click for horizontal, plain click for vertical.
+        const type = e.shiftKey ? 'h' : 'v';
+        let gpos = type==='v' ? pos.x : pos.y;
+        if(state.snapEnabled) gpos = snapToGrid1D(gpos);
+        const ng = {id:uid(), type, pos:gpos};
+        state.guides.push(ng);
+        state.selectedGuideId = ng.id;
+        state.drag = {type:'guide', guideId:ng.id, startMouse:pos, startPos:gpos};
+        render();
+        return;
+      }
+    }
+
+    if(state.tool==='rectangle'){ addRectangle(pxToCm(pos.x), pxToCm(pos.y), state.rectForm.length, state.rectForm.width); render(); return; }
+
+    if(state.tool==='circle' || state.tool==='ellipse'){
+      state.drag = {type: state.tool, start: {x:pos.x,y:pos.y}, current: {x:pos.x,y:pos.y}};
+      return;
+    }
+
+    if(state.tool==='mirror' && e.button===0 && state.mirrorTargetId){
+      const tgt = shapeById(state.mirrorTargetId);
+      if(tgt && tgt.mirrorAxisFinished && !state.mirrorAxisEditing) { /* locked until Edit axis */ }
+      else {
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const onTargetBody = bodyId && +bodyId===state.mirrorTargetId;
+      const drawFromPiece = onTargetBody && (!ptShapeId || !e.shiftKey);
+      if(drawFromPiece || (!ptShapeId && !bodyId)){
+        let start = {x:pos.x, y:pos.y};
+        if(state.snapEnabled) start = snapToGrid(start);
+        state.drag = {type:'mirror-axis', start, current: {...start}};
+        return;
+      }
+      }
+    }
+
+    if(state.tool==='draw'){
+      if(e.detail>1) return;
+      if(!state.draw) state.draw = freshDrawBuffer(false);
+      const joinToPiece = e.ctrlKey || e.metaKey;
+      let attach = null;
+      let pt;
+      if(joinToPiece){
+        state.draw.joinToPiece = true;
+        attach = resolveDrawPointAttachment(pos, target);
+        if(attach && attach.kind==='vertex'){
+          const s = shapeById(attach.shapeId);
+          pt = s ? {x:s.points[attach.index].x, y:s.points[attach.index].y} : {x:pos.x,y:pos.y};
+        } else if(attach && attach.kind==='edge'){
+          pt = {x:attach.point.x, y:attach.point.y};
+        } else {
+          pt = {x:pos.x,y:pos.y};
+          if(state.guides.length) pt = snapToGuides(pt);
+        }
+      } else if(drawUsesPolylinePreview() && state.draw.points.length && state.draw.previewPos){
+        pt = {x:state.draw.previewPos.x, y:state.draw.previewPos.y};
+      } else {
+        pt = snapDrawClickPoint(pos, target);
+      }
+      if(state.draw.points.length>=3 && (state.drawPreset==='closed' || state.drawRibbonKind==='polygon' || state.drawRibbonKind==='closedPiece')){
+        const first = state.draw.points[0];
+        if(dist(pt, first) <= DRAW_CONNECT_PX()){
+          state.draw.points.push({x:first.x, y:first.y});
+          finishDrawAndContinueDrawing(true);
+          render();
+          return;
+        }
+      }
+      if(state.draw.points.length>0) state.draw.segCurve.push(state.draw.curveMode);
+      state.draw.points.push(pt);
+      state.draw.attaches.push(attach);
+      state.draw.previewPos = null;
+      render(); return;
+    }
+
+    if(state.tool==='seam'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const idx = +target.getAttribute('data-point-index');
+        const sid = +ptShapeId;
+        state.selectedCorner = {shapeId:sid, pointIndex:idx};
+        state.selectedShapeId = sid;
+        const sr = state.seamRange;
+        if(sr.shapeId!==sid || sr.indices.length>=2){
+          state.seamRange = {shapeId:sid, indices:[idx]};
+        } else if(!sr.indices.includes(idx)){
+          sr.indices.push(idx);
+        }
+        render();
+        return;
+      }
+      const edgeId = target.getAttribute('data-shape-edge');
+      if(edgeId!==null && target.hasAttribute('data-edge-index')){
+        state.selectedEdge = {shapeId:+edgeId, index:+target.getAttribute('data-edge-index')};
+        state.selectedShapeId = +edgeId;
+        render();
+      }
+      return;
+    }
+
+    if(state.tool==='notch'){
+      const notchShapeId = target.getAttribute('data-shape-notch');
+      if(notchShapeId!==null && target.hasAttribute('data-notch-index')){
+        const s = shapeById(+notchShapeId);
+        const ni = +target.getAttribute('data-notch-index');
+        const nt = s.notches[ni];
+        if(nt){
+          state.selectedEdge = {shapeId:+notchShapeId, index:nt.edgeIndex};
+          state.selectedShapeId = +notchShapeId;
+          state.editingNotch = {shapeId:+notchShapeId, index:ni};
+          const previewSi = target.getAttribute('data-grade-preview-size');
+          state.editingNotchGradeSize = previewSi != null ? +previewSi : state.baseSizeIndex;
+          syncNotchFormForEditTarget(s, nt);
+          render();
+        }
+        return;
+      }
+      const edgeId = target.getAttribute('data-shape-edge');
+      if(edgeId!==null && target.hasAttribute('data-edge-index')){
+        const s = shapeById(+edgeId);
+        const idx = +target.getAttribute('data-edge-index');
+        if(s) applyNotchEdgeSelection(s, {edgeIndex:idx, ...findNearestPointOnEdge(s, idx, pos)});
+        render();
+        return;
+      }
+      const bodyId = target.getAttribute('data-shape-body');
+      if(bodyId){
+        const s = shapeById(+bodyId);
+        if(s){
+          const pick = pickEdgeForNotchTool(s, pos);
+          if(pick) applyNotchEdgeSelection(s, pick);
+        }
+        render();
+        return;
+      }
+      return;
+    }
+
+    if(state.tool==='blend'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const bsel = state.blendSelection;
+      if(ptShapeId!==null && +ptShapeId===bsel.shapeId){
+        const idx = +target.getAttribute('data-point-index');
+        if(bsel.indices.length>=2) bsel.indices=[];
+        if(!bsel.indices.includes(idx)) bsel.indices.push(idx);
+      } else if(bodyId){
+        state.blendSelection = {shapeId:+bodyId, indices:[]};
+      }
+      render(); return;
+    }
+
+    if(toolIsGradeFamily()){
+      const wantMeasure = state.measureEnabled && (state.measurePickArmed || e.altKey);
+      if(wantMeasure){
+        pushMeasurePoint(pos, target);
+        render();
+        return;
+      }
+      const notchShapeId = target.getAttribute('data-shape-notch');
+      if(notchShapeId!==null && target.hasAttribute('data-notch-index')){
+        const sid = +notchShapeId;
+        const s = shapeById(sid);
+        const ni = +target.getAttribute('data-notch-index');
+        const nt = s && s.notches[ni];
+        if(nt){
+          state.tool = 'notch';
+          state.ribbonToolId = 'notch';
+          rightPanelTab = 'properties';
+          state.selectedShapeId = s.mirrorOf ? s.mirrorOf.sourceId : sid;
+          state.selectedEdge = {shapeId: sid, index: nt.edgeIndex};
+          state.editingNotch = {shapeId: sid, index: ni};
+          state.selectedGradeNotch = null;
+          const previewSi = target.getAttribute('data-grade-preview-size');
+          state.editingNotchGradeSize = previewSi != null ? +previewSi : state.baseSizeIndex;
+          syncNotchFormForEditTarget(s, nt);
+          clearGradeSubSelections();
+          clearGradeMultiCorners();
+        }
+        render(); return;
+      }
+      const btnShapeId = target.getAttribute('data-button-point');
+      if(btnShapeId!==null && target.hasAttribute('data-button-index')){
+        const clicked = shapeById(+btnShapeId);
+        state.selectedShapeId = clicked && clicked.mirrorOf ? clicked.mirrorOf.sourceId : +btnShapeId;
+        state.selectedGradeButton = +target.getAttribute('data-button-index');
+        state.selectedPointIndex = null;
+        state.selectedEdge = null;
+        state.selectedGradeCutline = null;
+        state.selectedGradeNotch = null;
+        clearGradeMultiCorners();
+        render(); return;
+      }
+      const clPtShape = target.getAttribute('data-cutline-point');
+      if(clPtShape!==null && target.hasAttribute('data-cutline-line') && target.hasAttribute('data-cutline-pt-index')){
+        const clicked = shapeById(+clPtShape);
+        state.selectedShapeId = clicked && clicked.mirrorOf ? clicked.mirrorOf.sourceId : +clPtShape;
+        state.selectedGradeCutline = {li:+target.getAttribute('data-cutline-line'), pi:+target.getAttribute('data-cutline-pt-index')};
+        state.selectedPointIndex = null;
+        state.selectedEdge = null;
+        state.selectedGradeButton = null;
+        state.selectedGradeNotch = null;
+        clearGradeMultiCorners();
+        render(); return;
+      }
+      const ptShapeId = target.getAttribute('data-shape-point');
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const clicked = shapeById(+ptShapeId);
+        const sid = clicked && clicked.mirrorOf ? clicked.mirrorOf.sourceId : +ptShapeId;
+        const idx = +target.getAttribute('data-point-index');
+        state.selectedShapeId = sid;
+        state.selectedEdge = null;
+        clearGradeSubSelections();
+        if(e.shiftKey){
+          const list = state.gradeMultiCorners.slice();
+          const pos = list.indexOf(idx);
+          if(pos >= 0) list.splice(pos, 1);
+          else list.push(idx);
+          state.gradeMultiCorners = list.sort((a,b)=>a-b);
+          state.selectedPointIndex = list.length ? list[0] : null;
+          if(!list.length) clearGradeMultiCorners();
+        } else {
+          state.selectedPointIndex = idx;
+          state.gradeMultiCorners = [idx];
+        }
+        render(); return;
+      }
+      const edgeShapeId = target.getAttribute('data-shape-edge');
+      if(edgeShapeId!==null && target.hasAttribute('data-edge-index')){
+        const clicked = shapeById(+edgeShapeId);
+        state.selectedShapeId = clicked && clicked.mirrorOf ? clicked.mirrorOf.sourceId : +edgeShapeId;
+        state.selectedEdge = {shapeId: state.selectedShapeId, index: +target.getAttribute('data-edge-index')};
+        state.selectedPointIndex = null;
+        clearGradeSubSelections();
+        clearGradeMultiCorners();
+        render(); return;
+      }
+      const bodyId = target.getAttribute('data-shape-body');
+      if(bodyId){
+        const clicked = shapeById(+bodyId);
+        state.selectedShapeId = clicked && clicked.mirrorOf ? clicked.mirrorOf.sourceId : +bodyId;
+        state.selectedPointIndex = null;
+        state.selectedEdge = null;
+        clearGradeSubSelections();
+        clearGradeMultiCorners();
+        render();
+        return;
+      }
+      state.drag = {type:'grade-marquee', startMouse:pos, current:pos};
+      render();
+      return;
+    }
+
+    if(state.tool==='mirror'){
+      if(state.drag && state.drag.type==='mirror-axis') return;
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const ptShapeId = target.getAttribute('data-shape-point');
+      if(ptShapeId){
+        const sid = +ptShapeId;
+        const sh = shapeById(sid);
+        if(sh && !sh.mirrorOf){
+          if(state.mirrorTargetId !== sid){
+            state.mirrorTargetId = sid;
+            state.mirrorAxis = [];
+            state.mirrorAxisLine = null;
+            state.mirrorAxisEditing = true;
+            sh.mirrorDraftAxis = null;
+            sh.mirrorAxisFinished = false;
+            sh.mirrorAxisCorner = null;
+          }
+          const idx = +target.getAttribute('data-point-index');
+          if(state.mirrorAxis.length>=2) state.mirrorAxis=[];
+          if(!state.mirrorAxis.includes(idx)) state.mirrorAxis.push(idx);
+          state.mirrorAxisLine = null;
+          sh.mirrorDraftAxis = null;
+          sh.mirrorAxisFinished = false;
+          sh.mirrorAxisCorner = null;
+          state.mirrorAxisEditing = true;
+          if(state.mirrorAxis.length===2){
+            const A = sh.points[state.mirrorAxis[0]], B = sh.points[state.mirrorAxis[1]];
+            if(A && B) state.mirrorAxisLine = {A:{...A}, B:{...B}};
+          }
+        }
+      } else if(bodyId){
+        const shapeId = +bodyId;
+        if(shapeById(shapeId).mirrorOf){ /* ignore clicks on a linked mirror piece itself as a target */ }
+        else if(state.mirrorTargetId !== shapeId){
+          state.mirrorTargetId = shapeId;
+          restoreMirrorAxisForTarget(shapeId);
+        }
+      }
+      render(); return;
+    }
+
+    if(state.tool==='merge'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const shapeId=+ptShapeId, idx=+target.getAttribute('data-point-index');
+        const m = state.merge;
+        m.mergeError = null;
+        if(m.aShapeId===null){ m.joined=false; m.aShapeId=shapeId; m.aIdx=[idx]; m.bShapeId=null; m.bIdx=[]; }
+        else if(shapeId===m.aShapeId){
+          if(m.aIdx.length>=2){ m.joined=false; m.aIdx=[idx]; m.bShapeId=null; m.bIdx=[]; }
+          else if(!m.aIdx.includes(idx)) m.aIdx.push(idx);
+        } else if(m.aIdx.length===2 && m.bShapeId===null && shapeId!==m.aShapeId){
+          m.bShapeId=shapeId; m.bIdx=[idx];
+        } else if(shapeId===m.bShapeId){
+          if(m.bIdx.length>=2) m.bIdx=[idx];
+          else if(!m.bIdx.includes(idx)) m.bIdx.push(idx);
+        }
+      }
+      render(); return;
+    }
+
+    if(state.tool==='fold'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const fs = state.foldSelection;
+      if(ptShapeId!==null && +ptShapeId===fs.shapeId){
+        const idx = +target.getAttribute('data-point-index');
+        if(fs.indices.length>=2) fs.indices=[];
+        if(!fs.indices.includes(idx)) fs.indices.push(idx);
+      } else if(bodyId){ fs.shapeId=+bodyId; fs.indices=[]; }
+      render(); return;
+    }
+
+    if(state.tool==='distribute'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const ds = state.distributeSel;
+      const s = ds.shapeId !== null ? shapeById(ds.shapeId) : null;
+      if(s && s.mirrorOf) { render(); return; }
+      if(ptShapeId!==null && ds.shapeId!==null && +ptShapeId===ds.shapeId){
+        const idx = +target.getAttribute('data-point-index');
+        if(ds.indices.length>=2) ds.indices=[];
+        if(!ds.indices.includes(idx)) ds.indices.push(idx);
+      } else if(bodyId){
+        const sh = shapeById(+bodyId);
+        if(sh && !sh.mirrorOf) ds.shapeId = +bodyId;
+        else ds.shapeId = null;
+        ds.indices = [];
+      }
+      render();
+      return;
+    }
+
+    if(state.tool==='slash'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const sl = state.slash;
+      if(ptShapeId!==null && +ptShapeId===sl.shapeId){
+        const idx = +target.getAttribute('data-point-index');
+        if(sl.indices.length>=2) sl.indices=[];
+        if(!sl.indices.includes(idx)) sl.indices.push(idx);
+      } else if(bodyId){ sl.shapeId=+bodyId; sl.indices=[]; }
+      render(); return;
+    }
+
+    if(state.tool==='foldunfold'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const fc = state.foldCrop;
+      if(bodyId && fc.shapeId!==null && +bodyId!==fc.shapeId){
+        fc.shapeId=+bodyId; fc.indices=[]; fc.side=null; fc.foldError=null; render(); return;
+      }
+      if(ptShapeId!==null){
+        const sid = +ptShapeId;
+        if(fc.shapeId===null || fc.shapeId!==sid){
+          fc.shapeId = sid;
+          fc.indices = [];
+          fc.side = null;
+          fc.foldError = null;
+        }
+      } else if(bodyId && fc.shapeId===null){
+        fc.shapeId=+bodyId; fc.indices=[]; fc.side=null; fc.foldError=null;
+      }
+      const s = fc.shapeId!==null ? shapeById(fc.shapeId) : null;
+      if(s && s.foldInfo){
+        fc.shapeId = s.id;
+        render();
+        return;
+      }
+      if(ptShapeId!==null && fc.shapeId!==null && +ptShapeId===fc.shapeId){
+        const idx = +target.getAttribute('data-point-index');
+        if(fc.indices.length>=2){ fc.indices=[]; fc.side=null; }
+        if(!fc.indices.includes(idx)) fc.indices.push(idx);
+        if(fc.indices.length===2 && s){
+          const {forward, backward} = foldSets(s, fc.indices[0], fc.indices[1]);
+          fc.side = forward.length<=backward.length ? 'forward' : 'backward';
+        }
+      } else if(bodyId && fc.shapeId!==null && +bodyId===fc.shapeId){
+        fc.indices=[]; fc.side=null; fc.foldError=null;
+      }
+      render(); return;
+    }
+
+    if(state.tool==='split'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const sp = state.split;
+      if(sp.shapeId===null){
+        if(bodyId){ sp.shapeId=+bodyId; sp.startIdx=null; sp.endIdx=null; sp.midPoints=[]; sp.curveFlags=[]; }
+        render(); return;
+      }
+      if(sp.endIdx!==null){ render(); return; } // already finished picking, waiting on Split/Reset button
+      if(ptShapeId!==null && +ptShapeId===sp.shapeId){
+        const idx = +target.getAttribute('data-point-index');
+        if(sp.startIdx===null){ sp.startIdx = idx; }
+        else if(idx!==sp.startIdx){ sp.curveFlags.push(sp.curveMode); sp.endIdx = idx; }
+        render(); return;
+      }
+      if(sp.startIdx!==null){
+        const near = findNearestVertex(pos);
+        const pt = near ? {x:near.point.x, y:near.point.y} : pos;
+        sp.curveFlags.push(sp.curveMode);
+        sp.midPoints.push(pt);
+      }
+      render(); return;
+    }
+
+    if(state.tool==='align'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const sid = +ptShapeId;
+        const sh = shapeById(sid);
+        const vtx = +target.getAttribute('data-point-index');
+        if(sh && !sh.mirrorOf){
+          const sc = segCount(sh);
+          let ei = vtx;
+          if(!sh.closed){
+            if(vtx <= 0) ei = 0;
+            else if(vtx >= sh.points.length - 1) ei = Math.max(0, sc - 1);
+            else ei = vtx;
+          } else {
+            ei = ((vtx % sc) + sc) % sc;
+          }
+          state.alignSel.shapeId = sid;
+          state.alignSel.edgeIndex = ei;
+          state.alignSel.cutlineIndex = null;
+          state.selectedShapeId = sid;
+          state.selectedEdge = {shapeId:sid, index:ei};
+          state.selectedPointIndex = null;
+          state.selectedCutline = null;
+          state.alignSel.targetDeg = Math.round(edgeDirectionDeg(sh, ei) * 10) / 10;
+        }
+        render();
+        return;
+      }
+      const clShape = target.getAttribute('data-shape-cutline');
+      if(clShape!==null && target.hasAttribute('data-cutline-index')){
+        const sid = +clShape, li = +target.getAttribute('data-cutline-index');
+        const sh = shapeById(sid);
+        state.alignSel.shapeId = sid;
+        state.alignSel.cutlineIndex = li;
+        state.alignSel.edgeIndex = null;
+        state.selectedShapeId = sid;
+        state.selectedEdge = null;
+        state.selectedCutline = {shapeId:sid, li};
+        state.selectedPointIndex = null;
+        if(sh && sh.internalLines && sh.internalLines[li]){
+          state.alignSel.targetDeg = Math.round(cutlineDirectionDeg(sh.internalLines[li]) * 10) / 10;
+        }
+        render();
+        return;
+      }
+      let sid = null, ei = null;
+      const edgeId = target.getAttribute('data-shape-edge');
+      if(edgeId!==null && target.hasAttribute('data-edge-index')){
+        sid = +edgeId;
+        ei = +target.getAttribute('data-edge-index');
+      } else {
+        const ep = pickEdgeAtClick(pos, false);
+        if(ep && ep.dist <= cmToPx(3.5)) { sid = ep.shapeId; ei = ep.edgeIndex; }
+      }
+      if(sid!=null && ei!=null){
+        state.alignSel.shapeId = sid;
+        state.alignSel.edgeIndex = ei;
+        state.alignSel.cutlineIndex = null;
+        state.selectedShapeId = sid;
+        state.selectedEdge = {shapeId:sid, index:ei};
+        state.selectedPointIndex = null;
+        state.selectedCutline = null;
+        const sh = shapeById(sid);
+        if(sh) state.alignSel.targetDeg = Math.round(edgeDirectionDeg(sh, ei) * 10) / 10;
+        render();
+        return;
+      }
+      const bodyId = target.getAttribute('data-shape-body');
+      if(bodyId){
+        state.alignSel.shapeId = +bodyId;
+        state.selectedShapeId = +bodyId;
+        state.alignSel.edgeIndex = null;
+        state.alignSel.cutlineIndex = null;
+        state.selectedEdge = null;
+        render();
+        return;
+      }
+      render();
+      return;
+    }
+
+    if(state.tool==='offset'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const idx = +target.getAttribute('data-point-index');
+        const sid = +ptShapeId;
+        const of = state.offsetSel;
+        if(of.shapeId!==sid){ of.shapeId=sid; of.edgeAmounts={}; of.rangeIndices=[idx]; }
+        else if(of.rangeIndices.length>=2){ of.rangeIndices=[idx]; }
+        else if(!of.rangeIndices.includes(idx)){ of.rangeIndices.push(idx); }
+        state.selectedShapeId = sid;
+        state.selectedPointIndex = null;
+        state.selectedEdge = null;
+        render();
+        return;
+      }
+      const edgeId = target.getAttribute('data-shape-edge');
+      if(edgeId!==null && target.hasAttribute('data-edge-index')){
+        const sid = +edgeId;
+        if(state.offsetSel.shapeId!==sid){ state.offsetSel = {shapeId:sid, edgeAmounts:{}, rangeIndices:[]}; }
+        state.selectedShapeId = sid;
+        state.selectedEdge = {shapeId:sid, index:+target.getAttribute('data-edge-index')};
+        state.selectedPointIndex = null;
+        render();
+        return;
+      }
+      const bodyId = target.getAttribute('data-shape-body');
+      if(bodyId && +bodyId!==state.offsetSel.shapeId){
+        state.offsetSel = {shapeId:+bodyId, edgeAmounts:{}, rangeIndices:[]};
+        state.selectedShapeId = +bodyId;
+        state.selectedEdge = null;
+      }
+      render(); return;
+    }
+
+    if(state.tool==='transform'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const tr = state.transformSel;
+      if(ptShapeId!==null && tr.shapeId===+ptShapeId){
+        tr.pivotIdx = +target.getAttribute('data-point-index');
+        state.selectedPointIndex = null;
+        state.selectedEdge = null;
+      } else if(bodyId){
+        tr.shapeId = +bodyId;
+        tr.pivotIdx = null;
+        state.selectedShapeId = tr.shapeId;
+        state.selectedPointIndex = null;
+        state.selectedEdge = null;
+      }
+      rightPanelTab = 'properties';
+      render(); return;
+    }
+
+    if(state.tool==='fillet'){
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const fl = state.filletSel;
+      if(ptShapeId!==null && +ptShapeId===fl.shapeId){
+        fl.pointIdx = +target.getAttribute('data-point-index');
+      } else if(bodyId){ fl.shapeId=+bodyId; fl.pointIdx=null; }
+      render(); return;
+    }
+
+    if(state.tool==='dart'){
+      const dt = state.dartSel;
+      if(dt.mode==='create'){
+        const edgeId = target.getAttribute('data-shape-edge');
+        if(edgeId!==null && target.hasAttribute('data-edge-index')){
+          const s = shapeById(+edgeId);
+          const i = +target.getAttribute('data-edge-index');
+          dt.shapeId = +edgeId; dt.edgeIdx = i;
+          dt.distVal = +(pxToCm(edgeArcLengthPx(s,i))/2).toFixed(2); // default to the edge's midpoint
+          render();
+        }
+        return;
+      }
+      const ptShapeId = target.getAttribute('data-shape-point');
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      if(ptShapeId!==null && +ptShapeId===dt.shapeId){
+        const idx = +target.getAttribute('data-point-index');
+        if(dt.tipIdx===null) dt.tipIdx = idx;
+        else if(dt.newIdx===null && idx!==dt.tipIdx) dt.newIdx = idx;
+      } else if(bodyId){ dt.shapeId=+bodyId; dt.tipIdx=null; dt.newIdx=null; }
+      render(); return;
+    }
+
+    if(state.tool==='button'){
+      const bs = state.buttonSel;
+      const existingId = target.getAttribute('data-button-point');
+      if(existingId!==null && target.hasAttribute('data-button-index')){
+        const s = shapeById(+existingId);
+        const bi = +target.getAttribute('data-button-index');
+        bs.shapeId = +existingId;
+        bs.selectedIdx = bi;
+        if(s && s.buttonPoints[bi]) state.drag = {type:'button', shapeId:+existingId, index:bi, startMouse:pos, startPoint:{...s.buttonPoints[bi]}};
+        render(); return;
+      }
+      const edgeId = target.getAttribute('data-shape-edge');
+      if(edgeId!==null && target.hasAttribute('data-edge-index')){
+        const s = shapeById(+edgeId);
+        bs.shapeId = +edgeId;
+        bs.refEdgeIdx = +target.getAttribute('data-edge-index');
+        bs.travelVal = s ? +pxToCm(edgeArcLengthPx(s, bs.refEdgeIdx)/2).toFixed(2) : 0;
+        bs.selectedIdx = null;
+        render(); return;
+      }
+      const shapeId = resolvePieceInteriorShapeId(pos, target);
+      if(shapeId){
+        const s = shapeById(shapeId);
+        if(s && !s.mirrorOf){
+          if(!s.buttonPoints) s.buttonPoints = [];
+          let pt = {x:pos.x, y:pos.y};
+          if(state.snapEnabled) pt = snapToGrid(pt);
+          if(state.guides.length) pt = snapToGuides(pt);
+          s.buttonPoints.push({id:uid(), x:pt.x, y:pt.y, label:'Button '+(s.buttonPoints.length+1), pointGrade:emptyPointGrade()});
+          bs.shapeId = s.id;
+          bs.selectedIdx = s.buttonPoints.length-1;
+          bs.refEdgeIdx = null;
+        }
+      }
+      render(); return;
+    }
+
+    if(state.tool==='cutline'){
+      const onExistingCutline = target && target.getAttribute && (
+        target.hasAttribute('data-cutline-point') ||
+        target.hasAttribute('data-shape-cutline') ||
+        target.hasAttribute('data-cutline-control'));
+      if(!onExistingCutline){
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      const cl = state.cutline;
+      if(cl.shapeId===null){
+        const sid = resolvePieceInteriorShapeId(pos, target) || (bodyId ? +bodyId : null);
+        if(sid){ cl.shapeId=sid; cl.points=[]; cl.segCurve=[]; }
+        render(); return;
+      }
+      let pt;
+      const btnShapeId = target.getAttribute('data-button-point');
+      if(btnShapeId!==null && +btnShapeId===cl.shapeId && target.hasAttribute('data-button-index')){
+        const s = shapeById(cl.shapeId);
+        const bi = +target.getAttribute('data-button-index');
+        const bp = s && s.buttonPoints && s.buttonPoints[bi];
+        pt = bp ? {x:bp.x, y:bp.y} : {x:pos.x, y:pos.y};
+      } else {
+        const near = findNearestCutlineSnapWithin(pos, cmToPxAbs(1.2), cl.shapeId);
+        pt = near ? {x:near.point.x, y:near.point.y} : {x:pos.x, y:pos.y};
+      }
+      if(cl.points.length>0) cl.segCurve.push(cl.curveMode);
+      cl.points.push(pt);
+      render(); return;
+      }
+    }
+
+    if(state.tool==='trace2' || state.tool==='trace'){
+      traceCanvasClick(pos, target, e.altKey);
+      render();
+      return;
+    }
+
+    if(state.tool==='delete'){
+      let pick = null;
+      if(target && target.getAttribute){
+        const ptShapeId = target.getAttribute('data-shape-point');
+        if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+          pick = {action:'point', shapeId:+ptShapeId, index:+target.getAttribute('data-point-index')};
+        }
+      }
+      if(!pick) pick = resolveSelectClick(pos, target, e.altKey);
+      if(pick && pick.action==='point'){
+        const sh = shapeById(pick.shapeId);
+        if(sh) deletePointAt(sh, pick.index);
+        render();
+        return;
+      }
+      const bodyId = (pick && pick.action==='shape' ? pick.shapeId
+        : (target && target.getAttribute && (target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge'))));
+      if(bodyId!=null && bodyId!==''){
+        state.shapes = state.shapes.filter(s=>s.id!==+bodyId);
+        state.selectedShapeId = null;
+        state.selectedPointIndex = null;
+        render();
+      }
+      return;
+    }
+
+    const controlShapeId = target.getAttribute('data-shape-control');
+    if(controlShapeId){
+      const shape = shapeById(+controlShapeId); const idx = +target.getAttribute('data-control-index');
+      if(shape.mirrorOf) return;
+      ensureEdgeCubicControl(shape, idx);
+      const ctrl = shape.segControl[idx];
+      state.selectedShapeId = +controlShapeId;
+      state.selectedEdge = {shapeId:+controlShapeId, index:idx};
+      state.selectedPointIndex = null;
+      state.selectedCutline = null;
+      rightPanelTab = 'properties';
+      if(Array.isArray(ctrl)){
+        const sub = target.hasAttribute('data-control-sub') ? +target.getAttribute('data-control-sub') : 0;
+        state.drag = {type:'control', shapeId:+controlShapeId, index:idx, sub, startMouse:pos, start:{...ctrl[sub]}};
+      } else {
+        state.drag = {type:'control', shapeId:+controlShapeId, index:idx, sub:null, startMouse:pos, start:{...(ctrl||defaultControl(...edgeEndpoints(shape,idx)))}};
+      }
+      render();
+      return;
+    }
+    const grainShapeId = target.getAttribute('data-shape-grain');
+    if(grainShapeId){
+      const shape = shapeById(+grainShapeId);
+      if(shape.mirrorOf) return;
+      ensureShapeGrainline(shape);
+      const end = target.getAttribute('data-grain-end');
+      state.selectedShapeId = +grainShapeId;
+      state.selectedPointIndex = null;
+      state.selectedEdge = null;
+      rightPanelTab = 'properties';
+      if(state.tool !== 'select'){ state.tool = 'select'; state.ribbonToolId = 'select'; }
+      state.drag = {type:'grain', shapeId:+grainShapeId, end, startMouse:pos, start:{...shape.grainline[end]}};
+      return;
+    }
+    const clPointShapeId = target.getAttribute('data-cutline-point');
+    if(clPointShapeId){
+      beginCutlinePointDrag(+clPointShapeId, +target.getAttribute('data-cutline-line'),
+        +target.getAttribute('data-cutline-pt-index'), pos);
+      render();
+      return;
+    }
+    const clCtrlShapeId = target.getAttribute('data-cutline-control');
+    if(clCtrlShapeId){
+      const shape = shapeById(+clCtrlShapeId);
+      const li = +target.getAttribute('data-cutline-line'), si = +target.getAttribute('data-cutline-ctrl-index');
+      const sub = +target.getAttribute('data-cutline-ctrl-sub');
+      const c = shape.internalLines[li].segControl[si][sub];
+      state.drag = {type:'cutline-control', shapeId:+clCtrlShapeId, li, si, sub, startMouse:pos, start:{...c}};
+      return;
+    }
+    const clLineShapeId = target.getAttribute('data-shape-cutline');
+    if(clLineShapeId && (state.tool==='select' || state.tool==='cutline' || state.tool==='move')){
+      if(beginCutlineLineDrag(+clLineShapeId, +target.getAttribute('data-cutline-index'), pos)){
+        render();
+        return;
+      }
+    }
+
+    if(state.tool==='move'){
+      const pick = resolveSelectClick(pos, target, e.altKey);
+      if(pick){
+        const shape = shapeById(pick.shapeId);
+        if(shape && shape.mirrorOf){ render(); return; }
+        if(pick.action==='cutline-point'){
+          if(beginCutlinePointDrag(pick.shapeId, pick.li, pick.pi, pos)){
+            render();
+            return;
+          }
+        }
+        if(pick.action==='point'){
+          state.selectedShapeId = pick.shapeId;
+          state.selectedPointIndex = pick.index;
+          state.selectedEdge = null;
+          state.selectedCutline = null;
+          rightPanelTab = 'properties';
+          if(e.ctrlKey || e.metaKey){
+            if(shape.pointSticks) delete shape.pointSticks[pick.index];
+            if(beginSelectShapeDrag(pick.shapeId, pos, {moveGrabIndex: pick.index})){
+              render();
+              return;
+            }
+          } else if(isVertexMoveStuck(shape, pick.index)){
+            render();
+            return;
+          } else if(startSelectPointDrag(pick.shapeId, pick.index, pos)){
+            render();
+            return;
+          }
+          render();
+          return;
+        }
+        if(pick.action==='shape'){
+          const sh = shapeById(pick.shapeId);
+          const clNear = sh ? pickNearestInternalCutline(sh, pos, cmToPx(2.8)) : null;
+          if(clNear && beginCutlineLineDrag(pick.shapeId, clNear.li, pos)){
+            render();
+            return;
+          }
+          if(sh && sh.internalLines && sh.internalLines.length){
+            applyShapeSelection(pick.shapeId);
+            render();
+            return;
+          }
+          applyShapeSelection(pick.shapeId);
+          state.selectedPointIndex = null;
+          state.selectedEdge = null;
+          state.selectedCutline = null;
+          rightPanelTab = 'properties';
+          beginSelectShapeDrag(pick.shapeId, pos);
+          render();
+          return;
+        }
+      }
+      state.drag = {type:'marquee', startMouse:pos, current:pos};
+      render();
+      return;
+    }
+
+    if(state.tool==='select'){
+      const pick = resolveSelectClick(pos, target, e.altKey);
+      if(pick){
+        const shape = shapeById(pick.shapeId);
+        if(shape && shape.mirrorOf){ render(); return; }
+        if(pick.action==='cutline-point'){
+          if(beginCutlinePointDrag(pick.shapeId, pick.li, pick.pi, pos)){
+            rightPanelTab = 'properties';
+            render();
+            return;
+          }
+        }
+        if(pick.action==='point'){
+          if(startSelectPointDrag(pick.shapeId, pick.index, pos)){
+            rightPanelTab = 'properties';
+            render();
+            return;
+          }
+        } else if(pick.action==='edge'){
+          state.selectedPointIndex = null;
+          state.selectedCutline = null;
+          applyShapeSelection(pick.shapeId, false);
+          state.selectedEdge = {shapeId:pick.shapeId, index:pick.edgeIndex};
+          rightPanelTab = 'properties';
+          beginSelectShapeDrag(pick.shapeId, pos);
+          render();
+          return;
+        } else if(pick.action==='shape'){
+          const sh = shapeById(pick.shapeId);
+          const clNear = sh ? pickNearestInternalCutline(sh, pos, cmToPx(2.8)) : null;
+          if(clNear && beginCutlineLineDrag(pick.shapeId, clNear.li, pos)){
+            render();
+            return;
+          }
+          if(sh && sh.internalLines && sh.internalLines.length){
+            applyShapeSelection(pick.shapeId);
+            rightPanelTab = 'properties';
+            render();
+            return;
+          }
+          applyShapeSelection(pick.shapeId);
+          state.selectedPointIndex = null;
+          state.selectedEdge = null;
+          state.selectedCutline = null;
+          rightPanelTab = 'properties';
+          beginSelectShapeDrag(pick.shapeId, pos);
+          render();
+          return;
+        }
+      }
+      state.selectedShapeId=null; state.selectedPointIndex=null; state.selectedEdge=null; state.selectedCutline=null;
+      state.multiSelect = [];
+      state.drag = {type:'marquee', startMouse:pos, current:pos};
+      render();
+      return;
+    }
+  });
+
+  svg.addEventListener('dblclick',(e)=>{
+    const pos = mousePos(e);
+    if(canvasPointerOnEmptySpace(pos, e.target, e.altKey)){
+      selectTool('pan');
+      e.preventDefault();
+      return;
+    }
+    if(state.tool==='select'){
+      const pos = mousePos(e);
+      const pick = resolveSelectClick(pos, e.target, e.altKey);
+      if(pick && pick.action==='edge'){
+        e.preventDefault();
+        const shape = shapeById(pick.shapeId);
+        if(shape && !shape.mirrorOf){
+          toggleShapeEdgeCurve(shape, pick.edgeIndex);
+          applyShapeSelection(shape.id, false);
+          state.selectedEdge = {shapeId:shape.id, index:pick.edgeIndex};
+          state.selectedPointIndex = null;
+          rightPanelTab = 'properties';
+          render();
+        }
+        return;
+      }
+    }
+    if(state.tool!=='draw' || !state.draw || state.draw.points.length<2) return;
+    e.preventDefault();
+    const wantClosed = state.drawPreset==='closed' || state.drawRibbonKind==='polygon';
+    if(wantClosed && state.draw.points.length>=3) finishDrawAndContinueDrawing(true);
+    else finishDrawAndContinueDrawing(false);
+    render();
+  });
+
+  svg.addEventListener('mousemove',(e)=>{
+    const pos = mousePos(e);
+    document.getElementById('statX').textContent = pxToCm(pos.x).toFixed(1);
+    document.getElementById('statY').textContent = pxToCm(pos.y).toFixed(1);
+    if(updatePolylinePreviewFromMouse(pos) && !state.drag){
+      scheduleRender();
+      return;
+    }
+    if(!state.drag) return;
+    const dx=pos.x-state.drag.startMouse.x, dy=pos.y-state.drag.startMouse.y;
+    if(state.drag.type==='marquee' || state.drag.type==='grade-marquee'){ state.drag.current = pos; scheduleRender(); return; }
+    if(state.drag.type==='circle' || state.drag.type==='ellipse'){
+      state.drag.current = pos;
+      scheduleRender();
+      return;
+    }
+    if(state.drag.type==='mirror-axis'){
+      let cur = {x:pos.x, y:pos.y};
+      if(state.snapEnabled) cur = snapToGrid(cur);
+      if(state.guides.length) cur = snapToGuides(cur);
+      state.drag.current = cur;
+      scheduleRender();
+      return;
+    }
+    if(state.drag.type==='pan'){
+      const p0 = svgPointFromClient(state.drag.startClient.x, state.drag.startClient.y);
+      const p1 = svgPointFromClient(e.clientX, e.clientY);
+      view.x = state.drag.startView.x - (p1.x - p0.x);
+      view.y = state.drag.startView.y - (p1.y - p0.y);
+      applyView();
+      return;
+    }
+    if(state.drag.type==='placement'){
+      const p = markerPlacementById(state.drag.placementId);
+      if(p){
+        p.x = state.drag.startX + pxToCmAbs(dx);
+        p.y = state.drag.startY + pxToCmAbs(dy);
+        if(state.marker.lengthMode==='auto') fitMarkerLength();
+      }
+      scheduleRender(); return;
+    }
+    if(state.drag.type==='guide'){
+      const gd = state.guides.find(g=>g.id===state.drag.guideId);
+      if(gd){
+        let newPos = gd.type==='v' ? state.drag.startPos+dx : state.drag.startPos+dy;
+        // stick to the nearest pattern point's x (for a vertical guide) or y (for a horizontal
+        // guide) once the guide gets within 0.5cm of it, so guides can be placed exactly on a
+        // point without needing to zoom in and eyeball it
+        const stickPx = cmToPx(0.5);
+        let stuck = null, stuckDist = Infinity;
+        state.shapes.forEach(s=>{
+          s.points.forEach(p=>{
+            const coord = gd.type==='v' ? p.x : p.y;
+            const d = Math.abs(coord-newPos);
+            if(d<=stickPx && d<stuckDist){ stuck = coord; stuckDist = d; }
+          });
+        });
+        if(stuck!==null) newPos = stuck;
+        else if(state.snapEnabled) newPos = snapToGrid1D(newPos);
+        gd.pos = newPos;
+      }
+      scheduleRender(); return;
+    }
+    if(state.drag.type==='multishape'){
+      Object.keys(state.drag.snaps).forEach(id=>{
+        const s = shapeById(+id);
+        const snap = state.drag.snaps[id];
+        s.points = snap.points.map(p=>({x:p.x+dx,y:p.y+dy}));
+        s.grainline = snap.grainline ? {a:{x:snap.grainline.a.x+dx,y:snap.grainline.a.y+dy}, b:{x:snap.grainline.b.x+dx,y:snap.grainline.b.y+dy}} : null;
+        s.segControl = snap.controls.map(c=>{
+          if(!c) return null;
+          return Array.isArray(c) ? [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}] : {x:c.x+dx,y:c.y+dy};
+        });
+        if(s.internalLines && snap.cutlines){
+          s.internalLines.forEach((l,li)=>{
+            const start = snap.cutlines[li];
+            if(start) l.points = start.map(p=>({x:p.x+dx,y:p.y+dy}));
+            const startCtrl = snap.cutlineControls && snap.cutlineControls[li];
+            if(startCtrl) l.segControl = startCtrl.map(c=>{
+              if(!c) return null;
+              return Array.isArray(c) ? [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}] : {x:c.x+dx,y:c.y+dy};
+            });
+          });
+        }
+        if(s.buttonPoints && snap.buttonPoints){
+          s.buttonPoints.forEach((bp,bi)=>{
+            const start = snap.buttonPoints[bi];
+            if(start){ bp.x = start.x+dx; bp.y = start.y+dy; }
+          });
+        }
+      });
+      scheduleRender(); return;
+    }
+    const shape = shapeById(state.drag.shapeId);
+    if(state.drag.type==='button'){
+      let np = {x:state.drag.startPoint.x+dx, y:state.drag.startPoint.y+dy};
+      if(state.snapEnabled) np = snapToGrid(np);
+      if(state.guides.length) np = snapToGuides(np); else state.activeSnapGuideIds=[];
+      if(shape && shape.buttonPoints && shape.buttonPoints[state.drag.index]){
+        const old = {x:shape.buttonPoints[state.drag.index].x, y:shape.buttonPoints[state.drag.index].y};
+        shape.buttonPoints[state.drag.index].x = np.x;
+        shape.buttonPoints[state.drag.index].y = np.y;
+        moveGluedCutlinePoints(shape, old, np, cmToPxAbs(0.2));
+      }
+      scheduleRender(); return;
+    }
+    if(state.drag.type==='point'){
+      let np = {x:state.drag.startPoint.x+dx, y:state.drag.startPoint.y+dy};
+      if(e.shiftKey) np = angleSnapPoint(shape, state.drag.index, np);
+      if(state.snapEnabled) np = snapToGrid(np);
+      if(state.guides.length) np = snapToGuides(np); else state.activeSnapGuideIds=[];
+      if(state.tool==='move'){
+        const stick = findNearestStickVertex(np, shape.id, state.drag.index, cmToPxAbs(1.5));
+        if(stick) np = {x:stick.point.x, y:stick.point.y};
+      }
+      const actualDx = np.x - shape.points[state.drag.index].x, actualDy = np.y - shape.points[state.drag.index].y;
+      const oldVtx = {x:shape.points[state.drag.index].x, y:shape.points[state.drag.index].y};
+      shape.points[state.drag.index] = np;
+      moveGluedCutlinePoints(shape, oldVtx, np, cmToPxAbs(0.2));
+      // Carry this point's curve handles along with it on both adjacent edges — otherwise a handle
+      // stays behind at its old absolute position while the point it's supposed to shape moves away,
+      // which is what made the curve look like it wasn't responding to the drag at all. For a two-
+      // handle (cubic) curve only the one handle nearest this point moves; for a legacy single
+      // (quadratic) handle — shared by both ends of that edge — the whole handle moves with it.
+      const n = shape.points.length, idx = state.drag.index;
+      if(shape.segControl){
+        const nSegs = segCount(shape);
+        const inSeg = (idx-1+n)%n; // edge ending at this point
+        if((shape.closed || idx>0) && inSeg<nSegs && shape.segCurve && shape.segCurve[inSeg]){
+          const c = shape.segControl[inSeg];
+          if(Array.isArray(c)) c[1] = {x:c[1].x+actualDx, y:c[1].y+actualDy};
+          else if(c) shape.segControl[inSeg] = {x:c.x+actualDx, y:c.y+actualDy};
+        }
+        const outSeg = idx; // edge starting at this point
+        if((shape.closed || idx<n-1) && outSeg<nSegs && shape.segCurve && shape.segCurve[outSeg]){
+          const c = shape.segControl[outSeg];
+          if(Array.isArray(c)) c[0] = {x:c[0].x+actualDx, y:c[0].y+actualDy};
+          else if(c) shape.segControl[outSeg] = {x:c.x+actualDx, y:c.y+actualDy};
+        }
+      }
+    }
+    else if(state.drag.type==='shape'){
+      let sdx = dx, sdy = dy;
+      if(state.tool==='move' && state.drag.moveGrabIndex != null){
+        const gi = state.drag.moveGrabIndex;
+        const gs = state.drag.startPoints[gi];
+        if(gs){
+          const stick = findNearestStickVertex({x:gs.x+sdx, y:gs.y+sdy}, state.drag.shapeId, gi, cmToPxAbs(1.5));
+          if(stick){
+            sdx = stick.point.x - gs.x;
+            sdy = stick.point.y - gs.y;
+          }
+        }
+      }
+      shape.points = state.drag.startPoints.map(p=>({x:p.x+sdx,y:p.y+sdy}));
+      shape.grainline = state.drag.startGrainline ? {
+        a: {x:state.drag.startGrainline.a.x+sdx, y:state.drag.startGrainline.a.y+sdy},
+        b: {x:state.drag.startGrainline.b.x+sdx, y:state.drag.startGrainline.b.y+sdy}
+      } : null;
+      shape.segControl = state.drag.startControls.map(c=>{
+        if(!c) return null;
+        if(Array.isArray(c)) return [{x:c[0].x+sdx,y:c[0].y+sdy},{x:c[1].x+sdx,y:c[1].y+sdy}];
+        return {x:c.x+sdx, y:c.y+sdy};
+      });
+      if(shape.internalLines && state.drag.startCutlines){
+        shape.internalLines.forEach((l,li)=>{
+          const start = state.drag.startCutlines[li];
+          if(start) l.points = start.map(p=>({x:p.x+sdx,y:p.y+sdy}));
+          const startCtrl = state.drag.startCutlineControls && state.drag.startCutlineControls[li];
+          if(startCtrl) l.segControl = startCtrl.map(c=>{
+            if(!c) return null;
+            return Array.isArray(c) ? [{x:c[0].x+sdx,y:c[0].y+sdy},{x:c[1].x+sdx,y:c[1].y+sdy}] : {x:c.x+sdx, y:c.y+sdy};
+          });
+        });
+      }
+      if(shape.buttonPoints && state.drag.startButtonPoints){
+        shape.buttonPoints.forEach((bp,bi)=>{
+          const start = state.drag.startButtonPoints[bi];
+          if(start){ bp.x = start.x+sdx; bp.y = start.y+sdy; }
+        });
+      }
+      if(shape.mergeHalves && state.drag.startMergeHalves){
+        shiftMergeHalvesFromSnapshot(shape.mergeHalves, state.drag.startMergeHalves, sdx, sdy);
+      }
+      applyMirrorDraftDrag(shape, sdx, sdy, state.drag.startMirrorAxis);
+    }
+    else if(state.drag.type==='control'){
+      const np = {x:state.drag.start.x+dx, y:state.drag.start.y+dy};
+      if(state.drag.sub!==null) shape.segControl[state.drag.index][state.drag.sub] = np;
+      else shape.segControl[state.drag.index] = np;
+    }
+    else if(state.drag.type==='grain'){
+      shape.grainline[state.drag.end] = {x:state.drag.start.x+dx, y:state.drag.start.y+dy};
+    }
+    else if(state.drag.type==='cutline-point'){
+      let np = {x:state.drag.start.x+dx, y:state.drag.start.y+dy};
+      if(state.snapEnabled) np = snapToGrid(np);
+      if(state.guides.length) np = snapToGuides(np); else state.activeSnapGuideIds=[];
+      if(e.shiftKey){
+        const stick = findNearestCutlineSnapWithin(np, cmToPxAbs(1.2), shape.id);
+        if(stick) np = {x:stick.point.x, y:stick.point.y};
+      }
+      const pi = state.drag.pi;
+      const line = shape.internalLines[state.drag.li];
+      line.points[pi] = {x:np.x, y:np.y, pointGrade: state.drag.startPointGrade || emptyPointGrade()};
+    }
+    else if(state.drag.type==='cutline-control'){
+      shape.internalLines[state.drag.li].segControl[state.drag.si][state.drag.sub] = {x:state.drag.start.x+dx, y:state.drag.start.y+dy};
+    }
+    else if(state.drag.type==='cutline-move'){
+      const line = shape.internalLines[state.drag.li];
+      line.points = state.drag.startPoints.map(p=>({x:p.x+dx, y:p.y+dy}));
+      if(line.segControl) line.segControl = state.drag.startControls.map(c=>{
+        if(!c) return null;
+        return Array.isArray(c) ? [{x:c[0].x+dx,y:c[0].y+dy},{x:c[1].x+dx,y:c[1].y+dy}] : {x:c.x+dx,y:c.y+dy};
+      });
+    }
+    scheduleRender();
+  });
+  window.addEventListener('mouseup', ()=>{
+    if(state.drag && state.drag.type==='marquee'){
+      const a=state.drag.startMouse, b=state.drag.current;
+      const dragDist = Math.hypot(b.x-a.x, b.y-a.y);
+      if(dragDist>8){
+        const minX=Math.min(a.x,b.x), maxX=Math.max(a.x,b.x), minY=Math.min(a.y,b.y), maxY=Math.max(a.y,b.y);
+        const hit = state.shapes.filter(s=>{
+          const bb = getBBox(s.points);
+          return bb.x < maxX && bb.x+bb.w > minX && bb.y < maxY && bb.y+bb.h > minY;
+        }).map(s=>s.id);
+        state.multiSelect = hit;
+        state.selectedShapeId = hit.length===1 ? hit[0] : null;
+      }
+      state.drag = null;
+      commitDragHistory();
+      render();
+      return;
+    }
+    if(state.drag && state.drag.type==='grade-marquee'){
+      const a=state.drag.startMouse, b=state.drag.current;
+      const dragDist = Math.hypot(b.x-a.x, b.y-a.y);
+      if(dragDist>8){
+        const minX=Math.min(a.x,b.x), maxX=Math.max(a.x,b.x), minY=Math.min(a.y,b.y), maxY=Math.max(a.y,b.y);
+        let shape = state.selectedShapeId ? shapeById(state.selectedShapeId) : null;
+        if(!shape){
+          const hit = state.shapes.filter(s=>{
+            if(s.mirrorOf) return false;
+            const bb = getBBox(s.points);
+            return bb.x < maxX && bb.x+bb.w > minX && bb.y < maxY && bb.y+bb.h > minY;
+          });
+          if(hit.length) shape = hit[0];
+        }
+        if(shape){
+          state.selectedShapeId = shape.mirrorOf ? shape.mirrorOf.sourceId : shape.id;
+          shape = shapeById(state.selectedShapeId);
+          const idxs = collectGradeCornersInRect(shape, minX, maxX, minY, maxY);
+          if(idxs.length){
+            state.gradeMultiCorners = idxs;
+            state.selectedPointIndex = idxs[0];
+            state.selectedEdge = null;
+            clearGradeSubSelections();
+          }
+        }
+      }
+      state.drag = null;
+      render();
+      return;
+    }
+    if(state.drag && state.drag.type==='pan'){
+      detachPanWindowMove();
+      state.drag = null;
+      if(svg) svg.style.cursor = (state.tool==='pan' || state.spacePanHeld) ? 'grab' : '';
+      return;
+    }
+    if(state.drag && (state.drag.type==='circle' || state.drag.type==='ellipse')){
+      const d = state.drag;
+      state.drag = null;
+      if(d.type==='circle'){
+        addCircleFromDrag(d.start.x, d.start.y, Math.hypot(d.current.x-d.start.x, d.current.y-d.start.y));
+      } else {
+        addEllipseFromDrag(d.start.x, d.start.y, d.current.x, d.current.y);
+      }
+      state.tool = 'select';
+      if(svg) svg.style.cursor = '';
+      render();
+      return;
+    }
+    if(state.drag && state.drag.type==='mirror-axis'){
+      const d = state.drag;
+      state.drag = null;
+      const segLen = Math.hypot(d.current.x-d.start.x, d.current.y-d.start.y);
+      if(segLen > 5){
+        state.mirrorAxisLine = {A:{...d.start}, B:{...d.current}};
+        state.mirrorAxis = [];
+        const s = shapeById(state.mirrorTargetId);
+        persistMirrorAxisOnShape(s);
+      }
+      render();
+      return;
+    }
+    const endedDrag = state.drag;
+    if(endedDrag && state.tool==='move'){
+      if(endedDrag.type==='point'){
+        const sh = shapeById(endedDrag.shapeId);
+        if(sh) recordMoveVertexStick(sh, endedDrag.index);
+      } else if(endedDrag.type==='shape' && endedDrag.moveGrabIndex != null){
+        const sh = shapeById(endedDrag.shapeId);
+        if(sh) recordMoveVertexStick(sh, endedDrag.moveGrabIndex);
+      }
+    }
+    state.drag=null;
+    if(endedDrag && endedDrag.type !== 'pan') commitDragHistory();
+    if(state.activeSnapGuideIds.length){ state.activeSnapGuideIds=[]; render(); }
+  });
+
+  document.addEventListener('click',(e)=>{
+    const uBtn = e.target.closest('#unitToggle button[data-u]');
+    if(!uBtn) return;
+    document.querySelectorAll('#unitToggle button').forEach(b=>b.classList.remove('active'));
+    uBtn.classList.add('active');
+    state.unit = uBtn.getAttribute('data-u');
+    render();
+  });
+
+  // ---------- export to scale (PDF) ----------
+  function sampleQuad(a,c,b,steps){
+    const pts=[];
+    for(let s=1;s<=steps;s++){
+      const t=s/steps, mt=1-t;
+      pts.push({x: mt*mt*a.x+2*mt*t*c.x+t*t*b.x, y: mt*mt*a.y+2*mt*t*c.y+t*t*b.y});
+    }
+    return pts;
+  }
+  function sampleCubic(a,c1,c2,b,steps){
+    const pts=[];
+    for(let s=1;s<=steps;s++){
+      const t=s/steps, mt=1-t;
+      pts.push({
+        x: mt*mt*mt*a.x + 3*mt*mt*t*c1.x + 3*mt*t*t*c2.x + t*t*t*b.x,
+        y: mt*mt*mt*a.y + 3*mt*mt*t*c1.y + 3*mt*t*t*c2.y + t*t*t*b.y
+      });
+    }
+    return pts;
+  }
+  function shapeOutlineCm(shape, offX, offY){
+    // returns array of {x,y} in cm (already offset), tracing the full outline including sampled curves
+    const n = shape.points.length, sc = segCount(shape);
+    const out = [{x:pxToCmAbs(shape.points[0].x)+offX, y:pxToCmAbs(shape.points[0].y)+offY}];
+    for(let i=0;i<sc;i++){
+      const a=shape.points[i], b=shape.points[(i+1)%n];
+      if(shape.segCurve[i]){
+        const ctrl = shape.segControl[i];
+        let pts;
+        if(Array.isArray(ctrl)) pts = sampleCubic(a,ctrl[0],ctrl[1],b,14);
+        else pts = sampleQuad(a, ctrl||defaultControl(a,b), b, 14);
+        pts.forEach(p=>out.push({x:pxToCmAbs(p.x)+offX, y:pxToCmAbs(p.y)+offY}));
+      } else {
+        out.push({x:pxToCmAbs(b.x)+offX, y:pxToCmAbs(b.y)+offY});
+      }
+    }
+    return out;
+  }
+  function drawShapesOnDoc(doc, offX, offY){
+    state.shapes.forEach(shape=>{
+      const outline = shapeOutlineCm(shape, offX, offY);
+      doc.setDrawColor(30,30,30);
+      doc.setLineWidth(0.025);
+      doc.setLineDashPattern([],0);
+      for(let i=0;i<outline.length-1;i++) doc.line(outline[i].x,outline[i].y,outline[i+1].x,outline[i+1].y);
+      if(shape.closed) doc.line(outline[outline.length-1].x,outline[outline.length-1].y,outline[0].x,outline[0].y);
+
+      doc.setDrawColor(210,140,60);
+      doc.setLineDashPattern([0.15,0.12],0);
+      buildSeamPolylines(shape).forEach(pts=>{
+        for(let k=0;k<pts.length-1;k++){
+          doc.line(pxToCmAbs(pts[k].x)+offX, pxToCmAbs(pts[k].y)+offY, pxToCmAbs(pts[k+1].x)+offX, pxToCmAbs(pts[k+1].y)+offY);
+        }
+      });
+      doc.setLineDashPattern([],0);
+
+      doc.setDrawColor(200,60,90);
+      doc.setLineWidth(0.03);
+      shape.notches.forEach(nt=>{
+        const {point:{x:px,y:py}, nx, ny, tx, ty} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
+        const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
+        const depthPx = nt.depth;
+        const halfW = (nt.width||cmToPx(0.25))/2;
+        const type = nt.type||'v';
+        const P = (x,y)=>[pxToCmAbs(x)+offX, pxToCmAbs(y)+offY];
+        if(type==='u'){
+          const p1={x:px-tx*halfW, y:py-ty*halfW}, p2={x:px+tx*halfW, y:py+ty*halfW};
+          const p1o={x:p1.x+inx*depthPx, y:p1.y+iny*depthPx}, p2o={x:p2.x+inx*depthPx, y:p2.y+iny*depthPx};
+          doc.line(...P(p1.x,p1.y), ...P(p1o.x,p1o.y));
+          doc.line(...P(p1o.x,p1o.y), ...P(p2o.x,p2o.y));
+          doc.line(...P(p2o.x,p2o.y), ...P(p2.x,p2.y));
+        } else if(type==='t'){
+          const tip = {x:px+inx*depthPx, y:py+iny*depthPx};
+          const c1 = {x:tip.x-tx*halfW, y:tip.y-ty*halfW}, c2 = {x:tip.x+tx*halfW, y:tip.y+ty*halfW};
+          doc.line(...P(px,py), ...P(tip.x,tip.y));
+          doc.line(...P(c1.x,c1.y), ...P(c2.x,c2.y));
+        } else if(type==='v'){
+          const vHalfW = halfW*0.4;
+          const p1={x:px-tx*vHalfW, y:py-ty*vHalfW}, p2={x:px+tx*vHalfW, y:py+ty*vHalfW};
+          const tip={x:px+inx*depthPx, y:py+iny*depthPx};
+          doc.line(...P(p1.x,p1.y), ...P(tip.x,tip.y));
+          doc.line(...P(tip.x,tip.y), ...P(p2.x,p2.y));
+        } else {
+          doc.line(...P(px,py), ...P(px+inx*depthPx, py+iny*depthPx));
+        }
+      });
+
+      if(shape.grainline && !shape.mirrorOf && !hasLiveMirror(shape.id)){
+        const A=shape.grainline.a, B=shape.grainline.b;
+        doc.setDrawColor(20,20,20);
+        doc.setLineWidth(0.02);
+        doc.line(pxToCmAbs(A.x)+offX,pxToCmAbs(A.y)+offY,pxToCmAbs(B.x)+offX,pxToCmAbs(B.y)+offY);
+      }
+
+      if(!shape.mirrorOf && !shape.isMirrorPiece){
+        const c = centroid(shape.points);
+        doc.setFontSize(10);
+        doc.setTextColor(60,60,60);
+        doc.text(shape.label, pxToCmAbs(c.x)+offX, pxToCmAbs(c.y)+offY, {align:'center'});
+        const info = [shape.pieceInfo.fabric, 'Cut '+(shape.pieceInfo.cutQty||1), 'Ply '+(shape.pieceInfo.ply||1)].filter(Boolean).join(' \u00b7 ');
+        if(shape.pieceInfo.fabric || shape.pieceInfo.cutQty>1 || shape.pieceInfo.ply>1){
+          doc.setFontSize(7.5);
+          doc.text(info, pxToCmAbs(c.x)+offX, pxToCmAbs(c.y)+offY+0.4, {align:'center'});
+        }
+      }
+    });
+  }
+  function getOverallBBoxCm(){
+    let allPts = [];
+    state.shapes.forEach(s=>s.points.forEach(p=>allPts.push({x:pxToCmAbs(p.x), y:pxToCmAbs(p.y)})));
+    const xs=allPts.map(p=>p.x), ys=allPts.map(p=>p.y);
+    return {minX:Math.min(...xs), minY:Math.min(...ys), maxX:Math.max(...xs), maxY:Math.max(...ys)};
+  }
+  function exportPdf(){
+    if(!window.jspdf){ alert('PDF library did not load — check your internet connection and try again.'); return; }
+    if(!state.shapes.length){ alert('No pattern pieces to export.'); return; }
+    const { jsPDF } = window.jspdf;
+    const bb = getOverallBBoxCm();
+    const margin = 2;
+    const wCm = (bb.maxX-bb.minX)+margin*2, hCm = (bb.maxY-bb.minY)+margin*2;
+    const offX = margin-bb.minX, offY = margin-bb.minY;
+    const doc = new jsPDF({unit:'cm', format:[wCm,hCm]});
+    drawShapesOnDoc(doc, offX, offY);
+    doc.save('pattern-export.pdf');
+  }
+  function exportPdfTiled(){
+    if(!window.jspdf){ alert('PDF library did not load — check your internet connection and try again.'); return; }
+    if(!state.shapes.length){ alert('No pattern pieces to export.'); return; }
+    const { jsPDF } = window.jspdf;
+    const bb = getOverallBBoxCm();
+    const margin = 2;
+    const wCm = (bb.maxX-bb.minX)+margin*2, hCm = (bb.maxY-bb.minY)+margin*2;
+    const offX = margin-bb.minX, offY = margin-bb.minY;
+    const pageW = 21, pageH = 29.7; // A4 cm
+    const overlap = 1.5; // cm — tape pages together along this margin
+    const usableW = pageW - overlap, usableH = pageH - overlap;
+    const cols = Math.max(1, Math.ceil(wCm/usableW)), rows = Math.max(1, Math.ceil(hCm/usableH));
+    const doc = new jsPDF({unit:'cm', format:[pageW,pageH]});
+    let first = true;
+    for(let r=0;r<rows;r++){
+      for(let c=0;c<cols;c++){
+        if(!first) doc.addPage([pageW,pageH]);
+        first = false;
+        const pageOffX = offX - c*usableW;
+        const pageOffY = offY - r*usableH;
+        drawShapesOnDoc(doc, pageOffX, pageOffY);
+        // registration crosses at the overlap corner so adjacent pages can be aligned
+        doc.setDrawColor(150,150,150); doc.setLineWidth(0.01); doc.setLineDashPattern([],0);
+        [[0.5,0.5],[pageW-0.5,0.5],[0.5,pageH-0.5],[pageW-0.5,pageH-0.5]].forEach(([cx,cy])=>{
+          doc.line(cx-0.2,cy,cx+0.2,cy); doc.line(cx,cy-0.2,cx,cy+0.2);
+        });
+        doc.setFontSize(8); doc.setTextColor(120,120,120);
+        doc.text('Row '+(r+1)+' / Col '+(c+1)+'  ('+rows+'x'+cols+' pages total)', 0.5, pageH-0.6);
+      }
+    }
+    doc.save('pattern-export-tiled.pdf');
+  }
+
+  // ---------- cut path (seam-allowance line as the actual boundary, with notches carved in) ----------
+  // Builds the real cutting outline for one piece: wherever an edge carries a seam allowance, the
+  // outline follows that offset line (curved edges sampled along the true curve, not the chord);
+  // wherever an edge has none, it follows the raw edge itself. Notches are inserted as an actual
+  // inward deviation of this path — not a separate floating mark — because a cutting knife/laser
+  // has to physically dip in and back out as part of one continuous stroke to cut a notch.
+  function edgeOffsetPoints(shape, i, seamPx){
+    const notches = shape.notches.filter(nt=>nt.edgeIndex===i).slice().sort((a,b)=>a.t-b.t);
+    const curved = !!shape.segCurve[i];
+    const baseSteps = curved ? 20 : 1;
+    const baseTs = []; for(let k=0;k<=baseSteps;k++) baseTs.push(k/baseSteps);
+    const allTs = Array.from(new Set([...baseTs, ...notches.map(nt=>nt.t)])).sort((a,b)=>a-b);
+    const pts = [];
+    allTs.forEach(t=>{
+      const {point, nx, ny, tx, ty} = edgePointAndNormalOutward(shape, i, t);
+      const cx = point.x+nx*seamPx, cy = point.y+ny*seamPx;
+      const nt = notches.find(n=>Math.abs(n.t-t)<1e-9);
+      if(!nt){ pts.push({x:cx,y:cy}); return; }
+      const eff = seamPx>0 ? Math.min(nt.depth, seamPx) : nt.depth; // can't dip past the seamline into the piece
+      if(nt.type==='u'){
+        const halfW = (nt.width||cmToPx(0.25))/2;
+        const p1={x:cx-tx*halfW,y:cy-ty*halfW}, p2={x:cx+tx*halfW,y:cy+ty*halfW};
+        pts.push(p1, {x:p1.x-nx*eff,y:p1.y-ny*eff}, {x:p2.x-nx*eff,y:p2.y-ny*eff}, p2);
+      } else if(nt.type==='i'){
+        // I notch: purely an informational line mark — doesn't alter the actual cut boundary
+        pts.push({x:cx,y:cy});
+      } else {
+        // V (and legacy T) notches cut in as a simple V-shaped nick in the actual cut path
+        const halfW = ((nt.width||cmToPx(0.25))/2)*0.4;
+        pts.push({x:cx-tx*halfW,y:cy-ty*halfW}, {x:cx-nx*eff,y:cy-ny*eff}, {x:cx+tx*halfW,y:cy+ty*halfW});
+      }
+    });
+    return pts;
+  }
+  function edgeCutPoints(shape, i){ return edgeOffsetPoints(shape, i, shape.edgeSeam[i]||0); }
+  // The net/sew line (no seam allowance) — follows curves properly instead of just connecting the
+  // shape's raw anchor points with straight chords, which is what was producing a zigzag between
+  // the smooth cut line and a chord-based net line on any piece with curved edges.
+  // Checks whether a shape's own boundary crosses itself — reusable after any edit (dragging a
+  // curve handle too far, folding, merging, etc.), not tied to any one tool. Samples the actual
+  // curve shape (not just the anchor points) so a curve bulging into another edge is caught too.
+  function shapeSelfIntersects(shape){
+    if(!shape.closed || shape.points.length<4) return false;
+    const net = buildNetPath(shape);
+    const n = net.length;
+    for(let i=0;i<n;i++){
+      for(let j=i+2;j<n;j++){
+        if(i===0 && j===n-1) continue;
+        if(segIntersect2(net[i], net[(i+1)%n], net[j], net[(j+1)%n])) return true;
+      }
+    }
+    return false;
+  }
+  // Internal cut-lines carry per-segment curve data the same way a piece's own boundary does
+  // (segCurve/segControl), but they're a separate points array, not a "shape" — so sample them the
+  // same way buildNetPath samples boundary edges, instead of ever using the raw anchor points
+  // directly as a path (which silently straightens any curved segment).
+  function sampleInternalLine(l){
+    const pts = l.points||[];
+    const sc = pts.length-1;
+    if(sc<1) return pts.slice();
+    let path = [];
+    for(let i=0;i<sc;i++){
+      const a=pts[i], b=pts[i+1];
+      const curved = l.segCurve && l.segCurve[i];
+      const steps = curved ? 20 : 1;
+      const ctrl = curved ? ((l.segControl && l.segControl[i]) || defaultControl(a,b)) : null;
+      const seg = [];
+      for(let k=0;k<=steps;k++){
+        const t=k/steps;
+        seg.push(curved ? bezierPoint(a,b,ctrl,t) : {x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t});
+      }
+      path = path.concat(i===0 ? seg : seg.slice(1));
+    }
+    return path;
+  }
+  function buildNetPath(shape){
+    const sc = segCount(shape);
+    let path = [];
+    for(let i=0;i<sc;i++){
+      const steps = shape.segCurve[i] ? 20 : 1;
+      const pts = [];
+      for(let k=0;k<=steps;k++) pts.push(edgePointAndNormal(shape, i, k/steps).point);
+      path = path.concat(i===0 ? pts : pts.slice(1));
+    }
+    if(shape.closed && path.length){
+      const first=path[0], last=path[path.length-1];
+      if(Math.abs(first.x-last.x)<0.01 && Math.abs(first.y-last.y)<0.01) path.pop();
+    }
+    return path;
+  }
+  // Curve-preserving offset: for the actual "Create offset copy" result (not the fast preview/
+  // export paths), this keeps real 2-handle curves instead of flattening everything into hundreds
+  // of straight micro-segments. A curved edge's two anchor points are pushed out along the curve's
+  // own normal at each end, and its two bezier handles are pushed the same way — this isn't a
+  // mathematically exact offset curve (true bezier offsets aren't bezier curves in general), but
+  // it's the same practical approximation most simpler CAD tools use, and keeps the result fully
+  // editable afterward. An edge with a notch on it still gets flattened for that edge only, since
+  // a V-nick can't be represented as a smooth curve.
+  function buildOffsetShapeData(shape, edgeAmounts){
+    const sc = segCount(shape);
+    const edgeOut = []; // per edge: {a,b,curved,control} using this edge's own offset anchors, or {flat:[...]} fallback when it has a notch
+    for(let i=0;i<sc;i++){
+      const amt = edgeAmounts[i]||0;
+      const hasNotch = shape.notches.some(nt=>nt.edgeIndex===i);
+      if(hasNotch){ edgeOut.push({flat: edgeOffsetPoints(shape,i,amt)}); continue; }
+      const p0 = edgePointAndNormalOutward(shape,i,0), p1 = edgePointAndNormalOutward(shape,i,1);
+      const a = {x:p0.point.x+p0.nx*amt, y:p0.point.y+p0.ny*amt};
+      const b = {x:p1.point.x+p1.nx*amt, y:p1.point.y+p1.ny*amt};
+      if(shape.segCurve[i]){
+        ensureEdgeCubicControl(shape, i);
+        const c = shape.segControl[i];
+        const c0 = {x:c[0].x+p0.nx*amt, y:c[0].y+p0.ny*amt};
+        const c1 = {x:c[1].x+p1.nx*amt, y:c[1].y+p1.ny*amt};
+        edgeOut.push({a, b, curved:true, control:[c0,c1]});
+      } else {
+        edgeOut.push({a, b, curved:false});
+      }
+    }
+    const points=[], segCurve=[], segControl=[];
+    for(let i=0;i<sc;i++){
+      const e = edgeOut[i];
+      if(e.flat){
+        for(let k=0;k<e.flat.length-1;k++){ points.push(e.flat[k]); segCurve.push(false); segControl.push(null); }
+      } else {
+        points.push(e.a);
+        segCurve.push(!!e.curved);
+        segControl.push(e.curved ? e.control : null);
+      }
+      // adjacent edges' offset endpoints won't generally land on the same point once amounts
+      // differ, so bridge any gap with a simple straight connector rather than leaving it open
+      const next = edgeOut[(i+1)%sc];
+      const bPt = e.flat ? e.flat[e.flat.length-1] : e.b;
+      const nextA = next.flat ? next.flat[0] : next.a;
+      if(Math.abs(bPt.x-nextA.x)>0.01 || Math.abs(bPt.y-nextA.y)>0.01){
+        points.push(bPt); segCurve.push(false); segControl.push(null);
+      }
+    }
+    return {points, segCurve, segControl, cornerStyles: points.map(()=>'round')};
+  }
+
+  function offsetEdgeLineEndpoints(shape, edgeIdx, amt){
+    const p0 = edgePointAndNormalOutward(shape, edgeIdx, 0);
+    const p1 = edgePointAndNormalOutward(shape, edgeIdx, 1);
+    return {
+      a: {x:p0.point.x+p0.nx*amt, y:p0.point.y+p0.ny*amt},
+      b: {x:p1.point.x+p1.nx*amt, y:p1.point.y+p1.ny*amt},
+    };
+  }
+
+  /** Miter corner where two offset edges meet — one point per original vertex. */
+  function offsetVertexPoint(shape, edgeAmounts, vertexIdx){
+    const n = shape.points.length;
+    const ePrev = (vertexIdx - 1 + n) % n;
+    const eNext = vertexIdx;
+    const Lp = offsetEdgeLineEndpoints(shape, ePrev, edgeAmounts[ePrev]||0);
+    const Ln = offsetEdgeLineEndpoints(shape, eNext, edgeAmounts[eNext]||0);
+    const hit = lineIntersect(Lp.a, Lp.b, Ln.a, Ln.b);
+    if(hit) return hit;
+    return {x:(Lp.b.x+Ln.a.x)/2, y:(Lp.b.y+Ln.a.y)/2};
+  }
+
+  function offsetOpenVertexPoint(shape, edgeAmounts, vertexIdx){
+    const sc = segCount(shape);
+    const n = shape.points.length;
+    if(vertexIdx <= 0){
+      const p0 = edgePointAndNormalOutward(shape, 0, 0);
+      const amt = edgeAmounts[0]||0;
+      return {x:p0.point.x+p0.nx*amt, y:p0.point.y+p0.ny*amt};
+    }
+    if(vertexIdx >= n-1){
+      const p1 = edgePointAndNormalOutward(shape, sc-1, 1);
+      const amt = edgeAmounts[sc-1]||0;
+      return {x:p1.point.x+p1.nx*amt, y:p1.point.y+p1.ny*amt};
+    }
+    const Lp = offsetEdgeLineEndpoints(shape, vertexIdx-1, edgeAmounts[vertexIdx-1]||0);
+    const Ln = offsetEdgeLineEndpoints(shape, vertexIdx, edgeAmounts[vertexIdx]||0);
+    const hit = lineIntersect(Lp.a, Lp.b, Ln.a, Ln.b);
+    return hit || {x:shape.points[vertexIdx].x, y:shape.points[vertexIdx].y};
+  }
+
+  /** Offset copy with the same point/edge count as the source (reference-style), not a dense polyline. */
+  function buildOffsetShapePreserveTopology(shape, edgeAmounts){
+    const sc = segCount(shape);
+    const n = shape.points.length;
+    const points = [];
+    if(shape.closed){
+      for(let v=0; v<n; v++) points.push(offsetVertexPoint(shape, edgeAmounts, v));
+    } else {
+      for(let v=0; v<n; v++) points.push(offsetOpenVertexPoint(shape, edgeAmounts, v));
+    }
+    const segCurve = [], segControl = [];
+    for(let i=0;i<sc;i++){
+      const amt = edgeAmounts[i]||0;
+      if(shape.notches.some(nt=>nt.edgeIndex===i)){
+        segCurve.push(false);
+        segControl.push(null);
+        continue;
+      }
+      if(shape.segCurve[i]){
+        ensureEdgeCubicControl(shape, i);
+        const p0 = edgePointAndNormalOutward(shape,i,0), p1 = edgePointAndNormalOutward(shape,i,1);
+        const c = shape.segControl[i];
+        segCurve.push(true);
+        segControl.push([
+          {x:c[0].x+p0.nx*amt, y:c[0].y+p0.ny*amt},
+          {x:c[1].x+p1.nx*amt, y:c[1].y+p1.ny*amt},
+        ]);
+      } else {
+        segCurve.push(false);
+        segControl.push(null);
+      }
+    }
+    const cornerStyles = shape.cornerStyles ? shape.cornerStyles.slice() : points.map(()=>'round');
+    return {points, segCurve, segControl, cornerStyles};
+  }
+
+  function buildOffsetPolylines(shape, edgeAmounts){
+    const sc = segCount(shape);
+    const n = shape.points.length;
+    const offsets = new Array(sc).fill(null);
+    const eps = 0.5;
+    for(let i=0;i<sc;i++){
+      const amt = edgeAmounts[i]||0;
+      if(Math.abs(amt) > eps) offsets[i] = edgeOffsetPoints(shape, i, amt);
+    }
+    const polylines = [];
+    let current = null;
+    for(let i=0;i<sc;i++){
+      if(!offsets[i]){ if(current && current.length>1) polylines.push(current); current=null; continue; }
+      const oa = offsets[i][0], ob = offsets[i][offsets[i].length-1];
+      const obTangentFrom = offsets[i].length>2 ? offsets[i][offsets[i].length-2] : oa;
+      const prevIdx = i>0 ? i-1 : (shape.closed ? sc-1 : -1);
+      if(!current){
+        const prevSeamed = prevIdx>=0 && offsets[prevIdx];
+        if(prevSeamed){
+          const prevOffsets = offsets[prevIdx];
+          const prevOb = prevOffsets[prevOffsets.length-1];
+          const prevObTangentFrom = prevOffsets.length>2 ? prevOffsets[prevOffsets.length-2] : prevOffsets[0];
+          const ob2 = offsets[i].length>1 ? offsets[i][1] : oa;
+          const cornerStyle0 = seamCornerStyleAt(shape, i);
+          current = seamCornerPoints(cornerStyle0, prevObTangentFrom, prevOb, oa, ob2, shape.points[i], edgeAmounts[prevIdx]||0, edgeAmounts[i]||0);
+        } else {
+          current = [oa];
+          polylines.push(endCapTick(shape.points[i], oa));
+        }
+      }
+      for(let k=1;k<offsets[i].length-1;k++) current.push(offsets[i][k]);
+      const nextIdx = i+1<sc ? i+1 : (shape.closed ? 0 : -1);
+      const cornerStyle = seamCornerStyleAt(shape, (i+1)%n);
+      if(nextIdx>=0 && offsets[nextIdx]){
+        const oa2 = offsets[nextIdx][0], ob2 = offsets[nextIdx].length>1 ? offsets[nextIdx][1] : offsets[nextIdx][0];
+        const cornerPt = shape.points[(i+1)%n];
+        seamCornerPoints(cornerStyle, obTangentFrom, ob, oa2, ob2, cornerPt, edgeAmounts[i]||0, edgeAmounts[nextIdx]||0).forEach(p=>current.push(p));
+      } else {
+        current.push(ob);
+        polylines.push(endCapTick(shape.points[(i+1)%n], ob));
+        polylines.push(current);
+        current = null;
+      }
+    }
+    if(current && current.length>1) polylines.push(current);
+    return polylines.map(pl => removeSelfLoops(pl, false));
+  }
+
+  function buildOffsetPath(shape, edgeAmounts){
+    const sc = segCount(shape);
+    const n = shape.points.length;
+    const allSet = shape.closed && (()=>{
+      for(let i=0;i<sc;i++) if(Math.abs(edgeAmounts[i]||0) < 0.5) return false;
+      return true;
+    })();
+  if(allSet){
+      const pls = buildOffsetPolylines(shape, edgeAmounts);
+      if(pls.length===1) return removeSelfLoops(pls[0], true);
+    }
+    const offsets = []; for(let i=0;i<sc;i++) offsets.push(edgeOffsetPoints(shape,i,edgeAmounts[i]||0));
+    if(!shape.closed){
+      // open path: no wraparound corner to worry about, just join consecutive edges directly
+      let path = [];
+      for(let i=0;i<sc;i++){
+        const ep = offsets[i];
+        if(i===0){ path = path.concat(ep); continue; }
+        const prevLast = path[path.length-1], curFirst = ep[0];
+        const same = Math.abs(prevLast.x-curFirst.x)<0.01 && Math.abs(prevLast.y-curFirst.y)<0.01;
+        path = path.concat(same ? ep.slice(1) : ep);
+      }
+      return removeSelfLoops(path, false);
+    }
+    // closed path: proper per-corner joins (miter/round/bevel/perp, honoring each corner's own
+    // style) — the same treatment buildSeamPolylines already uses for the on-screen dashed seam
+    // line and the PDF export, so the HPGL/DXF cut line actually matches what you see in the app
+    // instead of a cruder raw join that looked rough at corners and broken where a curve meets a
+    // straight edge.
+    let path = [];
+    for(let i=0;i<sc;i++){
+      const cur = offsets[i];
+      const oa = cur[0], ob = cur[cur.length-1];
+      const obTangentFrom = cur.length>2 ? cur[cur.length-2] : oa;
+      if(i===0) path.push(oa);
+      for(let k=1;k<cur.length-1;k++) path.push(cur[k]);
+      const nextIdx = (i+1)%sc;
+      const nxt = offsets[nextIdx];
+      const oa2 = nxt[0], ob2 = nxt.length>1 ? nxt[1] : nxt[0];
+      const cornerPt = shape.points[(i+1)%n];
+      const cornerStyle = seamCornerStyleAt(shape, (i+1)%n);
+      seamCornerPoints(cornerStyle, obTangentFrom, ob, oa2, ob2, cornerPt, edgeAmounts[i]||0, edgeAmounts[nextIdx]||0).forEach(p=>path.push(p));
+    }
+    if(path.length){
+      const first=path[0], last=path[path.length-1];
+      if(Math.abs(first.x-last.x)<0.01 && Math.abs(first.y-last.y)<0.01) path.pop(); // last point duplicates the first
+    }
+    return removeSelfLoops(path, true);
+  }
+  function buildCutPath(shape){ return buildOffsetPath(shape, shape.edgeSeam.map(v=>v||0)); }
+  const HPGL_PEN_COLORS = ['#8b909a','#3ddc97','#4ecdc4','#ffd23f','#e8617c','#c9a4ff','#ff9f5a','#5eead4','#a8e063'];
+  function previewHpgl(){
+    if(!state.shapes.length){ alert('No pattern pieces to export.'); return; }
+    const L = state.hpglLayers;
+    const w = window.open('', 'patternToolHpglPreview', 'width=760,height=640,resizable=yes,scrollbars=yes');
+    if(!w){ alert('Your browser blocked the preview popup. Please allow popups for this page and try again.'); return; }
+
+    // Colored by ELEMENT TYPE here, not by pen number. Several types share pen 1 by default (cut,
+    // notches, grain), which would render them all in one identical color and make the preview
+    // look like a single tangled/broken shape even when the underlying geometry is fine — this is
+    // purely a preview clarity choice; the actual .plt file still groups strictly by pen number.
+    const TYPE_COLOR = {cut:'#ffffff', seam:'#4ecdc4', notch:'#e8617c', grain:'#ffd23f', internal:'#c9a4ff', button:'#ffd23f'};
+    const TYPE_LABEL = {cut:'Cut line', seam:'Internal seam line', notch:'Notches', grain:'Grain axis', internal:'Internal lines', button:'Button points'};
+    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    const strokes = []; // {type, pen, d}
+    const usedTypes = new Set();
+    const addStroke = (type, pts, closed)=>{
+      if(!pts || pts.length<2) return;
+      usedTypes.add(type);
+      pts.forEach(p=>{ minX=Math.min(minX,p.x); minY=Math.min(minY,p.y); maxX=Math.max(maxX,p.x); maxY=Math.max(maxY,p.y); });
+      let d = 'M '+pts.map(p=>p.x+' '+p.y).join(' L ');
+      if(closed) d += ' Z';
+      strokes.push({type, pen:L[type], d});
+    };
+    state.shapes.forEach(shape=>{
+      addStroke('cut', buildCutPath(shape), !!shape.closed);
+      addStroke('seam', buildNetPath(shape), !!shape.closed);
+      shape.notches.forEach(nt=>{
+        const {point, nx, ny} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
+        const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
+        addStroke('notch', [point, {x:point.x+inx*nt.depth, y:point.y+iny*nt.depth}], false);
+      });
+      if(shape.grainline) addStroke('grain', [shape.grainline.a, shape.grainline.b], false);
+      (shape.internalLines||[]).forEach(l=> addStroke('internal', sampleInternalLine(l), false));
+      (shape.buttonPoints||[]).forEach(bp=>{
+        const r = cmToPxAbs(0.3);
+        addStroke('button', [{x:bp.x-r,y:bp.y-r},{x:bp.x+r,y:bp.y+r}], false);
+        addStroke('button', [{x:bp.x+r,y:bp.y-r},{x:bp.x-r,y:bp.y+r}], false);
+      });
+    });
+    const pad = 20;
+    const vw = (maxX-minX)+pad*2, vh = (maxY-minY)+pad*2;
+    const svgPaths = strokes.map(s=>'<path d="'+s.d+'" stroke="'+TYPE_COLOR[s.type]+'" stroke-width="2" fill="none" vector-effect="non-scaling-stroke"/>').join('');
+    const legendKeys = TYPE_LABEL;
+    const legend = Object.keys(legendKeys).filter(k=>usedTypes.has(k)).map(k=>
+      '<div class="lg-row"><span class="lg-swatch" style="background:'+TYPE_COLOR[k]+'"></span>'+legendKeys[k]+' <span class="lg-pen">(pen '+L[k]+')</span></div>'
+    ).join('');
+
+    w.document.write('<!DOCTYPE html><html><head><title>HPGL Preview \u2014 Pattern Tool</title><style>'+
+      popupThemeCss()+
+      '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:\'Space Grotesk\',system-ui,sans-serif;font-size:12px;}'+
+      'h2{margin:0;font-size:14px;font-weight:600;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);display:flex;justify-content:space-between;align-items:center;}'+
+      '.wrap{display:flex;height:calc(100vh - 47px);}'+
+      '.canvas-area{flex:1;background:#e8ecf2;display:flex;align-items:center;justify-content:center;overflow:auto;}'+
+      '.side{width:200px;border-left:1px solid var(--line);padding:14px;flex-shrink:0;}'+
+      '.side h3{margin:0 0 10px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}'+
+      '.lg-row{display:flex;align-items:center;gap:8px;padding:5px 0;font-size:11.5px;}'+
+      '.lg-swatch{width:12px;height:12px;border-radius:3px;flex-shrink:0;}'+
+      '.lg-pen{color:var(--muted);}'+
+      'button{background:var(--accent);color:var(--on-accent);border:none;border-radius:6px;padding:7px 14px;font-family:inherit;font-size:11px;font-weight:600;cursor:pointer;}'+
+      '</style></head><body>'+
+      '<h2><span>HPGL Preview</span></h2>'+
+      '<div class="wrap"><div class="canvas-area"><svg viewBox="'+(minX-pad)+' '+(minY-pad)+' '+vw+' '+vh+'" style="width:95%;height:95%">'+svgPaths+'</svg></div>'+
+      '<div class="side"><h3>Pens used</h3>'+legend+
+      '<div style="margin-top:16px"><button id="dl">Download .plt</button></div>'+
+      '<div style="margin-top:10px;font-size:10.5px;color:var(--muted)">Colors here are by element type, for clarity. Types on the same pen number will plot in one physical color on the actual machine \u2014 pen \u2192 layer numbers are set in Settings \u2192 Export layer settings.</div>'+
+      '</div></div>'+
+      '</body></html>');
+    w.document.close();
+    w.document.getElementById('dl').addEventListener('click', ()=>{ exportHpgl(); });
+  }
+  function exportHpgl(){
+    if(!state.shapes.length){ alert('No pattern pieces to export.'); return; }
+    const HU_PER_MM = 40; // standard HPGL plotter unit: 1/40 mm
+    const toHU = (px)=> Math.round(pxToCmAbs(px)*10*HU_PER_MM);
+    const L = state.hpglLayers;
+    // group raw PU/PD/LB commands by pen number, so each pen's commands stay contiguous in the
+    // output (SP<pen>; once, then everything for that pen) instead of constantly switching pens
+    const byPen = {};
+    // pen 0 means "off / not exported" — skip those elements entirely instead of writing them into
+    // an SP0; group, which most HPGL viewers/plotters treat as no pen selected and silently drop.
+    const addStroke = (pen, pts, closed)=>{
+      if(pen===0 || !pts || pts.length<2) return;
+      (byPen[pen] = byPen[pen]||[]).push(
+        'PU'+toHU(pts[0].x)+','+toHU(-pts[0].y)+';',
+        ...pts.slice(1).map(p=>'PD'+toHU(p.x)+','+toHU(-p.y)+';'),
+        ...(closed ? ['PD'+toHU(pts[0].x)+','+toHU(-pts[0].y)+';'] : [])
+      );
+    };
+    const addLabel = (pen, x, y, text)=>{
+      if(pen===0) return;
+      (byPen[pen] = byPen[pen]||[]).push('PU'+toHU(x)+','+toHU(-y)+';', 'LB'+text+'\u0003;');
+    };
+    state.shapes.forEach(shape=>{
+      addStroke(L.cut, buildCutPath(shape), !!shape.closed); // outer boundary, notch V-nicks included
+      addStroke(L.seam, buildNetPath(shape), !!shape.closed); // net/stitch line, no seam allowance
+      shape.notches.forEach(nt=>{
+        const {point, nx, ny} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
+        const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
+        addStroke(L.notch, [point, {x:point.x+inx*nt.depth, y:point.y+iny*nt.depth}], false);
+      });
+      if(shape.grainline) addStroke(L.grain, [shape.grainline.a, shape.grainline.b], false);
+      if(shape.points.length && L.text!==0){
+        const cx = shape.points.reduce((s,p)=>s+p.x,0)/shape.points.length;
+        const cy = shape.points.reduce((s,p)=>s+p.y,0)/shape.points.length;
+        const lineStepPx = cmToPxAbs(0.7); // same vertical spacing convention as the DXF text export
+        const labelLines = [(shape.label||('Piece '+shape.id)).replace(/[\r\n;]/g,' ')];
+        if(shape.pieceInfo){
+          const info = [shape.pieceInfo.fabric, shape.pieceInfo.cutQty>1?('Cut '+shape.pieceInfo.cutQty):'', shape.pieceInfo.ply>1?('Ply '+shape.pieceInfo.ply):'']
+            .filter(Boolean).join(' \u00b7 ').replace(/[\r\n;]/g,' ');
+          if(info) labelLines.push(info);
+        }
+        labelLines.forEach((line, li)=> addLabel(L.text, cx, cy+li*lineStepPx, line));
+      }
+      (shape.internalLines||[]).forEach(l=> addStroke(L.internal, sampleInternalLine(l), false));
+      (shape.buttonPoints||[]).forEach(bp=>{
+        const r = cmToPxAbs(0.3);
+        addStroke(L.button, [{x:bp.x-r,y:bp.y-r},{x:bp.x+r,y:bp.y+r}], false);
+        addStroke(L.button, [{x:bp.x+r,y:bp.y-r},{x:bp.x-r,y:bp.y+r}], false);
+      });
+    });
+    let out = 'IN;';
+    Object.keys(byPen).sort((a,b)=>a-b).forEach(pen=>{ out += 'SP'+pen+';\n'+byPen[pen].join('\n')+'\n'; });
+    out += 'PU;SP0;\n';
+    const blob = new Blob([out], {type:'text/plain'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'pattern-cut-path.plt';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  // Generic ASCII DXF (R12-style ENTITIES only). Layer numbers below were reverse-engineered from
+  // a real export out of the user's own Auto Marker software (polo_t_shirt.dxf, Aug 2026):
+  //   layer 1  = cut line (outer boundary, with seam allowance) + all TEXT labels
+  //   layer 14 = net/sew line (piece boundary, no seam allowance)
+  //   layer 7  = grainline
+  //   layer 8  = notch tick marks (short line, starting on the net line, pointing outward)
+  // This is inferred from that one sample, not from official documentation — if pieces, notches,
+  // or labels don't show up right after importing, tell me exactly what's missing/wrong on which
+  // layer and I'll adjust the mapping.
+  function dxfPolyline(points, layer, closed){
+    let s = '0\nPOLYLINE\n8\n'+layer+'\n66\n1\n70\n'+(closed?1:0)+'\n';
+    points.forEach(p=>{ s += '0\nVERTEX\n8\n'+layer+'\n10\n'+p.x.toFixed(3)+'\n20\n'+p.y.toFixed(3)+'\n30\n0.0\n'; });
+    s += '0\nSEQEND\n';
+    return s;
+  }
+  function dxfLine(a, b, layer){
+    return '0\nLINE\n8\n'+layer+'\n10\n'+a.x.toFixed(3)+'\n20\n'+a.y.toFixed(3)+'\n30\n0.0\n11\n'+b.x.toFixed(3)+'\n21\n'+b.y.toFixed(3)+'\n31\n0.0\n';
+  }
+  function dxfText(pos, str, layer, heightMm){
+    return '0\nTEXT\n8\n'+layer+'\n10\n'+pos.x.toFixed(3)+'\n20\n'+pos.y.toFixed(3)+'\n30\n0.0\n40\n'+(heightMm||5).toFixed(2)+'\n50\n0.0\n51\n0.0\n71\n0\n1\n'+str+'\n';
+  }
+  function exportDxf(){
+    if(!state.shapes.length){ alert('No pattern pieces to export.'); return; }
+    const toMM = (px)=> pxToCmAbs(px)*10;
+    const P = (px,py)=>({x:toMM(px), y:-toMM(py)}); // flip Y: canvas is Y-down, DXF is Y-up
+    let ents = '';
+    state.shapes.forEach(shape=>{
+      // cut line — outer boundary including seam allowance and notch nicks, on layer 1
+      const cutPath = buildCutPath(shape);
+      if(cutPath.length>=2) ents += dxfPolyline(cutPath.map(p=>P(p.x,p.y)), '1', !!shape.closed);
+
+      // net/sew line — the piece as drawn, no seam allowance, on layer 14
+      const netPts = buildNetPath(shape);
+      if(netPts.length>=2) ents += dxfPolyline(netPts.map(p=>P(p.x,p.y)), '14', !!shape.closed);
+
+      // grainline, on layer 7
+      if(shape.grainline){
+        ents += dxfLine(P(shape.grainline.a.x,shape.grainline.a.y), P(shape.grainline.b.x,shape.grainline.b.y), '7');
+      }
+
+      // notch tick marks, on layer 8 — from net line inward into the piece
+      shape.notches.forEach(nt=>{
+        const {point, nx, ny} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
+        const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
+        const tip = {x:point.x+inx*nt.depth, y:point.y+iny*nt.depth};
+        ents += dxfLine(P(point.x,point.y), P(tip.x,tip.y), '8');
+      });
+
+      // text labels, on layer 1 (matches the sample: TEXT entities share the cut-line layer)
+      if(shape.points.length){
+        const cx = shape.points.reduce((s,p)=>s+p.x,0)/shape.points.length;
+        const cy = shape.points.reduce((s,p)=>s+p.y,0)/shape.points.length;
+        const label = (shape.label||('Piece '+shape.id)).replace(/[\r\n]/g,' ');
+        const lines = ['Piece Name: '+label];
+        if(shape.pieceInfo){
+          if(shape.pieceInfo.fabric) lines.push('Material: '+shape.pieceInfo.fabric);
+          if(shape.pieceInfo.cutQty>1) lines.push('Quantity: '+shape.pieceInfo.cutQty);
+          if(shape.pieceInfo.ply>1) lines.push('Ply: '+shape.pieceInfo.ply);
+        }
+        lines.forEach((line,li)=>{
+          const p = P(cx, cy - li*(toMM(cmToPxAbs(0.7))));
+          ents += dxfText(p, line, '1', 5);
+        });
+      }
+    });
+    const dxf = '0\nSECTION\n2\nENTITIES\n'+ents+'0\nENDSEC\n0\nEOF\n';
+    const blob = new Blob([dxf], {type:'application/dxf'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'pattern-export.dxf';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  const exportBtn = document.getElementById('exportPdfBtn');
+  if(exportBtn) exportBtn.addEventListener('click', exportPdf);
+  const exportTiledBtn = document.getElementById('exportPdfTiledBtn');
+  if(exportTiledBtn) exportTiledBtn.addEventListener('click', exportPdfTiled);
+  const exportHpglBtn = document.getElementById('exportHpglBtn');
+  if(exportHpglBtn) exportHpglBtn.addEventListener('click', previewHpgl);
+  const exportDxfBtn = document.getElementById('exportDxfBtn');
+  if(exportDxfBtn) exportDxfBtn.addEventListener('click', exportDxf);
+
+  // ---------- save / open project (.wcs — this tool's own project file) ----------
+  function buildWcsProject(){
+    return {
+      wcsVersion: 1,
+      unit: state.unit,
+      nextId: state.nextId,
+      baseSizeIndex: state.baseSizeIndex,
+      gradeSizes: state.gradeSizes,
+      shapes: state.shapes,
+      guides: state.guides,
+      traceImage: state.traceImage,
+    };
+  }
+  function applyWcsProject(project){
+    if(project.format==='wcs-pattern-tracer' || Array.isArray(project.contours)){
+      loadTracerProject(project);
+      render();
+      return;
+    }
+    if(!project.shapes){ alert('This does not look like a valid .wcs project file.'); return; }
+    state.shapes = project.shapes;
+    state.shapes.forEach(s=>{
+      if(!s.buttonPoints) s.buttonPoints = [];
+      if(s.fillOpacity == null) s.fillOpacity = 0.13;
+      ensureShapeFeatureGrades(s);
+    });
+    state.gradeSizes = project.gradeSizes || state.gradeSizes;
+    state.baseSizeIndex = project.baseSizeIndex || 0;
+    state.nextId = project.nextId || (Math.max(0,...state.shapes.map(s=>s.id))+1);
+    state.unit = project.unit || 'cm';
+    state.guides = project.guides || [];
+    state.selectedGuideId = null;
+    state.traceImage = project.traceImage || null;
+    state.selectedShapeId = null; state.selectedPointIndex = null; state.selectedEdge = null;
+    document.querySelectorAll('#unitToggle button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-u')===state.unit));
+    setDocumentTitle('Opened.wcs');
+    render();
+  }
+  function saveWcs(){
+    const json = JSON.stringify(buildWcsProject(), null, 2);
+    if(window.chrome && window.chrome.webview){
+      window.chrome.webview.postMessage({type:'saveWcs', content: json, suggestedName: 'pattern.wcs'});
+      return;
+    }
+    const blob = new Blob([json], {type:'application/octet-stream'});
+    const url = URL.createObjectURL(blob);
+    const name = prompt('File name:', 'pattern.wcs') || 'pattern.wcs';
+    const a = document.createElement('a');
+    a.href = url; a.download = name.endsWith('.wcs') ? name : name+'.wcs';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setDocumentTitle(a.download);
+    const kb = Math.max(1, Math.round(json.length/1024));
+    touchHomeRecent(a.download, 'C:\\WinCAD\\Projects\\', kb+' KB');
+  }
+  // Converts a Pattern Tracer project (photo + traced contours in image-pixel space, calibrated
+  // by a reference square) into native shapes on the draft canvas. Each contour's cubic-bezier
+  // segments map directly onto our two-handle curve format, and the traced photo is kept as a
+  // low-opacity background image at the correct scale so the traced lines still line up with it.
+  function loadTracerProject(project){
+    const scalePxPerCm = project.scale || 1; // image px per cm, from the tracer's calibration square
+    function conv(p){ return {x: cmToPxAbs((p.x||0)/scalePxPerCm), y: cmToPxAbs((p.y||0)/scalePxPerCm)}; }
+    const shapes = [];
+    (project.contours||[]).forEach(c=>{
+      if(!c.pts || c.pts.length<2) return;
+      const rawPts = c.pts, segsRaw = c.segs || [];
+      const n0 = rawPts.length;
+      const first = rawPts[0], last = rawPts[n0-1];
+      const xs = rawPts.map(p=>p.x), ys = rawPts.map(p=>p.y);
+      const diag = Math.hypot(Math.max(...xs)-Math.min(...xs), Math.max(...ys)-Math.min(...ys)) || 1;
+      const gapDist = Math.hypot(first.x-last.x, first.y-last.y);
+      // The tracer closes a loop by repeating the first point at the end of the array — detect
+      // that and drop the duplicate so it becomes a proper closed piece. A real gap between the
+      // ends means it's a genuinely open reference line, so it stays open.
+      const isClosed = n0>2 && gapDist < diag*0.02;
+      const pts = isClosed ? rawPts.slice(0, n0-1) : rawPts;
+      const shape = newShape(pts.map(conv), isClosed);
+      const sc = segCount(shape); // number of real edges to draw
+      for(let i=0;i<sc;i++){
+        const s = segsRaw[i]; // segs[k] is always the segment FROM point k TO point k+1
+        if(s && s.type==='curve' && s.cp1 && s.cp2){
+          shape.segCurve[i] = true;
+          // Precision (2-handle) control — keeps the curve exactly as traced from the photo.
+          shape.segControl[i] = [conv(s.cp1), conv(s.cp2)];
+        }
+      }
+      if(c.color) shape.color = c.color;
+      shape.label = (isClosed ? 'Piece ' : 'Line ')+shape.id;
+      shapes.push(shape);
+    });
+    state.shapes = shapes;
+    state.guides = []; state.selectedGuideId = null;
+    state.selectedShapeId = shapes.length ? shapes[0].id : null;
+    state.selectedPointIndex = null; state.selectedEdge = null; state.multiSelect = [];
+    state.traceImage = null; // only the traced line pieces are imported, not the reference photo
+    state.unit = 'cm';
+    document.querySelectorAll('#unitToggle button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-u')===state.unit));
+  }
+  function openWcs(file){
+    const reader = new FileReader();
+    reader.onload = ()=>{
+      try{
+        applyWcsProject(JSON.parse(reader.result));
+      } catch(err){
+        alert('Could not open this file: '+err.message);
+      }
+    };
+    reader.readAsText(file);
+  }
+  function openWcsFromHost(text){
+    try{
+      applyWcsProject(JSON.parse(text));
+    }catch(err){
+      alert('Could not open this file: '+err.message);
+    }
+  }
+  const saveWcsBtn = document.getElementById('saveWcsBtn');
+  if(saveWcsBtn) saveWcsBtn.addEventListener('click', saveWcs);
+  const openWcsBtn = document.getElementById('openWcsBtn');
+  const openWcsInput = document.getElementById('openWcsInput');
+  if(openWcsBtn) openWcsBtn.addEventListener('click', ()=>{
+    if(window.chrome && window.chrome.webview){
+      window.chrome.webview.postMessage({type:'openWcs'});
+      return;
+    }
+    openWcsInput.click();
+  });
+  if(openWcsInput) openWcsInput.addEventListener('change', ()=>{
+    if(openWcsInput.files[0]) openWcs(openWcsInput.files[0]);
+    openWcsInput.value = '';
+  });
+  const clearBgBtn = document.getElementById('clearBgBtn');
+  if(clearBgBtn) clearBgBtn.addEventListener('click', ()=>{ state.traceImage = null; render(); });
+
+  // ---------- zoom / pan ----------
+  svg.addEventListener('wheel', (e)=>{
+    e.preventDefault();
+    const mp = svgPointFromClient(e.clientX, e.clientY);
+    const mx = mp.x, my = mp.y;
+    const factor = e.deltaY > 0 ? 1.12 : 1/1.12;
+    let newW = view.w*factor, newH = view.h*factor;
+    newW = Math.max(150, Math.min(VIEW_W*4, newW));
+    newH = Math.max(105, Math.min(VIEW_H*4, newH));
+    const ratioX = (mx-view.x)/view.w, ratioY = (my-view.y)/view.h;
+    view = {x: mx-ratioX*newW, y: my-ratioY*newH, w:newW, h:newH};
+    applyView();
+  }, {passive:false});
+  }
+
+  function zoomBy(factor){
+    const cx=view.x+view.w/2, cy=view.y+view.h/2;
+    let newW=view.w*factor, newH=view.h*factor;
+    newW = Math.max(150, Math.min(VIEW_W*4, newW));
+    newH = Math.max(105, Math.min(VIEW_H*4, newH));
+    view = {x:cx-newW/2, y:cy-newH/2, w:newW, h:newH};
+    applyView();
+  }
+  function toggleSnap(){
+    state.snapEnabled = !state.snapEnabled;
+    if(state.view) state.view.showSnap = state.snapEnabled;
+    document.querySelectorAll('#snapToggleBtn').forEach(b=>b.classList.toggle('active', state.snapEnabled));
+  }
+
+  // ---------- settings (real popup window, not an in-page modal) ----------
+  function openSettingsPopup(){
+    const w = window.open('', 'patternToolSettings', 'width=440,height=640,resizable=yes,scrollbars=yes');
+    if(!w){
+      alert('Your browser blocked the settings popup. Please allow popups for this page, then click Settings again.');
+      return;
+    }
+    const css = `
+      ${popupThemeCss()}
+      *{box-sizing:border-box;}
+      body{margin:0;background:var(--bg);color:var(--text);font-family:'Space Grotesk',system-ui,sans-serif;font-size:12px;}
+      h2{margin:0;font-size:14px;font-weight:600;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);}
+      .sw-body{padding:16px;display:flex;flex-direction:column;gap:16px;}
+      .sw-section h3{margin:0 0 8px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:600;}
+      .sw-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--line);}
+      .sw-row:first-of-type{border-top:none;}
+      .sw-row label{font-size:12px;color:var(--text);display:block;}
+      .sw-hint{font-size:10.5px;color:var(--muted);margin-top:2px;}
+      input[type=number]{width:80px;background:var(--panel-2);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:5px 8px;font-family:inherit;font-size:12px;}
+      .unit-toggle{display:inline-flex;border:1px solid var(--line-major);border-radius:6px;overflow:hidden;}
+      .unit-toggle button{background:var(--panel-2);color:var(--muted);border:none;padding:5px 12px;font-family:inherit;font-size:11px;cursor:pointer;}
+      .unit-toggle button.active{background:var(--accent);color:var(--on-accent);}
+      select{background:var(--panel-2);border:1px solid var(--line-major);color:var(--text);border-radius:6px;padding:5px 8px;font-family:inherit;font-size:11px;}
+    `;
+    w.document.write('<!DOCTYPE html><html><head><title>Settings \u2014 Pattern Tool</title><style>'+css+'</style></head><body>'+
+      '<h2>\u2699 Settings</h2>'+
+      '<div class="sw-body">'+
+        '<div class="sw-section"><h3>Workspace</h3>'+
+          '<div class="sw-row"><div><label>Measurement unit</label><div class="sw-hint">Applies to every field in the tool</div></div>'+
+            '<div class="unit-toggle" id="pUnit"><button data-u="cm">cm</button><button data-u="in">in</button></div></div>'+
+          '<div class="sw-row"><div><label>Snap to grid/points</label><div class="sw-hint">Toggle while drawing or editing</div></div>'+
+            '<div class="unit-toggle" id="pSnap"><button id="pSnapBtn">On</button></div></div>'+
+        '</div>'+
+        '<div class="sw-section"><h3>New notch defaults</h3>'+
+          '<div class="sw-row"><div><label>Default shape</label><div class="sw-hint">Used when you open the Notch tool</div></div>'+
+            '<div class="unit-toggle" id="pNotchType"><button data-nt="v">V</button><button data-nt="i">I</button></div></div>'+
+          '<div class="sw-row"><div><label>Default depth</label><div class="sw-hint" id="pNotchDepthUnit">cm</div></div>'+
+            '<input type="number" step="0.01" min="0.01" id="pNotchDepth"></div>'+
+        '</div>'+
+        '<div class="sw-section"><h3>Export layer settings</h3>'+
+          '<div class="sw-hint" style="margin-bottom:8px">Which HPGL pen number each element type is written on when exporting (Export Cut Path .plt/HPGL).</div>'+
+          ['cut:Cut line','seam:Internal seam line','notch:Notches','grain:Grain axis','text:Piece text','internal:Internal lines','button:Button points']
+            .map(pair=>{ const [key,label]=pair.split(':');
+              return '<div class="sw-row"><label>'+label+'</label><select data-pen="'+key+'">'+
+                [0,1,2,3,4,5,6,7,8].map(p=>'<option value="'+p+'">'+(p===0?'Off (not exported)':'Layer '+p)+'</option>').join('')+
+              '</select></div>';
+            }).join('')+
+          '<div class="sw-hint" style="margin-top:8px">Matching points, auxiliary pieces, and text-axis lines aren\u2019t in this format\u2019s data model \u2014 there\u2019s nothing to export for them, so they\u2019re left out rather than shown as settings that wouldn\u2019t do anything.</div>'+
+          '<button class="unit-toggle" id="pResetPens" style="margin-top:10px;padding:5px 12px;cursor:pointer;border:1px solid var(--line-major);background:var(--panel-2);color:var(--muted);border-radius:6px;font-family:inherit;font-size:11px;">Reset to defaults</button>'+
+        '</div>'+
+        '<div class="sw-section"><h3>About</h3>'+
+          '<div class="sw-row" style="border-top:none"><div class="sw-hint">DRAFT \u2014 pattern geometry workspace. A local, in-browser pattern drafting tool: pieces, grading, seams, notches, mirroring, and PDF/DXF/HPGL export.</div></div>'+
+        '</div>'+
+      '</div></body></html>');
+    w.document.close();
+
+    // This popup shares the opener's JS context directly (same window.open() call), so we bind
+    // its controls straight to the main tool's `state` and `render` from here — no postMessage
+    // or duplicated logic needed, and changes made in the popup apply immediately in the main window.
+    const syncFromState = ()=>{
+      if(w.closed) return;
+      w.document.querySelectorAll('#pUnit button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-u')===state.unit));
+      const pSnapBtn = w.document.getElementById('pSnapBtn');
+      pSnapBtn.classList.toggle('active', state.snapEnabled);
+      pSnapBtn.textContent = state.snapEnabled ? 'On' : 'Off';
+      w.document.querySelectorAll('#pNotchType button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-nt')===(state.notchForm.type||'v')));
+      w.document.getElementById('pNotchDepthUnit').textContent = state.unit;
+      w.document.getElementById('pNotchDepth').value = state.notchForm.depth;
+      w.document.querySelectorAll('[data-pen]').forEach(sel=>{
+        sel.value = state.hpglLayers[sel.getAttribute('data-pen')];
+      });
+    };
+    syncFromState();
+    w.document.querySelectorAll('#pUnit button').forEach(b=>b.addEventListener('click', ()=>{
+      state.unit = b.getAttribute('data-u');
+      document.querySelectorAll('#unitToggle button').forEach(mb=>mb.classList.toggle('active', mb.getAttribute('data-u')===state.unit));
+      render(); syncFromState();
+    }));
+    w.document.getElementById('pSnapBtn').addEventListener('click', ()=>{
+      state.snapEnabled = !state.snapEnabled;
+      document.querySelectorAll('#snapToggleBtn').forEach(b=>b.classList.toggle('active', state.snapEnabled));
+      syncFromState();
+    });
+    w.document.querySelectorAll('#pNotchType button').forEach(b=>b.addEventListener('click', ()=>{
+      state.notchForm.type = b.getAttribute('data-nt');
+      syncFromState();
+    }));
+    w.document.getElementById('pNotchDepth').addEventListener('change', (ev)=>{
+      const v = parseFloat(ev.target.value);
+      if(!isNaN(v) && v>0) state.notchForm.depth = v;
+      syncFromState();
+    });
+    w.document.querySelectorAll('[data-pen]').forEach(sel=>sel.addEventListener('change', ()=>{
+      state.hpglLayers[sel.getAttribute('data-pen')] = +sel.value;
+    }));
+    w.document.getElementById('pResetPens').addEventListener('click', ()=>{
+      state.hpglLayers = {cut:1, seam:2, notch:1, grain:1, text:1, internal:0, button:1};
+      syncFromState();
+    });
+    // keep the popup's display in sync if the main window's unit/snap change elsewhere while it's open
+    const poll = setInterval(()=>{ if(w.closed){ clearInterval(poll); return; } syncFromState(); }, 500);
+  }
+  const settingsBtn = document.getElementById('settingsBtn');
+  if(settingsBtn) settingsBtn.addEventListener('click', openSettingsPopup);
+
+  // ---------- title bar window controls ----------
+  // This runs in a browser tab, not a real OS window, so these are best-effort:
+  // maximize toggles the Fullscreen API, minimize/close have no real browser equivalent
+  // when the tab wasn't opened by a script, so they no-op gracefully rather than error.
+  function postToHost(type){
+    if(window.chrome && window.chrome.webview) window.chrome.webview.postMessage({type});
+  }
+  const winMinBtn = document.getElementById('winMinBtn');
+  if(winMinBtn) winMinBtn.addEventListener('click', ()=>{
+    if(window.chrome && window.chrome.webview) postToHost('windowMinimize');
+  });
+  function setWinMaxButton(maximized){
+    const btn = document.getElementById('winMaxBtn');
+    const minBtn = document.getElementById('winMinBtn');
+    if(btn){
+      btn.textContent = maximized ? '❐' : '▢';
+      btn.title = maximized ? 'Restore to 50% size' : 'Maximize';
+    }
+    if(minBtn) minBtn.title = maximized ? 'Shrink to 50% size' : 'Minimize to taskbar';
+  }
+  const winMaxBtn = document.getElementById('winMaxBtn');
+  if(winMaxBtn) winMaxBtn.addEventListener('click', (e)=>{
+    e.preventDefault();
+    e.stopPropagation();
+    if(window.chrome && window.chrome.webview) postToHost('windowMaximize');
+    else if(document.fullscreenElement) document.exitFullscreen();
+    else if(document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(()=>{});
+  });
+  const appHeaderEl = document.getElementById('appHeader');
+  if(appHeaderEl && window.chrome && window.chrome.webview){
+    appHeaderEl.addEventListener('mousedown', (e)=>{
+      if(e.button!==0) return;
+      if(e.target.closest('button,.hdr-user,.hdr-btn,.win-controls')) return;
+      postToHost('windowDrag');
+    });
+    appHeaderEl.addEventListener('dblclick', (e)=>{
+      if(e.target.closest('button,.hdr-user,.hdr-btn,.win-controls')) return;
+      postToHost('windowMaximize');
+    });
+  }
+  const winCloseBtn = document.getElementById('winCloseBtn');
+  if(winCloseBtn) winCloseBtn.addEventListener('click', ()=>{
+    if(window.chrome && window.chrome.webview){
+      window.chrome.webview.postMessage({type:'closeApp'});
+      return;
+    }
+    window.close();
+  });
+
+  // ---------- menu bar (File/Edit/View/... dropdowns) ----------
+  // Each dropdown item reuses the same buttons/logic already wired up elsewhere in the app —
+  // this just gives them a menu-bar home and a dropdown UI on top.
+  const MENU_ACTIONS = {
+    open: ()=> document.getElementById('openWcsBtn')?.click(),
+    save: ()=> document.getElementById('saveWcsBtn')?.click(),
+    exportPdf: ()=> document.getElementById('exportPdfBtn')?.click(),
+    exportPdfTiled: ()=> document.getElementById('exportPdfTiledBtn')?.click(),
+    exportHpgl: ()=> document.getElementById('exportHpglBtn')?.click(),
+    exportDxf: ()=> document.getElementById('exportDxfBtn')?.click(),
+    undo: ()=> document.getElementById('undoBtn')?.click(),
+    redo: ()=> document.getElementById('redoBtn')?.click(),
+    zoomIn: ()=> zoomBy(1/1.25),
+    zoomOut: ()=> zoomBy(1.25),
+    zoomReset: ()=>{ view={x:0,y:0,w:VIEW_W,h:VIEW_H}; applyView(); },
+    zoomFit: ()=> zoomFitAll(),
+    toggleSnap: ()=> toggleSnap(),
+    newProject: ()=> openBlankProjectWorkspace(),
+    blankProject: ()=> openBlankProjectWorkspace(),
+    saveAs: ()=> saveWcs(),
+    addVGuide: ()=> addVerticalGuide(),
+    addHGuide: ()=> addHorizontalGuide(),
+    pan: ()=> selectTool('pan'),
+    clearBg: ()=> document.getElementById('clearBgBtn')?.click(),
+    addRect: ()=> selectTool('rectangle'),
+    openSettings: ()=> openSettingsPopup(),
+    about: ()=> openSettingsPopup(),
+    duplicatePiece: ()=> duplicateSelectedShape(),
+    clearSelection: ()=> clearCanvasSelection(),
+    flipHorizontal: ()=>{ flipShapeAxis(shapeById(state.selectedShapeId),'h'); render(); },
+    reverseWinding: ()=> reverseSelectedPieceWinding(),
+    print: ()=> modifyRibbonStub('Print'),
+    printPreview: ()=> modifyRibbonStub('Print preview'),
+    importDxf: ()=> modifyRibbonStub('Import DXF'),
+    importPlt: ()=> modifyRibbonStub('Import PLT'),
+    importImage: ()=>{ showCanvasWorkspace(); document.getElementById('openWcsBtn')?.click(); },
+    projectInfo: ()=> showHomeHub(),
+    projectSettings: ()=> openSettingsPopup(),
+    unitsGrid: ()=> openSettingsPopup(),
+    preferences: ()=> openSettingsPopup(),
+    recentFiles: ()=> showHomeHub(),
+    addText: ()=>{ ribbonTab='production'; selectTool('text'); },
+    insertPiece: ()=>{ ribbonTab='production'; selectTool('marker'); },
+    pieceInfo: ()=>{ ribbonTab='production'; rightPanelTab='properties'; selectTool('select'); },
+    zoom100: ()=> setZoomFromPercent(100),
+    zoomWindow: ()=> modifyRibbonStub('Zoom window'),
+    zoomPrev: ()=> modifyRibbonStub('Previous view'),
+    zoomNext: ()=> modifyRibbonStub('Next view'),
+    orbit: ()=> modifyRibbonStub('Orbit'),
+    fullscreen: ()=>{
+      if(window.chrome && window.chrome.webview) return;
+      if(document.fullscreenElement) document.exitFullscreen();
+      else document.documentElement.requestFullscreen?.().catch(()=>{});
+    },
+    gridSettings: ()=> openSettingsPopup(),
+    canvasBackground: ()=> document.getElementById('clearBgBtn')?.click(),
+    resetLayout: ()=> resetWorkspaceLayout(),
+    toggleLeftToolbar: ()=>{ state.view.showLeftToolbar = !state.view.showLeftToolbar; applyViewDisplay(); renderRibbon(); },
+    toggleRightPanel: ()=>{ state.view.showRightPanel = !state.view.showRightPanel; applyViewDisplay(); renderRibbon(); },
+    toggleStatusBar: ()=>{ state.view.showStatusBar = !state.view.showStatusBar; applyViewDisplay(); renderRibbon(); },
+  };
+  const ribbonTabsEl = document.getElementById('ribbonTabs');
+  if(ribbonTabsEl){
+    ribbonTabsEl.addEventListener('click', (e)=>{
+      const tab = e.target.closest('.ribbon-tab[data-ribbon]');
+      if(!tab) return;
+      ribbonTab = tab.dataset.ribbon;
+      if(ribbonTab==='home') showCanvasWorkspace();
+      else if(ribbonTab==='file') showFileLanding();
+      else showCanvasWorkspace();
+    });
+  }
+  const fileNavEl = document.getElementById('fileNav');
+  if(fileNavEl){
+    fileNavEl.addEventListener('click', (e)=>{
+      const btn = e.target.closest('.file-nav-item[data-fnav]');
+      if(!btn) return;
+      runFileNavAction(btn.dataset.fnav);
+    });
+  }
+  const homeRecentSearchEl = document.getElementById('homeRecentSearch');
+  if(homeRecentSearchEl){
+    homeRecentSearchEl.addEventListener('input', ()=>{
+      homeRecentFilter = homeRecentSearchEl.value;
+      renderHomeHub();
+    });
+  }
+  const hdrHelpBtn = document.getElementById('hdrHelpBtn');
+  if(hdrHelpBtn) hdrHelpBtn.addEventListener('click', ()=> openSettingsPopup());
+  document.querySelectorAll('.right-panel-tabs .rpanel-tab').forEach(tab=>{
+    tab.addEventListener('click', ()=>{
+      rightPanelTab = tab.dataset.rpanel || 'properties';
+      document.querySelectorAll('.right-panel-tabs .rpanel-tab').forEach(t=>{
+        t.classList.toggle('active', t===tab);
+      });
+      if(rightPanelTab==='grading' && state.tool!=='grade' && state.tool!=='measure'){
+        ribbonTab = 'production';
+        selectTool('grade');
+        rightPanelTab = 'grading';
+      }
+      renderChrome();
+    });
+  });
+
+  function bootWorkspace(){
+    setDocumentTitle('Untitled.wcs');
+    showFileLanding();
+    const demoPiece = addRectangle(4,4,30,20);
+    if(demoPiece){
+      demoPiece.label = 'Piece 1';
+      demoPiece.fillColor = demoPiece.color;
+      demoPiece.fillOpacity = 0.13;
+      state.selectedShapeId = null;
+      state.selectedPointIndex = null;
+    }
+    viewFromOriginCm(42, 28);
+    render();
+    window.__WCS_APP_READY = true;
+    window.__draftRenderChrome = renderChrome;
+  }
+  bootWorkspace();
+
+  if(!window.__wcsTracePanelWire){
+    window.__wcsTracePanelWire = true;
+    document.addEventListener('click', (e)=>{
+      if(state.tool !== 'trace' && state.tool !== 'trace2') return;
+      const hit = (id)=>{
+        const el = e.target.closest('#'+id);
+        return el && !el.disabled ? el : null;
+      };
+      if(hit('undoTraceEdge')){ e.preventDefault(); undoTraceEdgeFromPanel(); return; }
+      if(hit('finishTraceOpen')){ e.preventDefault(); finishTraceFromPanel(false); return; }
+      if(hit('finishTraceClosed')){ e.preventDefault(); finishTraceFromPanel(true); return; }
+      if(hit('cancelTrace')){ e.preventDefault(); resetTraceBuffer(); render(); }
+    }, true);
+  }
+  if(!window.__wcsMergeUndoWire){
+    window.__wcsMergeUndoWire = true;
+    document.addEventListener('click', (e)=>{
+      if(state.tool !== 'merge') return;
+      const hit = (id)=>{
+        const el = e.target.closest('#'+id);
+        return el && !el.disabled ? el : null;
+      };
+      if(hit('doMergeJoin')){ e.preventDefault(); runDoMergeJoin(); return; }
+      if(hit('doMergeCombine')){ e.preventDefault(); runDoMergeCombine(); return; }
+      if(hit('doUnmerge')){ e.preventDefault(); runDoUnmerge(); return; }
+      if(hit('doUncombine')){ e.preventDefault(); runDoUncombine(); return; }
+      if(hit('resetMerge')){ e.preventDefault(); runResetMerge(); }
+    }, true);
+  }
+
+  const statusBarEl = document.getElementById('status');
+  if(statusBarEl){
+    statusBarEl.addEventListener('click', (e)=>{
+      const actBtn = e.target.closest('[data-act]');
+      if(actBtn && MENU_ACTIONS[actBtn.dataset.act]) MENU_ACTIONS[actBtn.dataset.act]();
+    });
+  }
+  const statusZoomSlider = document.getElementById('statusZoomSlider');
+  if(statusZoomSlider){
+    statusZoomSlider.addEventListener('input', ()=> setZoomFromPercent(statusZoomSlider.value));
+  }
+  document.querySelectorAll('.status-zoom-btn[data-act="zoomOut"]').forEach(b=>{ b.innerHTML = uiIconMarkup('zoomout.svg'); });
+  document.querySelectorAll('.status-zoom-btn[data-act="zoomIn"]').forEach(b=>{ b.innerHTML = uiIconMarkup('zoom-in.svg'); });
+  const ribbonPanelEl = document.getElementById('ribbonPanel');
+  if(ribbonPanelEl){
+    ribbonPanelEl.addEventListener('click', (e)=>{
+      if(e.target.closest('#snapToggleBtn')){
+        toggleSnap();
+        return;
+      }
+      const actBtn = e.target.closest('[data-act]');
+      if(actBtn && MENU_ACTIONS[actBtn.dataset.act]){ MENU_ACTIONS[actBtn.dataset.act](); return; }
+      const toolBtn = e.target.closest('[data-tool]');
+      if(toolBtn){
+        const keepDrawTab = ribbonTab==='draw';
+        const tid = toolBtn.dataset.tool;
+        selectTool(tid);
+        if(SHAPE_MENU_TOOL_IDS.includes(tid)){
+          state.shapeMenuPinnedTool = tid;
+          state.shapeMenuOpen = false;
+        }
+        if(MARKER_MENU_TOOL_IDS.includes(tid)){
+          state.markerMenuPinnedTool = tid;
+          state.markerMenuOpen = false;
+          ribbonTab = 'production';
+        }
+        if(keepDrawTab) ribbonTab='draw';
+        renderRibbon();
+      }
+      if(state.shapeMenuOpen && !e.target.closest('.ribbon-shape-menu') && !e.target.closest('#ribbonShapeMenuPortal')){
+        state.shapeMenuOpen = false;
+        renderRibbon();
+      }
+      if(state.markerMenuOpen && !e.target.closest('.ribbon-marker-menu') && !e.target.closest('#ribbonMarkerMenuPortal')){
+        state.markerMenuOpen = false;
+        renderRibbon();
+      }
+      if(state.exportMenuOpen && !e.target.closest('.ribbon-export-menu') && !e.target.closest('#ribbonExportMenuPortal')){
+        state.exportMenuOpen = false;
+        renderRibbon();
+      }
+      const viewTog = e.target.closest('[data-view-toggle]');
+      if(viewTog){
+        const key = viewTog.dataset.viewToggle;
+        if(key && state.view && key in state.view){
+          state.view[key] = !state.view[key];
+          if(key==='showSnap') state.snapEnabled = state.view.showSnap;
+          applyViewDisplay();
+          render();
+          renderRibbon();
+        }
+        return;
+      }
+    });
+  }
+
+  // ---------- undo / redo ----------
+  const undoBtn = document.getElementById('undoBtn');
+  if(undoBtn) undoBtn.addEventListener('click', undo);
+  const redoBtn = document.getElementById('redoBtn');
+  if(redoBtn) redoBtn.addEventListener('click', redo);
+  window.addEventListener('keydown', (e)=>{
+    const focusedTag = focusedEl() && focusedEl().tagName;
+    if(e.code==='Space' && workspaceScreen==='canvas' && !e.repeat &&
+       focusedTag!=='INPUT' && focusedTag!=='TEXTAREA' && focusedTag!=='SELECT'){
+      e.preventDefault();
+      state.spacePanHeld = true;
+      if(svg) svg.style.cursor = 'grab';
+      return;
+    }
+    if((e.ctrlKey||e.metaKey) && (e.key==='q' || e.key==='Q')){
+      const search = document.getElementById('hdrSearchInput');
+      if(search){ e.preventDefault(); search.focus(); search.select(); }
+      return;
+    }
+    if((e.ctrlKey||e.metaKey) && !e.shiftKey && e.key==='z'){ e.preventDefault(); undo(); }
+    if((e.ctrlKey||e.metaKey) && (e.key==='y' || (e.shiftKey && e.key==='Z'))){ e.preventDefault(); redo(); }
+    if(state.tool==='draw' && state.draw && focusedTag!=='INPUT' && focusedTag!=='TEXTAREA'){
+      if(e.key==='Enter'){
+        if(state.draw.points.length>=2){
+          e.preventDefault();
+          const wantClosed = state.drawPreset==='closed' || state.drawRibbonKind==='polygon';
+          if(wantClosed && state.draw.points.length>=3) finishDrawAndContinueDrawing(true);
+          else finishDrawAndContinueDrawing(false);
+          render();
+        }
+        return;
+      }
+      if(e.key==='Backspace' && !e.ctrlKey && !e.metaKey){
+        e.preventDefault();
+        undoLastDrawPoint();
+        render();
+        return;
+      }
+      if(e.key==='Escape'){
+        e.preventDefault();
+        beginDrawFromRibbon(state.drawRibbonKind || 'line');
+        if(svg) svg.style.cursor='crosshair';
+        render();
+        return;
+      }
+    }
+    if((e.key==='Delete' || e.key==='Backspace') && (state.tool==='select'||state.tool==='guide') && focusedTag!=='INPUT'){
+      if(state.selectedGuideId!==null){
+        state.guides = state.guides.filter(g=>g.id!==state.selectedGuideId);
+        state.selectedGuideId = null; render();
+      } else if(state.multiSelect && state.multiSelect.length){
+        state.shapes = state.shapes.filter(s=>!state.multiSelect.includes(s.id));
+        state.multiSelect=[]; render();
+      } else if(state.selectedShapeId!==null && state.selectedPointIndex===null){
+        state.shapes = state.shapes.filter(s=>s.id!==state.selectedShapeId);
+        state.selectedShapeId=null; render();
+      }
+    }
+  });
+
+  window.addEventListener('keyup', (e)=>{
+    if(e.code!=='Space') return;
+    state.spacePanHeld = false;
+    if(state.drag && state.drag.type==='pan' && state.tool!=='pan'){
+      detachPanWindowMove();
+      state.drag = null;
+    }
+    if(svg) svg.style.cursor = state.tool==='pan' ? 'grab' : '';
+  });
+
+  // ---------- collapsible side bars ----------
+  const sideToolbarEl = document.getElementById('sideToolbar');
+  const toolbarHandle = document.getElementById('toolbarHandle');
+  const panelEl = document.getElementById('panel');
+  const panelHandle = document.getElementById('panelHandle');
+  if(toolbarHandle) toolbarHandle.addEventListener('click', ()=>{
+    state.view.showLeftToolbar = !state.view.showLeftToolbar;
+    applyViewDisplay();
+    renderRibbon();
+  });
+  if(panelHandle) panelHandle.addEventListener('click', ()=>{
+    state.view.showRightPanel = !state.view.showRightPanel;
+    applyViewDisplay();
+    renderRibbon();
+  });
+  applyViewDisplay();
+
+  // ---------- drag-to-resize side bars ----------
+  function initResizer(resizerEl, targetEl, opts){
+    if(!resizerEl || !targetEl) return;
+    const min = opts.min, max = opts.max, grow = opts.grow; // grow: 'left' or 'right' — which way dragging increases width
+    const storeKey = 'draft_'+targetEl.id+'_width';
+    const saved = localStorage.getItem(storeKey);
+    if(saved){
+      const w = Math.max(min, Math.min(max, parseFloat(saved)));
+      if(!isNaN(w)) targetEl.style.width = w+'px';
+    }
+    let dragging = false, startX = 0, startWidth = 0;
+    resizerEl.addEventListener('pointerdown', (e)=>{
+      dragging = true;
+      startX = e.clientX;
+      startWidth = targetEl.getBoundingClientRect().width;
+      resizerEl.classList.add('dragging');
+      resizerEl.setPointerCapture(e.pointerId);
+      targetEl.style.transition = 'none';
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+      e.preventDefault();
+    });
+    resizerEl.addEventListener('pointermove', (e)=>{
+      if(!dragging) return;
+      const dx = e.clientX - startX;
+      let w = grow==='left' ? startWidth - dx : startWidth + dx;
+      w = Math.max(min, Math.min(max, w));
+      targetEl.style.width = w+'px';
+    });
+    function endDrag(e){
+      if(!dragging) return;
+      dragging = false;
+      resizerEl.classList.remove('dragging');
+      targetEl.style.transition = '';
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      localStorage.setItem(storeKey, parseFloat(targetEl.style.width) || '');
+    }
+    resizerEl.addEventListener('pointerup', endDrag);
+    resizerEl.addEventListener('pointercancel', endDrag);
+    resizerEl.addEventListener('dblclick', ()=>{
+      targetEl.style.width = '';
+      localStorage.removeItem(storeKey);
+    });
+  }
+  initResizer(document.getElementById('toolbarResizer'), sideToolbarEl, {min:96, max:160, grow:'right'});
+  initResizer(document.getElementById('panelResizer'), panelEl, {min:220, max:640, grow:'left'});
+
+  // ---------- pop the workspace (toolbar + canvas + marker panel) out into its own window ----------
+  // The app looks elements up with document.getElementById()/querySelectorAll() throughout, so once
+  // #workspaceRoot is physically moved into the popup's document, those calls need to also check the
+  // popup document — patched once here rather than touching every call site.
+  let popupWin = null, popupDoc = null;
+  function focusedEl(){
+    if(popupDoc && popupDoc.activeElement && popupDoc.activeElement !== popupDoc.body) return popupDoc.activeElement;
+    return document.activeElement;
+  }
+  const _nativeGetById = Document.prototype.getElementById;
+  const _nativeQSA = Document.prototype.querySelectorAll;
+  document.getElementById = function(id){
+    let el = _nativeGetById.call(document, id);
+    if(!el && popupDoc) el = _nativeGetById.call(popupDoc, id);
+    return el;
+  };
+  document.querySelectorAll = function(sel){
+    const mainList = Array.prototype.slice.call(_nativeQSA.call(document, sel));
+    if(!popupDoc) return mainList;
+    const popList = Array.prototype.slice.call(_nativeQSA.call(popupDoc, sel));
+    return mainList.concat(popList);
+  };
+
+  const workspaceRoot = document.getElementById('workspaceRoot');
+  const workspacePlaceholder = document.createComment('workspace-root-placeholder');
+  const popoutBtn = document.getElementById('popoutBtn');
+
+  function bringWorkspaceBack(){
+    if(!popupWin) return;
+    if(workspaceRoot.parentNode === popupDoc.body){
+      workspacePlaceholder.parentNode.insertBefore(workspaceRoot, workspacePlaceholder);
+    }
+    if(workspacePlaceholder.parentNode) workspacePlaceholder.parentNode.removeChild(workspacePlaceholder);
+    const w = popupWin;
+    popupWin = null; popupDoc = null;
+    if(popoutBtn) popoutBtn.textContent = '⧉ Open in New Window';
+    if(w && !w.closed) w.close();
+    render();
+    renderToolbar();
+  }
+
+  function openWorkspacePopup(){
+    if(popupWin && !popupWin.closed){ popupWin.focus(); return; }
+    const left = window.screen.availLeft ?? 0;
+    const top = window.screen.availTop ?? 0;
+    const width = window.screen.availWidth || 1400;
+    const height = window.screen.availHeight || 900;
+    const features = `left=${left},top=${top},width=${width},height=${height},resizable=yes,scrollbars=no`;
+    const w = window.open('', 'draft_workspace_window', features);
+    if(!w){
+      alert('Your browser blocked the pop-up. Please allow pop-ups for this page and try again.');
+      return;
+    }
+    popupWin = w;
+    popupDoc = w.document;
+    popupDoc.open();
+    popupDoc.write('<!DOCTYPE html><html><head><meta charset="UTF-8"><title>DRAFT — Workspace</title>'+document.head.innerHTML+'</head><body></body></html>');
+    popupDoc.close();
+    popupDoc.body.style.margin = '0';
+    popupDoc.body.style.height = '100vh';
+    popupDoc.body.style.overflow = 'hidden';
+    popupDoc.body.style.background = 'var(--bg)';
+
+    workspaceRoot.parentNode.insertBefore(workspacePlaceholder, workspaceRoot);
+    popupDoc.body.appendChild(workspaceRoot);
+
+    // window-level listeners in the main document (drag-release, keyboard shortcuts) don't fire for
+    // events that originate in the popup, since each window dispatches its own events — relay them.
+    popupWin.addEventListener('mouseup', (e)=>{ window.dispatchEvent(new MouseEvent('mouseup', e)); });
+    popupWin.addEventListener('keydown', (e)=>{
+      if(popupDoc.activeElement && popupDoc.activeElement.tagName==='INPUT') return;
+      window.dispatchEvent(new KeyboardEvent('keydown', e));
+    });
+    popupWin.addEventListener('unload', ()=>{ bringWorkspaceBack(); });
+
+    if(popoutBtn) popoutBtn.textContent = '⧉ Bring Back';
+    render();
+    renderToolbar();
+  }
+
+  if(popoutBtn) popoutBtn.addEventListener('click', ()=>{
+    if(popupWin && !popupWin.closed) bringWorkspaceBack(); else openWorkspacePopup();
+  });
+
+  // ---------- Supabase auth (register → email confirm → admin approve → sign in) ----------
+  // Set to false when you are ready to require login again.
+  const SKIP_LOGIN = true;
+  const SUPABASE_CFG = window.WIN_CAD_SUPABASE || {};
+  let supabaseClient = null;
+  let currentAuthProfile = null;
+  // Must be reachable in Chrome when user clicks the Supabase email link (not draft.local).
+  const AUTH_EMAIL_REDIRECT = 'http://127.0.0.1:8765/email-confirmed.html';
+  function authRedirectUrl(){
+    if(window.chrome && window.chrome.webview) return AUTH_EMAIL_REDIRECT;
+    const origin = window.location.origin;
+    if(!origin || origin === 'null' || origin.startsWith('file:')) return AUTH_EMAIL_REDIRECT;
+    return AUTH_EMAIL_REDIRECT;
+  }
+
+  function authAllowPublicRegistration(){
+    return SUPABASE_CFG.allowPublicRegistration !== false;
+  }
+  function authRequireInviteCode(){
+    return SUPABASE_CFG.requireInviteCode === true;
+  }
+  function applyAuthRegistrationPolicy(){
+    const tabReg = document.getElementById('authTabRegister');
+    const closed = document.getElementById('registrationClosedNote');
+    const intro = document.getElementById('registerIntro');
+    const inviteField = document.getElementById('regInviteField');
+    if(!authAllowPublicRegistration()){
+      if(tabReg) tabReg.style.display = 'none';
+      if(closed) closed.style.display = '';
+      if(intro) intro.style.display = 'none';
+      showAuthTab('signin');
+      return;
+    }
+    if(tabReg) tabReg.style.display = '';
+    if(closed) closed.style.display = 'none';
+    if(intro) intro.style.display = '';
+    if(inviteField) inviteField.style.display = authRequireInviteCode() ? '' : 'none';
+  }
+  function supabaseConfigured(){
+    return SUPABASE_CFG.url && SUPABASE_CFG.anonKey
+      && !String(SUPABASE_CFG.url).includes('YOUR_PROJECT')
+      && !String(SUPABASE_CFG.anonKey).includes('YOUR_SUPABASE');
+  }
+  function getSupabase(){
+    if(!supabaseConfigured()) return null;
+    if(!supabaseClient && window.supabase){
+      supabaseClient = window.supabase.createClient(SUPABASE_CFG.url, SUPABASE_CFG.anonKey, {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+      });
+    }
+    return supabaseClient;
+  }
+  function setLoginError(msg){
+    const el = document.getElementById('loginError');
+    if(el) el.textContent = msg || '';
+  }
+  function showConfigError(msg){
+    const el = document.getElementById('loginConfigError');
+    if(!el) return;
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
+  }
+  function hideAllLoginPanels(){
+    ['loginAuthView','loginPendingView','loginWelcomeView'].forEach(id=>{
+      const el = document.getElementById(id);
+      if(el) el.style.display = 'none';
+    });
+  }
+  function showApp(){
+    document.getElementById('loginOverlay').classList.remove('open');
+    document.getElementById('app').style.display = '';
+  }
+  function showAuthOverlay(){
+    document.getElementById('app').style.display = 'none';
+    hideAllLoginPanels();
+    document.getElementById('loginAuthView').style.display = '';
+    const adminPanel = document.getElementById('loginAdminPanel');
+    if(adminPanel) adminPanel.style.display = 'none';
+    document.getElementById('loginOverlay').classList.add('open');
+    setLoginError('');
+  }
+  function showPendingOverlay(message){
+    document.getElementById('app').style.display = 'none';
+    hideAllLoginPanels();
+    const t = document.getElementById('pendingStatusText');
+    if(t && message) t.textContent = message;
+    document.getElementById('loginPendingView').style.display = '';
+    document.getElementById('loginOverlay').classList.add('open');
+  }
+  function showWelcomeView(profile){
+    document.getElementById('app').style.display = 'none';
+    hideAllLoginPanels();
+    document.getElementById('welcomeCompany').textContent = profile.company || '—';
+    document.getElementById('welcomeEmail').textContent = profile.email || '—';
+    document.getElementById('welcomeContact').textContent = profile.contact || '—';
+    document.getElementById('loginWelcomeView').style.display = '';
+    document.getElementById('loginOverlay').classList.add('open');
+  }
+  function isEmailConfirmed(user){
+    return !!(user && (user.email_confirmed_at || user.confirmed_at));
+  }
+  async function fetchProfile(userId){
+    const sb = getSupabase();
+    if(!sb) return null;
+    const { data, error } = await sb.from('profiles').select('*').eq('id', userId).maybeSingle();
+    if(error){ console.warn('profile fetch', error.message); return null; }
+    return data;
+  }
+  async function evaluateSession(session){
+    if(!session?.user){
+      currentAuthProfile = null;
+      showAuthOverlay();
+      return;
+    }
+    const user = session.user;
+    const profile = await fetchProfile(user.id);
+    currentAuthProfile = profile;
+    if(!isEmailConfirmed(user)){
+      await getSupabase().auth.signOut();
+      showAuthOverlay();
+      setLoginError('Please confirm your email using the link we sent, then sign in again.');
+      return;
+    }
+    if(!profile){
+      showAuthOverlay();
+      setLoginError('Your profile is not set up yet. Contact support or try registering again.');
+      return;
+    }
+    if(profile.approval_status === 'rejected'){
+      await getSupabase().auth.signOut();
+      showAuthOverlay();
+      setLoginError('Your registration was not approved. Contact your administrator.');
+      return;
+    }
+    if(profile.approval_status !== 'approved'){
+      showPendingOverlay('Your account is waiting for administrator approval. You will receive an email when approved, then sign in again.');
+      return;
+    }
+    showWelcomeView(profile);
+  }
+  async function decideInitialView(){
+    applyAuthRegistrationPolicy();
+    if(!supabaseConfigured()){
+      showConfigError('Supabase is not configured. Edit wwwroot/supabase-config.js with your project URL and anon key (see supabase/README.md).');
+      showAuthOverlay();
+      return;
+    }
+    showConfigError('');
+    const sb = getSupabase();
+    const { data: { session } } = await sb.auth.getSession();
+    await evaluateSession(session);
+    if(session?.user && currentAuthProfile?.is_admin){
+      document.getElementById('loginAdminPanel').style.display = '';
+      await loadPendingUsers();
+    }
+  }
+  async function loadPendingUsers(){
+    const sb = getSupabase();
+    const list = document.getElementById('pendingUsersList');
+    if(!sb || !list) return;
+    const { data, error } = await sb.from('profiles').select('id,email,company,contact,created_at')
+      .eq('approval_status', 'pending').order('created_at', { ascending: true });
+    if(error){
+      list.innerHTML = '<div class="auth-hint">Could not load pending users: '+error.message+'</div>';
+      return;
+    }
+    if(!data.length){
+      list.innerHTML = '<div class="auth-hint">No pending registrations.</div>';
+      return;
+    }
+    list.innerHTML = '';
+    data.forEach(row=>{
+      const div = document.createElement('div');
+      div.className = 'pending-row';
+      const info = document.createElement('div');
+      info.className = 'info';
+      info.innerHTML = '<strong>'+escapeHtml(row.email)+'</strong>'+escapeHtml(row.company||'')+(row.contact ? ' · '+escapeHtml(row.contact) : '');
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      const approveBtn = document.createElement('button');
+      approveBtn.type = 'button';
+      approveBtn.className = 'btn primary';
+      approveBtn.textContent = 'Approve';
+      approveBtn.addEventListener('click', ()=> approveUser(row.id, row.email));
+      const rejectBtn = document.createElement('button');
+      rejectBtn.type = 'button';
+      rejectBtn.className = 'btn';
+      rejectBtn.textContent = 'Reject';
+      rejectBtn.addEventListener('click', ()=> rejectUser(row.id));
+      actions.append(approveBtn, rejectBtn);
+      div.append(info, actions);
+      list.appendChild(div);
+    });
+  }
+  function escapeHtml(s){
+    return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+  }
+  async function notifyAdminNewUser(payload){
+    const sb = getSupabase();
+    if(!sb) return;
+    try{
+      await sb.functions.invoke('notify-admin-new-user', { body: payload });
+    }catch(e){ console.warn('admin notify', e); }
+  }
+  async function notifyUserApproved(email){
+    const sb = getSupabase();
+    if(!sb) return;
+    try{
+      await sb.functions.invoke('notify-user-approved', { body: { target_email: email } });
+    }catch(e){ console.warn('user notify', e); }
+  }
+  async function approveUser(userId, email){
+    const sb = getSupabase();
+    const { error } = await sb.rpc('approve_user', { target_user_id: userId });
+    if(error){ alert('Approve failed: '+error.message); return; }
+    await notifyUserApproved(email);
+    await loadPendingUsers();
+  }
+  async function rejectUser(userId){
+    const sb = getSupabase();
+    const { error } = await sb.rpc('reject_user', { target_user_id: userId });
+    if(error){ alert('Reject failed: '+error.message); return; }
+    await loadPendingUsers();
+  }
+
+  const authTabSignIn = document.getElementById('authTabSignIn');
+  const authTabRegister = document.getElementById('authTabRegister');
+  const authSignInPanel = document.getElementById('authSignInPanel');
+  const authRegisterPanel = document.getElementById('authRegisterPanel');
+  function showAuthTab(tab){
+    const signIn = tab === 'signin';
+    if(authTabSignIn) authTabSignIn.classList.toggle('active', signIn);
+    if(authTabRegister) authTabRegister.classList.toggle('active', !signIn);
+    if(authSignInPanel) authSignInPanel.style.display = signIn ? '' : 'none';
+    if(authRegisterPanel) authRegisterPanel.style.display = signIn ? 'none' : '';
+    setLoginError('');
+    const rm = document.getElementById('registerMessage');
+    if(rm) rm.textContent = '';
+  }
+  if(authTabSignIn) authTabSignIn.addEventListener('click', ()=> showAuthTab('signin'));
+  if(authTabRegister) authTabRegister.addEventListener('click', ()=> showAuthTab('register'));
+
+  const signInBtn = document.getElementById('signInBtn');
+  if(signInBtn) signInBtn.addEventListener('click', async ()=>{
+    setLoginError('');
+    const sb = getSupabase();
+    if(!sb){ setLoginError('Supabase is not configured.'); return; }
+    const email = document.getElementById('signInEmail').value.trim();
+    const password = document.getElementById('signInPassword').value;
+    const { data, error } = await sb.auth.signInWithPassword({ email, password });
+    if(error){ setLoginError(error.message); return; }
+    await evaluateSession(data.session);
+    if(data.session?.user && currentAuthProfile?.is_admin){
+      document.getElementById('loginAdminPanel').style.display = '';
+      await loadPendingUsers();
+    }
+  });
+
+  const registerBtn = document.getElementById('registerBtn');
+  if(registerBtn) registerBtn.addEventListener('click', async ()=>{
+    const msg = document.getElementById('registerMessage');
+    if(msg) msg.textContent = '';
+    setLoginError('');
+    const sb = getSupabase();
+    if(!sb){ if(msg) msg.textContent = 'Supabase is not configured.'; return; }
+    const company = document.getElementById('regCompany').value.trim();
+    const email = document.getElementById('regEmail').value.trim();
+    const contact = document.getElementById('regContact').value.trim();
+    const password = document.getElementById('regPassword').value;
+    if(!company || !email || !contact || !password){
+      if(msg) msg.textContent = 'All fields are required.';
+      return;
+    }
+    if(password.length < 8){
+      if(msg) msg.textContent = 'Password must be at least 8 characters.';
+      return;
+    }
+    if(!authAllowPublicRegistration()){
+      if(msg) msg.textContent = 'Registration is disabled. Contact your software provider.';
+      return;
+    }
+    if(authRequireInviteCode()){
+      const invite = document.getElementById('regInviteCode').value.trim();
+      if(!invite){ if(msg) msg.textContent = 'Invitation code is required.'; return; }
+      const { data: ok, error: invErr } = await sb.rpc('redeem_invite_code', { invite_code: invite });
+      if(invErr){ if(msg) msg.textContent = 'Could not verify invitation code. Ask your provider to run invite_codes setup.'; return; }
+      if(!ok){ if(msg) msg.textContent = 'Invalid or expired invitation code.'; return; }
+    }
+    const { data, error } = await sb.auth.signUp({
+      email,
+      password,
+      options: {
+        data: { company, contact },
+        emailRedirectTo: authRedirectUrl()
+      }
+    });
+    if(error){ if(msg) msg.textContent = error.message; return; }
+    await notifyAdminNewUser({ email, company, contact });
+    if(msg){
+      msg.textContent = 'Account created. Check your email to confirm your address. After confirming, wait for admin approval before signing in.';
+    }
+    showAuthTab('signin');
+    document.getElementById('signInEmail').value = email;
+  });
+
+  const refreshPendingBtn = document.getElementById('refreshPendingBtn');
+  if(refreshPendingBtn) refreshPendingBtn.addEventListener('click', ()=> loadPendingUsers());
+
+  const pendingSignOutBtn = document.getElementById('pendingSignOutBtn');
+  if(pendingSignOutBtn) pendingSignOutBtn.addEventListener('click', async ()=>{
+    const sb = getSupabase();
+    if(sb) await sb.auth.signOut();
+    showAuthOverlay();
+  });
+
+  const welcomeLoginBtn = document.getElementById('welcomeLoginBtn');
+  if(welcomeLoginBtn) welcomeLoginBtn.addEventListener('click', ()=>{
+    if(!currentAuthProfile || currentAuthProfile.approval_status !== 'approved'){ decideInitialView(); return; }
+    showApp();
+  });
+  const welcomeLogoutBtn = document.getElementById('welcomeLogoutBtn');
+  if(welcomeLogoutBtn) welcomeLogoutBtn.addEventListener('click', async ()=>{
+    const sb = getSupabase();
+    if(sb) await sb.auth.signOut();
+    currentAuthProfile = null;
+    document.getElementById('loginAdminPanel').style.display = 'none';
+    showAuthOverlay();
+  });
+
+  const sbInit = getSupabase();
+  if(sbInit){
+    sbInit.auth.onAuthStateChange((_event, session)=>{
+      if(_event === 'SIGNED_OUT') currentAuthProfile = null;
+    });
+  }
+
+  if(typeof ResizeObserver !== 'undefined'){
+    const ro = new ResizeObserver(()=> applyView({refreshCanvas:false}));
+    const canvasWrap = document.getElementById('canvas-wrap');
+    if(canvasWrap) ro.observe(canvasWrap);
+  } else {
+    window.addEventListener('resize', ()=> applyView({refreshCanvas:false}));
+  }
+
+  if(window.chrome && window.chrome.webview){
+    window.chrome.webview.addEventListener('message', (ev)=>{
+      const msg = ev.data;
+      if(!msg || typeof msg !== 'object') return;
+      if(msg.type === 'openWcsContent' && typeof msg.content === 'string') openWcsFromHost(msg.content);
+      if(msg.type === 'windowStateChanged') setWinMaxButton(!!msg.maximized);
+      if(msg.type === 'hostResize') applyView({refreshCanvas:false});
+    });
+    window.chrome.webview.postMessage({type:'appReady'});
+  }
+
+  if(SKIP_LOGIN) showApp();
+  else decideInitialView();
+})();

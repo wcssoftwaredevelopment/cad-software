@@ -1,0 +1,41 @@
+# Build outputs
+
+**/bin/
+
+**/obj/
+
+publish/
+
+wwwroot-release/
+
+**/wwwroot-release/
+
+.tmp-test/
+
+
+
+# Local secrets (use wwwroot/supabase-config.template.js)
+
+src/WinCadSolution.App/wwwroot/supabase-config.js
+
+**/supabase-config.js
+
+!**/supabase-config.template.js
+
+
+
+# Node
+
+node_modules/
+
+
+
+# IDE / OS
+
+.vs/
+
+*.user
+
+Thumbs.db
+
+Desktop.ini
