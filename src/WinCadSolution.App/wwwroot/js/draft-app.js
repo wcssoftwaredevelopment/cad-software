@@ -60,6 +60,19 @@
     if(rect && rect.width > 2 && rect.height > 2) return rect.width / rect.height;
     return VIEW_W / VIEW_H;
   }
+  /** Expand view width/height so viewBox aspect matches the on-screen stage — no letterbox gaps under the grid. */
+  function matchViewToStageAspect(v){
+    const vpAspect = viewportAspectRatio();
+    const viewAspect = v.w / v.h;
+    if(Math.abs(vpAspect - viewAspect) < 1e-4) return v;
+    const cx = v.x + v.w / 2, cy = v.y + v.h / 2;
+    if(vpAspect > viewAspect){
+      const w = v.h * vpAspect;
+      return {x: cx - w / 2, y: v.y, w, h: v.h};
+    }
+    const h = v.w / vpAspect;
+    return {x: v.x, y: cy - h / 2, w: v.w, h};
+  }
 
   function zoomFitAll(){
     const bb = patternContentBoundsPx();
@@ -136,6 +149,7 @@
   function applyView(opts){
     const stage = getStage();
     if(!stage) return;
+    view = matchViewToStageAspect(view);
     stage.setAttribute('viewBox', view.x+' '+view.y+' '+view.w+' '+view.h);
     const pct = Math.max(1, Math.round(100 * VIEW_W / view.w));
     document.querySelectorAll('[data-zoom-pct]').forEach(zr=>{ zr.textContent = pct + '%'; });
@@ -6159,7 +6173,7 @@
     const ccw = shapeBoundarySignedArea(shape) >= 0;
     return ccw ? cross < -1e-5 : cross > 1e-5;
   }
-  /** Add-dart leg positions — same math as win_cad_solution.html (edgePointAndNormal, tip opposite normal). */
+  /** Add-dart leg positions on the edge; apex points into the piece (opposite outward normal). */
   function dartGeometryOnEdge(shape, edgeIdx, distCm, intakeCm, lengthCm){
     if(!shape || edgeIdx==null) return null;
     const edgeLenCm = pxToCm(edgeArcLengthPx(shape, edgeIdx));
@@ -6174,8 +6188,16 @@
     if(tA <= 0 || tB >= 1 || tA >= tB) return null;
     const legA = edgePointAndNormal(shape, edgeIdx, tA).point;
     const legB = edgePointAndNormal(shape, edgeIdx, tB).point;
-    const centerData = edgePointAndNormal(shape, edgeIdx, tCenter);
-    const tip = {x: centerData.point.x - centerData.nx * lengthPx, y: centerData.point.y - centerData.ny * lengthPx};
+    const centerData = edgePointAndNormalOutward(shape, edgeIdx, tCenter);
+    const inward = (sign)=> ({
+      x: centerData.point.x - sign * centerData.nx * lengthPx,
+      y: centerData.point.y - sign * centerData.ny * lengthPx,
+    });
+    let tip = inward(1);
+    if(shape.closed && shape.points.length >= 3 && !pointInPolygon(tip, shape.points)){
+      const alt = inward(-1);
+      if(pointInPolygon(alt, shape.points)) tip = alt;
+    }
     return {legA, legB, tip, edgeIdx};
   }
   /** After add-dart splits one edge into four, carry seam/grade/notch metadata from the source piece. */
@@ -7202,8 +7224,9 @@
   /** Tools that need clicks on piece fill (interior), not just edges. */
   function pieceBodyPointerEventsForTool(tool, shape){
     if(tool==='align') return 'none';
-  const hasInternalCuts = !!(shape.internalLines && shape.internalLines.length);
-    if((shape.mergeHalves && shape.mergeHalves.length || hasInternalCuts) && (tool==='select' || tool==='move')) return 'none';
+    // Merged half-outlines use separate paths only — body fill must not steal clicks.
+    // Internal cut lines have their own hit targets drawn above the body; keep fill clickable for move/select.
+    if(shape.mergeHalves && shape.mergeHalves.length && (tool==='select' || tool==='move')) return 'none';
     if(!['select','button','dart','cutline','fillet','split','offset','fold','foldunfold','slash','mirror','seam','notch','transform','distribute','align','blend','marker'].includes(tool)) return 'none';
     return shape.closed ? 'visibleFill' : 'visibleStroke';
   }
@@ -7218,10 +7241,10 @@
   }
 
   /** Select tool hit test: explicit SVG target first, then vertex / edge / piece interior. */
-  function resolveSelectClick(pos, target, altKey){
+  function resolveSelectClick(pos, target, altKey, pieceMoveOnly){
     const preferUnder = !!altKey;
     if(target && target.getAttribute){
-      if(!preferUnder){
+      if(!preferUnder && !pieceMoveOnly){
         const clPt = target.getAttribute('data-cutline-point');
         if(clPt!==null && target.hasAttribute('data-cutline-pt-index')){
           return {action:'cutline-point', shapeId:+clPt, li:+target.getAttribute('data-cutline-line'),
@@ -7246,7 +7269,7 @@
         if(body) return {action:'shape', shapeId:+body};
       }
     }
-    const clPick = pickCutlinePointAt(pos, cmToPxAbs(1.65));
+    const clPick = pieceMoveOnly ? null : pickCutlinePointAt(pos, cmToPxAbs(1.65));
     const vPick = pickVertexAtClick(pos, preferUnder);
     const ePick = pickEdgeAtClick(pos, preferUnder);
     const bodyPick = pickShapeBodyAt(pos, preferUnder);
@@ -7261,9 +7284,11 @@
       }
     }
     if(vPick && vPick.dist <= maxV){
-      const sh = shapeById(vPick.shapeId);
-      const block = sh && cutlinePointsNearVertex(sh, sh.points[vPick.index]);
-      if(block) return {action:'cutline-point', shapeId:vPick.shapeId, li:block.li, pi:block.pi};
+      if(!pieceMoveOnly){
+        const sh = shapeById(vPick.shapeId);
+        const block = sh && cutlinePointsNearVertex(sh, sh.points[vPick.index]);
+        if(block) return {action:'cutline-point', shapeId:vPick.shapeId, li:block.li, pi:block.pi};
+      }
       return {action:'point', shapeId:vPick.shapeId, index:vPick.index};
     }
     if(bodyPick) return {action:'shape', shapeId:bodyPick.shapeId};
@@ -8866,17 +8891,22 @@
         }
         // wide invisible hit-path underneath makes the line much easier to click than the thin visible stroke
         // (kept select/trace-tool-only so it doesn't block edge/point clicks needed by other tools like Seam or Notch)
-        if(state.tool==='select' || state.tool==='trace2' || state.tool==='align' || state.tool==='cutline' || state.tool==='move'){
+        const cutlinePickable = state.tool==='select' || state.tool==='trace2' || state.tool==='align' || state.tool==='cutline';
+        const cutlineHandlesVisible = cutlinePickable || state.tool==='grade' || state.tool==='move';
+        // Move tool: cut lines paint on the piece only — no separate line/point hits (whole-piece drag).
+        if(cutlinePickable){
           g.appendChild(svgEl('path',{d, fill:'none', stroke:'transparent', 'stroke-width':16,
             'data-shape-cutline':shape.id, 'data-cutline-index':ci, style:'cursor:pointer'}));
         }
         g.appendChild(svgEl('path',{d, fill:'none', stroke: isSelLine?ui.accent:'#ff5f5f', 'stroke-width': isSelLine?2:1.3, 'stroke-dasharray':'2,3', 'pointer-events':'none'}));
-        if(state.tool==='select' || state.tool==='grade' || state.tool==='cutline' || state.tool==='move'){
+        if(cutlineHandlesVisible){
           cl.points.forEach((p,pi)=>{
             const isGradePt = state.tool==='grade' && state.selectedShapeId===shape.id && state.selectedGradeCutline
               && state.selectedGradeCutline.li===ci && state.selectedGradeCutline.pi===pi;
-            g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:12,fill:'transparent',
-              'data-cutline-point':shape.id, 'data-cutline-line':ci, 'data-cutline-pt-index':pi, style: state.tool==='grade'?'cursor:pointer':'cursor:grab'}));
+            if(cutlinePickable || state.tool==='grade'){
+              g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:12,fill:'transparent',
+                'data-cutline-point':shape.id, 'data-cutline-line':ci, 'data-cutline-pt-index':pi, style: state.tool==='grade'?'cursor:pointer':'cursor:grab'}));
+            }
             g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:isGradePt?5:4,fill:isGradePt?'#ffd23f':'#ff5f5f',stroke:ui.handleFill,'stroke-width':1,
               'pointer-events':'none'}));
           });
@@ -8886,10 +8916,12 @@
             const c = cl.segControl[si]; // always a [h1,h2] array by this point (upgraded above)
             g.appendChild(svgEl('line',{x1:a.x,y1:a.y,x2:c[0].x,y2:c[0].y, stroke:'#ff9f9f','stroke-width':1.1, 'pointer-events':'none'}));
             g.appendChild(svgEl('line',{x1:b.x,y1:b.y,x2:c[1].x,y2:c[1].y, stroke:'#ff9f9f','stroke-width':1.1, 'pointer-events':'none'}));
-            c.forEach((h,sub)=>{
-              g.appendChild(svgEl('circle',{cx:h.x,cy:h.y,r:4,fill:ui.handleFill,stroke:'#ff5f5f','stroke-width':1.4,
-                'data-cutline-control':shape.id, 'data-cutline-line':ci, 'data-cutline-ctrl-index':si, 'data-cutline-ctrl-sub':sub, style:'cursor:grab'}));
-            });
+            if(cutlinePickable){
+              c.forEach((h,sub)=>{
+                g.appendChild(svgEl('circle',{cx:h.x,cy:h.y,r:4,fill:ui.handleFill,stroke:'#ff5f5f','stroke-width':1.4,
+                  'data-cutline-control':shape.id, 'data-cutline-line':ci, 'data-cutline-ctrl-index':si, 'data-cutline-ctrl-sub':sub, style:'cursor:grab'}));
+              });
+            }
           });
         }
       });
@@ -14697,8 +14729,29 @@
     });
     return best;
   }
-  /** Internal cut lines stay independent — boundary edits must not drag them (and vice versa). */
-  function moveGluedCutlinePoints(_shape, _oldPt, _newPt, _gluePx){ /* intentionally disabled */ }
+  /** Cut-line points coincident with a boundary vertex move with that vertex (piece-local glue). */
+  function moveGluedCutlinePoints(shape, oldPt, newPt, gluePx){
+    if(!shape || !shape.internalLines || !oldPt || !newPt) return;
+    const ddx = newPt.x - oldPt.x, ddy = newPt.y - oldPt.y;
+    if(!ddx && !ddy) return;
+    const glue = gluePx != null ? gluePx : CUTLINE_VERTEX_BLOCK_PX();
+    shape.internalLines.forEach(line=>{
+      if(!line.points) return;
+      line.points.forEach(p=>{
+        if(dist(p, oldPt) <= glue){ p.x += ddx; p.y += ddy; }
+      });
+      if(line.segControl){
+        line.segControl.forEach(c=>{
+          if(!c) return;
+          if(Array.isArray(c)){
+            c.forEach(h=>{ if(dist(h, oldPt) <= glue){ h.x += ddx; h.y += ddy; } });
+          } else if(dist(c, oldPt) <= glue){
+            c.x += ddx; c.y += ddy;
+          }
+        });
+      }
+    });
+  }
   function distPointToSegment(p, a, b){
     const dx=b.x-a.x, dy=b.y-a.y;
     const len2=dx*dx+dy*dy;
@@ -15798,14 +15851,14 @@
       state.drag = {type:'grain', shapeId:+grainShapeId, end, startMouse:pos, start:{...shape.grainline[end]}};
       return;
     }
-    const clPointShapeId = target.getAttribute('data-cutline-point');
+    const clPointShapeId = state.tool!=='move' && target.getAttribute('data-cutline-point');
     if(clPointShapeId){
       beginCutlinePointDrag(+clPointShapeId, +target.getAttribute('data-cutline-line'),
         +target.getAttribute('data-cutline-pt-index'), pos);
       render();
       return;
     }
-    const clCtrlShapeId = target.getAttribute('data-cutline-control');
+    const clCtrlShapeId = state.tool!=='move' && target.getAttribute('data-cutline-control');
     if(clCtrlShapeId){
       const shape = shapeById(+clCtrlShapeId);
       const li = +target.getAttribute('data-cutline-line'), si = +target.getAttribute('data-cutline-ctrl-index');
@@ -15815,7 +15868,7 @@
       return;
     }
     const clLineShapeId = target.getAttribute('data-shape-cutline');
-    if(clLineShapeId && (state.tool==='select' || state.tool==='cutline' || state.tool==='move')){
+    if(clLineShapeId && (state.tool==='select' || state.tool==='cutline')){
       if(beginCutlineLineDrag(+clLineShapeId, +target.getAttribute('data-cutline-index'), pos)){
         render();
         return;
@@ -15823,7 +15876,7 @@
     }
 
     if(state.tool==='move'){
-      const pick = resolveSelectClick(pos, target, e.altKey);
+      const pick = resolveSelectClick(pos, target, e.altKey, true);
       if(pick){
         const shape = shapeById(pick.shapeId);
         if(shape && shape.mirrorOf){ render(); return; }
@@ -15856,17 +15909,6 @@
           return;
         }
         if(pick.action==='shape'){
-          const sh = shapeById(pick.shapeId);
-          const clNear = sh ? pickNearestInternalCutline(sh, pos, cmToPx(2.8)) : null;
-          if(clNear && beginCutlineLineDrag(pick.shapeId, clNear.li, pos)){
-            render();
-            return;
-          }
-          if(sh && sh.internalLines && sh.internalLines.length){
-            applyShapeSelection(pick.shapeId);
-            render();
-            return;
-          }
           applyShapeSelection(pick.shapeId);
           state.selectedPointIndex = null;
           state.selectedEdge = null;
@@ -15910,18 +15952,6 @@
           render();
           return;
         } else if(pick.action==='shape'){
-          const sh = shapeById(pick.shapeId);
-          const clNear = sh ? pickNearestInternalCutline(sh, pos, cmToPx(2.8)) : null;
-          if(clNear && beginCutlineLineDrag(pick.shapeId, clNear.li, pos)){
-            render();
-            return;
-          }
-          if(sh && sh.internalLines && sh.internalLines.length){
-            applyShapeSelection(pick.shapeId);
-            rightPanelTab = 'properties';
-            render();
-            return;
-          }
           applyShapeSelection(pick.shapeId);
           state.selectedPointIndex = null;
           state.selectedEdge = null;
