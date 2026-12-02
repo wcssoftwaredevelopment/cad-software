@@ -1,0 +1,13 @@
+const fs = require('fs');
+const path = require('path');
+const draft = path.join(__dirname, '../src/WinCadSolution.App/wwwroot/js/draft-app.js');
+const block = fs.readFileSync(path.join(__dirname, 'mergeCombineStuckAsMerged-replacement.js'), 'utf8');
+let s = fs.readFileSync(draft, 'utf8');
+const i0 = s.indexOf('  function mergeCombineStuckAsMerged(ctx){');
+if (i0 < 0) throw new Error('mergeCombineStuckAsMerged not found');
+const start = s.lastIndexOf('  /**', i0);
+const i1 = s.indexOf('  function runDoMergeCombine()', i0);
+if (i1 < 0) throw new Error('runDoMergeCombine not found');
+const from = start >= 0 && i0 - start < 500 ? start : i0;
+fs.writeFileSync(draft, s.slice(0, from) + block.trimEnd() + '\n\n' + s.slice(i1));
+console.log('OK mergeCombineStuckAsMerged replaced');

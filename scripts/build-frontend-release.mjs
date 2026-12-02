@@ -14,6 +14,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
 const SRC_WWW = join(ROOT, "src", "WinCadSolution.App", "wwwroot");
 const DRAFT_JS = join(SRC_WWW, "js", "draft-app.js");
+const CLIPPER_JS = join(SRC_WWW, "js", "clipper.js");
 
 const args = process.argv.slice(2);
 const outIdx = args.indexOf("--out");
@@ -55,6 +56,11 @@ function patchIndexHtml(html) {
   let h = html;
   h = h.replace(/js\/draft-app\.js(\?[^"']*)?/g, "js/wcs-app.js");
   h = h.replace(/css\/app\.css(\?[^"']*)?/g, "css/app.css");
+  // Clipper is bundled inside wcs-app.js for Release (offset/merge must not depend on a second script load).
+  h = h.replace(
+    /<script src="js\/clipper\.js"><\/script>\s*/i,
+    ""
+  );
   return h;
 }
 
@@ -76,6 +82,8 @@ async function buildCadBundle(sourceCode) {
     identifierNamesGenerator: "hexadecimal",
     numbersToExpressions: false,
     renameGlobals: false,
+    reservedNames: ["^ClipperLib$"],
+    reservedStrings: ["ClipperLib", "ClipperOffset", "PolyType", "JoinType", "EndType", "ClipType"],
     selfDefending: false,
     simplify: true,
     splitStrings: false,
@@ -102,13 +110,21 @@ async function main() {
 
   copyWwwRecursive(SRC_WWW, OUT_DIR);
 
+  if (!existsSync(CLIPPER_JS)) {
+    console.error("Missing Clipper library:", CLIPPER_JS);
+    process.exit(1);
+  }
+  const clipperSource = readFileSync(CLIPPER_JS, "utf8");
   const draftSource = readFileSync(DRAFT_JS, "utf8");
-  console.log("Minifying + obfuscating CAD bundle…", SKIP_OBF ? "(obfuscation skipped)" : "");
-  const bundle = await buildCadBundle(draftSource);
+  const combinedSource = `${clipperSource}\n;\n${draftSource}`;
+  console.log("Minifying + obfuscating CAD bundle (includes clipper.js)…", SKIP_OBF ? "(obfuscation skipped)" : "");
+  const bundle = await buildCadBundle(combinedSource);
   const outJs = join(OUT_DIR, "js", "wcs-app.js");
   mkdirSync(dirname(outJs), { recursive: true });
   writeFileSync(outJs, bundle, "utf8");
   console.log("Wrote", relative(ROOT, outJs), `(${Math.round(bundle.length / 1024)} KiB)`);
+  const looseClipper = join(OUT_DIR, "js", "clipper.js");
+  if (existsSync(looseClipper)) rmSync(looseClipper, { force: true });
 
   const cssPath = join(OUT_DIR, "css", "app.css");
   if (existsSync(cssPath)) {
@@ -140,6 +156,34 @@ async function main() {
     writeFileSync(emailPath, minHtml, "utf8");
   }
 
+  const required = [
+    "index.html",
+    "email-confirmed.html",
+    "css/app.css",
+    "js/wcs-app.js",
+    "lib/jspdf.umd.min.js",
+    "supabase-config.js",
+  ];
+  for (const rel of required) {
+    if (!existsSync(join(OUT_DIR, rel))) {
+      console.error("Missing required release asset:", rel);
+      process.exit(1);
+    }
+  }
+
+  const indexHtml = readFileSync(join(OUT_DIR, "index.html"), "utf8");
+  const localRefs = [];
+  for (const m of indexHtml.matchAll(/\b(?:src|href)=["'](?!https?:|\/\/)([^"']+)["']/gi)) {
+    localRefs.push(m[1].split("?")[0].replace(/^\//, ""));
+  }
+  const missingRefs = localRefs.filter((rel) => !existsSync(join(OUT_DIR, rel)));
+  if (missingRefs.length) {
+    console.error("index.html references missing files:", [...new Set(missingRefs)].join(", "));
+    process.exit(1);
+  }
+
+  const imageCount = readdirSync(join(OUT_DIR, "images")).filter((n) => n.endsWith(".svg")).length;
+  console.log(`Verified ${required.length} core assets, ${imageCount} tool icons, ${localRefs.length} index references.`);
   console.log("Production wwwroot:", OUT_DIR);
 }
 

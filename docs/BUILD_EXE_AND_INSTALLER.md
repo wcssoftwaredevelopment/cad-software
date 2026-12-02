@@ -72,6 +72,7 @@ Inno Setup → WcsCadSetup-1.0.0-win-x64.exe
 ### MSBuild (Release)
 
 - Target **`BuildFrontendRelease`** in `WinCadSolution.App.csproj` runs before compile (Release only).
+- Target **`EmbedReleaseWwwRoot`** runs **after** frontend staging and embeds the full `wwwroot-release` tree (including `js/clipper.js` for merge/offset). Do not rely on evaluation-time globs alone.
 - **Debug:** loose `wwwroot\` next to the exe with readable `draft-app.js` (e.g. `dotnet run`).
 - **Release:** embed production files; at runtime WebView2 loads from `%LocalAppData%\WinCadSolution\ui-cache` (extracted from the DLL).
 

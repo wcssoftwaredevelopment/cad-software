@@ -29,12 +29,10 @@
   <ItemGroup Condition="'$(Configuration)' == 'Debug'">
   </ItemGroup>
 
-  <ItemGroup>
-    <_WwwFileDev Include="wwwroot\**\*" Condition="'$(Configuration)' == 'Debug'" />
-    <_WwwFileRelease Include="$(WwwEmbedRoot)\**\*" Condition="'$(Configuration)' == 'Release'" />
-    <_WwwFile Include="@(_WwwFileDev)" />
-    <_WwwFile Include="@(_WwwFileRelease)" />
-    <EmbeddedResource Include="@(_WwwFile)">
+  <!-- Debug: embed + copy loose wwwroot. Release: embed only after BuildFrontendRelease (see EmbedReleaseWwwRoot). -->
+  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+    <_WwwFileDev Include="wwwroot\**\*" />
+    <EmbeddedResource Include="@(_WwwFileDev)">
       <LogicalName>wwwroot/$([System.String]::Copy('%(RecursiveDir)').Replace('\','/'))%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
     <Content Include="@(_WwwFileDev)">
@@ -62,6 +60,23 @@
            Text="Frontend release build did not produce $(_WwwEmbedRootFull)\index.html" />
     <Error Condition="Exists('$(_WwwEmbedRootFull)\js\draft-app.js')"
            Text="Release wwwroot must not contain readable draft-app.js" />
+  </Target>
+
+  <!-- Embed production wwwroot after npm staging (evaluation-time globs miss files created in BuildFrontendRelease). -->
+  <Target Name="EmbedReleaseWwwRoot" AfterTargets="BuildFrontendRelease" BeforeTargets="CoreCompile"
+          Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <_WwwEmbedRootFull>$([System.IO.Path]::GetFullPath('$(WwwEmbedRoot)'))</_WwwEmbedRootFull>
+    </PropertyGroup>
+    <ItemGroup>
+      <_WwwRel Include="$(WwwEmbedRoot)\**\*"
+                Exclude="$(WwwEmbedRoot)\js\draft-app.js;$(WwwEmbedRoot)\**\.tool-icons.stamp;$(WwwEmbedRoot)\README.md" />
+      <EmbeddedResource Include="@(_WwwRel)">
+        <LogicalName>wwwroot/$([System.String]::Copy('%(RecursiveDir)').Replace('\','/'))%(Filename)%(Extension)</LogicalName>
+      </EmbeddedResource>
+    </ItemGroup>
+    <Error Condition="!Exists('$(_WwwEmbedRootFull)\js\wcs-app.js')"
+           Text="Release wwwroot missing js\wcs-app.js (must include bundled clipper + CAD app)." />
   </Target>
 
   <Target Name="SyncUiIcons" BeforeTargets="BeforeBuild">

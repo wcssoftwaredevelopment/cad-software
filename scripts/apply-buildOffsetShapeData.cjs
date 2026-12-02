@@ -1,0 +1,13 @@
+const fs = require('fs');
+const path = require('path');
+const draft = path.join(__dirname, '../src/WinCadSolution.App/wwwroot/js/draft-app.js');
+const block = fs.readFileSync(path.join(__dirname, 'buildOffsetShapeData-replacement.js'), 'utf8');
+let s = fs.readFileSync(draft, 'utf8');
+const i0 = s.indexOf('  function buildOffsetShapeData(shape, edgeAmounts){');
+if (i0 < 0) throw new Error('buildOffsetShapeData not found');
+const start = s.lastIndexOf('  /**', i0);
+const i1 = s.indexOf('  function buildOffsetPreviewPath', i0);
+if (i1 < 0) throw new Error('buildOffsetPreviewPath not found');
+const from = start >= 0 && i0 - start < 1200 ? start : i0;
+fs.writeFileSync(draft, s.slice(0, from) + block.trimEnd() + '\n\n' + s.slice(i1));
+console.log('OK');

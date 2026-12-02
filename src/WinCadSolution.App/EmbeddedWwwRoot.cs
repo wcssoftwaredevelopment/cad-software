@@ -79,23 +79,38 @@ internal static class EmbeddedWwwRoot
         return File.Exists(wcsApp) || File.Exists(draftApp);
     }
 
+    private static bool IsUiCacheComplete(string cacheRoot)
+    {
+        if (!File.Exists(Path.Combine(cacheRoot, "index.html"))) return false;
+        if (!File.Exists(Path.Combine(cacheRoot, "js", "wcs-app.js"))) return false;
+        var index = File.ReadAllText(Path.Combine(cacheRoot, "index.html"));
+        if (index.Contains("js/clipper.js", StringComparison.OrdinalIgnoreCase)
+            && !File.Exists(Path.Combine(cacheRoot, "js", "clipper.js")))
+            return false;
+        return true;
+    }
+
     private static string EnsureExtractedCache()
     {
         var asm = Assembly.GetExecutingAssembly();
         var exePath = Environment.ProcessPath;
-        var exeStamp = !string.IsNullOrEmpty(exePath) && File.Exists(exePath)
-            ? File.GetLastWriteTimeUtc(exePath).Ticks.ToString()
-            : "0";
+        var asmPath = asm.Location;
+        var exeTicks = !string.IsNullOrEmpty(exePath) && File.Exists(exePath)
+            ? File.GetLastWriteTimeUtc(exePath).Ticks
+            : 0L;
+        var asmTicks = !string.IsNullOrEmpty(asmPath) && File.Exists(asmPath)
+            ? File.GetLastWriteTimeUtc(asmPath).Ticks
+            : 0L;
+        var buildStamp = $"{exeTicks}:{asmTicks}:{PathToResource.Count}";
         var cacheRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "WinCadSolution",
             "ui-cache");
         var stampFile = Path.Combine(cacheRoot, ".ui-build-stamp");
-        var indexFile = Path.Combine(cacheRoot, "index.html");
-        if (File.Exists(stampFile) && File.Exists(indexFile))
+        if (File.Exists(stampFile) && IsUiCacheComplete(cacheRoot))
         {
             var stamp = File.ReadAllText(stampFile).Trim();
-            if (stamp == exeStamp) return cacheRoot;
+            if (stamp == buildStamp) return cacheRoot;
         }
 
         Directory.CreateDirectory(cacheRoot);
@@ -108,7 +123,7 @@ internal static class EmbeddedWwwRoot
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             File.WriteAllBytes(outPath, bytes);
         }
-        File.WriteAllText(stampFile, exeStamp);
+        File.WriteAllText(stampFile, buildStamp);
         return cacheRoot;
     }
 

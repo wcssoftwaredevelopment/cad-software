@@ -273,7 +273,7 @@
     shapeMenuOpen: false,
     markerMenuPinnedTool: 'marker',
     markerMenuOpen: false,
-    exportMenuPinnedAct: 'print',
+    exportMenuPinnedAct: 'exportPdf',
     exportMenuOpen: false,
     unit: 'cm',
     shapes: [],
@@ -290,6 +290,9 @@
     trace2IxList: [],
     nextId: 1,
     rectForm: { length: 30, width: 20 },
+    circleForm: { radius: 15 },
+    ellipseForm: { rx: 15, ry: 10 },
+    polygonForm: { sides: 3, radius: 15 },
     insertForm: { distance: 5, angle: 0, mode: 'line', dirRef: 'next' },
     applyForm: { useX:true, useY:true, x:0, y:0 },
     gradeSizes: [
@@ -305,13 +308,15 @@
     gradeClipboard: null, // {si: {dx, dy}} — copied step values keyed by size index
     measurePoints: [],
     measurePopupPos: null, // {x,y} px within #canvas-viewport — user-draggable result box
+    markerPopupPos: null,
+    markerPopupHidden: false,
     measureEnabled: true, // point-to-point measure alongside Grade tool
     measurePickArmed: false, // next canvas clicks add measure points (Grade tool)
     mirrorTargetId: null,
     mirrorAxis: [],
     mirrorAxisLine: null, // {A:{x,y}, B:{x,y}} px — drawn mirror axis (alternative to two vertex picks)
     mirrorAxisEditing: true, // false after Finish — axis stays visible until Edit axis
-    merge: {aShapeId:null, aIdx:[], bShapeId:null, bIdx:[], joined:false, movingBId:null, bUndoSnapshot:null},
+    merge: {aShapeId:null, aIdx:[], bShapeId:null, bIdx:[], joined:false, movingBId:null, bUndoSnapshot:null, combineTouch:[], unmergePick:null},
     foldSelection: {shapeId:null, indices:[]},
     notchForm: {dist:2, depth:0.6, width:0.25, type:'v'},
     editingNotch: null, // {shapeId, index} — set when a placed notch is clicked, to edit it in place
@@ -319,10 +324,13 @@
     hpglLayers: {cut:1, seam:2, notch:1, grain:1, text:1, internal:0, button:1}, // which HPGL pen number each element type is written on; pen 0 means "off / not exported"
     blendSelection: {shapeId:null, indices:[]},
     seamRange: {shapeId:null, indices:[]}, // two-point seam allowance range selection
+    seamMiterLimit: 15, // max miter spike length = this × seam width (Clipper-style); bevel only beyond this
+    seamAcuteMiterDeg: 28, // below this boundary turn (°), clamp miters instead of full spike
+    seamAcuteMaxSpike: 1.75, // max miter apex distance from corner = this × seam (acute joins only)
     slash: {shapeId:null, indices:[], amount:3},
     foldCrop: {shapeId:null, indices:[], side:null},
     split: {shapeId:null, startIdx:null, endIdx:null, midPoints:[], curveFlags:[], curveMode:false},
-    offsetSel: {shapeId:null, edgeAmounts:{}, rangeIndices:[]}, // per-edge offset amounts (px), plus a 2-point range selector like the Seam tool
+    offsetSel: {shapeId:null, edgeAmounts:{}, rangeIndices:[], uniformCm:1.5}, // per-edge offset amounts (px), plus a 2-point range selector like the Seam tool
     transformSel: {shapeId:null, pivotIdx:null, angle:0, scale:100},
     alignSel: {shapeId:null, edgeIndex:null, cutlineIndex:null, targetDeg:0},
     distributeSel: {shapeId:null, indices:[], pointCount:5},
@@ -334,6 +342,7 @@
     buttonSel: {shapeId:null, selectedIdx:null, refEdgeIdx:null, travelVal:2},
     cutline: {shapeId:null, points:[], segCurve:[], curveMode:false},
     multiSelect: [],
+    selectMultiVertices: [], // vertex indices on selectedShapeId — box-select with Select/Move
     inspector: {maintainAspect:true, anchor:'mc'},
     snapEnabled: true,
     yieldResult: null,
@@ -457,6 +466,7 @@
       });
     });
     (shape.buttonPoints||[]).forEach(bp=>{ bp.x += dx; bp.y += dy; });
+    translateFullPatternSourceSnapshot(shape, dx, dy);
   }
   function scaleShapeToBBox(shape, targetBb, anchor, maintainAspect){
     const bb = getBBox(shape.points);
@@ -490,6 +500,7 @@
       });
     });
     (shape.buttonPoints||[]).forEach(bp=>{ const m = mapPt(bp); bp.x = m.x; bp.y = m.y; });
+    if(shape.fullPatternSource) remapFullPatternSourceAfterTransform(shape, mapPt);
   }
   function segCount(shape){ return shape.closed ? shape.points.length : shape.points.length-1; }
   // The two possible interior point sets on either side of a fold line through i1/i2 (the axis
@@ -669,6 +680,46 @@
     }
     return shape.pointGradeExcluded;
   }
+  /** Immutable sample (base) coords per corner — excluded grading always uses this, not baked points. */
+  function ensurePointGradeSamples(shape){
+    if(!shape) return [];
+    if(!shape.pointGradeSamples || shape.pointGradeSamples.length !== shape.points.length){
+      const prev = shape.pointGradeSamples || [];
+      shape.pointGradeSamples = shape.points.map((p,i)=>{
+        const s = prev[i];
+        return (s && typeof s.x==='number') ? {x:s.x, y:s.y} : {x:p.x, y:p.y};
+      });
+    }
+    return shape.pointGradeSamples;
+  }
+  function cornerSamplePosition(shape, pi){
+    const s = ensurePointGradeSamples(shape)[pi];
+    if(s) return {x:s.x, y:s.y};
+    const p = shape.points[pi];
+    return p ? {x:p.x, y:p.y} : {x:0, y:0};
+  }
+  function cornerBasePointForDelta(shape, pi){
+    return isCornerGradeExcluded(shape, pi) ? cornerSamplePosition(shape, pi) : shape.points[pi];
+  }
+  function cloneSegCtrl(ctrl){
+    if(!ctrl) return null;
+    if(Array.isArray(ctrl)) return [{...ctrl[0]},{...ctrl[1]}];
+    return {...ctrl};
+  }
+  /** Original undivided edge controls stored on a point inserted into a curve (for exclude→span). */
+  function ensurePointGradeBridge(shape){
+    if(!shape) return [];
+    if(!shape.pointGradeBridge || shape.pointGradeBridge.length !== shape.points.length){
+      const prev = shape.pointGradeBridge || [];
+      shape.pointGradeBridge = shape.points.map((_,i)=> prev[i] || null);
+    }
+    return shape.pointGradeBridge;
+  }
+  /** Dropped after insert — nesting span always follows live segControl / points. */
+  function invalidatePointGradeBridge(shape){
+    if(!shape) return;
+    shape.pointGradeBridge = shape.points.map(()=>null);
+  }
   function isCornerGradeExcluded(shape, pIdx){
     const ex = ensureGradePointExcluded(shape);
     return !!ex[pIdx];
@@ -702,16 +753,178 @@
       (opts.buttonIdx!=null ? ' data-grade-exclude-button="'+opts.buttonIdx+'"' : '')+
       '>'+
       '<span><b>Exclude from grading</b> — keep this point at the base/sample position on every size (other points still grade).</span></label>'+
-      (excluded ? '<div class="empty-hint" style="margin-top:6px;color:#8fa8ff">Fixed anchor: size previews <b>skip</b> this point — dashed lines run straight between the next corners on each side (as if this point were not on the outline).</div>' : '')+
+      (excluded ? '<div class="empty-hint" style="margin-top:6px;color:#8fa8ff">Excluded from grading steps: this point has no size steps of its own; dashed outlines still follow the same curve segments as the piece, and move with neighbouring corners.</div>' : '')+
       '</div>';
   }
-  function gradedPoints(shape, sizeIndex){
+  function pointHasActiveGradeSteps(shape, pi){
+    const pg = ensurePointGradeArray(shape.pointGrades[pi]);
+    for(let si=0; si<pg.length; si++){
+      if(si===state.baseSizeIndex) continue;
+      const g = pg[si];
+      if(Math.abs(g.dx)>1e-6 || Math.abs(g.dy)>1e-6) return true;
+    }
+    return false;
+  }
+  /** Clear interpolated grade steps on curve-split points so only true graded corners drive the span. */
+  function clearGradeStepsAlongBoundaryFromExcluded(shape, anchorIdx){
+    if(!shape || anchorIdx==null) return;
+    const n = shape.points.length;
     const excl = ensureGradePointExcluded(shape);
-    return shape.points.map((p,pi)=>{
-      if(excl[pi]) return {x:p.x, y:p.y};
-      const g = cumulativeGrade(shape.pointGrades[pi], sizeIndex, state.baseSizeIndex);
-      return {x: p.x+g.dx, y: p.y+g.dy};
+    function march(step){
+      let k = anchorIdx, guard = 0;
+      while(guard < n){
+        if(shape.closed) k = (k + step + n) % n;
+        else k += step;
+        if(!shape.closed && (k < 0 || k >= n)) return;
+        if(k === anchorIdx) return;
+        if(excl[k]) return;
+        if(pointHasActiveGradeSteps(shape, k)) return;
+        shape.pointGrades[k] = shape.pointGrades[k].map(()=>({dx:0,dy:0}));
+        guard++;
+      }
+    }
+    march(1);
+    march(-1);
+  }
+  function gradeShiftAtSpanT(dA, dB, t){
+    return {x: (1-t)*dA.x + t*dB.x, y: (1-t)*dB.y + t*dB.y};
+  }
+  function walkInteriorVertexIndices(shape, fromIdx, toIdx){
+    const out = [];
+    const n = shape.points.length;
+    let k = fromIdx, guard = 0;
+    while(k !== toIdx && guard <= n){
+      if(shape.closed) k = (k+1)%n; else k++;
+      if(!shape.closed && k >= n) break;
+      if(k === toIdx) break;
+      out.push(k);
+      guard++;
+    }
+    return out;
+  }
+  function useGradeSpanBetween(shape, fromIdx, toIdx){
+    const inter = walkInteriorVertexIndices(shape, fromIdx, toIdx);
+    if(!inter.length) return false;
+    const excl = ensureGradePointExcluded(shape);
+    // Collapse only when every interior vertex on this boundary segment is excluded — never skip graded corners.
+    return inter.every(i=>excl[i]);
+  }
+  function vertexOnBoundaryWalk(shape, fromIdx, vtxIdx, toIdx){
+    if(vtxIdx === fromIdx || vtxIdx === toIdx) return true;
+    return walkInteriorVertexIndices(shape, fromIdx, toIdx).includes(vtxIdx);
+  }
+  /** Furthest visible corner along the boundary that still crosses an excluded (invisible) point from i. */
+  function furthestVisOnSameExcludedSpan(shape, vis, startK){
+    const i = vis[startK];
+    const m = vis.length;
+    if(!shape.closed){
+      let best = Math.min(startK+1, m-1);
+      for(let t=startK+2; t<m; t++){
+        if(useGradeSpanBetween(shape, i, vis[t])) best = t; else break;
+      }
+      return best;
+    }
+    let bestK = (startK+1)%m;
+    for(let o=2; o<m; o++){
+      const candK = (startK+o)%m;
+      if(candK === startK) break;
+      if(!useGradeSpanBetween(shape, i, vis[candK])) break;
+      bestK = candK;
+    }
+    return bestK;
+  }
+  function clearGradeStepsIfOnInvisibleSpan(shape, vtxIdx){
+    const vis = gradedOutlineVertexIndices(shape);
+    ensureGradePointExcluded(shape);
+    for(let a=0;a<vis.length;a++){
+      const i = vis[a];
+      const endK = furthestVisOnSameExcludedSpan(shape, vis, a);
+      const j = vis[endK];
+      if(!useGradeSpanBetween(shape, i, j)) continue;
+      if(!vertexOnBoundaryWalk(shape, i, vtxIdx, j)) continue;
+      if(vtxIdx === i || vtxIdx === j) return;
+      shape.pointGrades[vtxIdx] = ensurePointGradeArray(shape.pointGrades[vtxIdx]).map(()=>({dx:0,dy:0}));
+      shape.pointGradeExcluded[vtxIdx] = false;
+      return;
+    }
+  }
+  function vertexArcRatioOnWalk(shape, fromIdx, vtxIdx, toIdx){
+    let total = 0, toVtx = 0, found = false;
+    foreachBoundaryEdgeOnWalk(shape, fromIdx, toIdx, (edgeIdx)=>{
+      const el = edgeArcLengthPx(shape, edgeIdx);
+      const endIdx = shape.closed ? (edgeIdx+1)%shape.points.length : edgeIdx+1;
+      if(endIdx === vtxIdx){ toVtx = total + el; found = true; }
+      else if(vtxIdx === edgeIdx){ toVtx = total; found = true; }
+      total += el;
     });
+    if(!found || total < 1e-6) return 0;
+    return Math.max(0, Math.min(1, toVtx / total));
+  }
+  function sampleBoundaryWalkPoints(shape, fromIdx, toIdx, stepsPerCurve){
+    const samples = [];
+    let totalLen = 0;
+    const edgeLens = [];
+    foreachBoundaryEdgeOnWalk(shape, fromIdx, toIdx, (edgeIdx)=>{
+      const len = edgeArcLengthPx(shape, edgeIdx);
+      edgeLens.push({edgeIdx, len});
+      totalLen += len;
+    });
+    let acc = 0;
+    edgeLens.forEach(({edgeIdx, len})=>{
+      const [ba, bb] = edgeEndpoints(shape, edgeIdx);
+      const n = shape.segCurve[edgeIdx] ? stepsPerCurve : 1;
+      for(let k=1;k<=n;k++){
+        const lt = k/n;
+        let Q;
+        if(shape.segCurve[edgeIdx]){
+          const ctrl = shape.segControl[edgeIdx]||defaultControl(ba, bb);
+          Q = bezierPoint(ba, bb, ctrl, lt);
+        } else {
+          Q = {x: ba.x+(bb.x-ba.x)*lt, y: ba.y+(bb.y-ba.y)*lt};
+        }
+        const arcHere = acc + len*lt;
+        const t = totalLen > 0 ? arcHere/totalLen : 0;
+        samples.push({Q, t});
+      }
+      acc += len;
+    });
+    return samples;
+  }
+  /** Passive knots between graded corners — slide along the real boundary arc (not a single span cubic). */
+  function applyInvisibleExcludedGradeSpans(shape, pts){
+    const vis = gradedOutlineVertexIndices(shape);
+    const excl = ensureGradePointExcluded(shape);
+    const m = vis.length;
+    const loop = shape.closed ? m : m-1;
+    for(let k=0;k<loop;k++){
+      const i = vis[k], j = vis[(k+1)%m];
+      if(!useGradeSpanBetween(shape, i, j)) continue;
+      const dA = {x: pts[i].x-shape.points[i].x, y: pts[i].y-shape.points[i].y};
+      const dB = {x: pts[j].x-shape.points[j].x, y: pts[j].y-shape.points[j].y};
+      walkInteriorVertexIndices(shape, i, j).forEach(vidx=>{
+        if(pointHasActiveGradeSteps(shape, vidx) && !excl[vidx]) return;
+        const t = vertexArcRatioOnWalk(shape, i, vidx, j);
+        const shift = gradeShiftAtSpanT(dA, dB, t);
+        const base = excl[vidx] ? cornerSamplePosition(shape, vidx) : shape.points[vidx];
+        pts[vidx] = {x: base.x+shift.x, y: base.y+shift.y};
+      });
+    }
+  }
+  function gradedOutlinePoints(shape, sizeIndex){
+    const pts = gradedPoints(shape, sizeIndex);
+    if(shapeHasExcludedGradeCorners(shape)) applyInvisibleExcludedGradeSpans(shape, pts);
+    return pts;
+  }
+  /** Final canvas position for one corner at a grade size — excluded corners always use sample/base coords. */
+  function cornerGradePosition(shape, pi, sizeIndex){
+    const p = shape.points[pi];
+    if(!p) return {x:0, y:0};
+    if(isCornerGradeExcluded(shape, pi)) return cornerSamplePosition(shape, pi);
+    const g = cumulativeGrade(ensurePointGradeArray(shape.pointGrades[pi]), sizeIndex, state.baseSizeIndex);
+    return {x:p.x+g.dx, y:p.y+g.dy};
+  }
+  function gradedPoints(shape, sizeIndex){
+    return shape.points.map((_,pi)=> cornerGradePosition(shape, pi, sizeIndex));
   }
   /** Vertex indices used in grade preview — excluded interior points are omitted (ends kept on open lines). */
   function gradedOutlineVertexIndices(shape){
@@ -740,58 +953,179 @@
     const n = pts.length;
     const j = (edgeIdx+1)%n;
     const b = pts[j];
+    const ba = cornerBasePointForDelta(shape, edgeIdx);
+    const bb = cornerBasePointForDelta(shape, j);
     if(shape.segCurve[edgeIdx]){
       const ctrl = shape.segControl[edgeIdx];
       if(Array.isArray(ctrl)){
-        const da = {x:pts[edgeIdx].x-shape.points[edgeIdx].x, y:pts[edgeIdx].y-shape.points[edgeIdx].y};
-        const db = {x:b.x-shape.points[j].x, y:b.y-shape.points[j].y};
+        const da = {x:pts[edgeIdx].x-ba.x, y:pts[edgeIdx].y-ba.y};
+        const db = {x:b.x-bb.x, y:b.y-bb.y};
         const c1={x:ctrl[0].x+da.x, y:ctrl[0].y+da.y};
         const c2={x:ctrl[1].x+db.x, y:ctrl[1].y+db.y};
         d += 'C '+c1.x+' '+c1.y+' '+c2.x+' '+c2.y+' '+b.x+' '+b.y+' ';
       } else {
         const c = ctrl || defaultControl(shape.points[edgeIdx], shape.points[j]);
-        const da = {x:pts[edgeIdx].x-shape.points[edgeIdx].x, y:pts[edgeIdx].y-shape.points[edgeIdx].y};
-        d += 'Q '+(c.x+da.x)+' '+(c.y+da.y)+' '+b.x+' '+b.y+' ';
+        const da = {x:pts[edgeIdx].x-ba.x, y:pts[edgeIdx].y-ba.y};
+        const db = {x:b.x-bb.x, y:b.y-bb.y};
+        d += 'Q '+(c.x+0.5*(da.x+db.x))+' '+(c.y+0.5*(da.y+db.y))+' '+b.x+' '+b.y+' ';
       }
     } else {
       d += 'L '+b.x+' '+b.y+' ';
     }
     return d;
   }
-  /** Grade preview path: skip excluded points — connect the next active corners across them. */
-  function buildGradedOutlinePathD(shape, pts, closed){
-    const vis = gradedOutlineVertexIndices(shape);
-    if(vis.length < 2) return '';
-    let d = 'M '+pts[vis[0]].x+' '+pts[vis[0]].y+' ';
-    const m = vis.length;
-    const loopCount = closed ? m : m-1;
-    for(let k=0;k<loopCount;k++){
-      const i = vis[k];
-      const j = vis[(k+1)%m];
-      const edgeIdx = boundaryEdgeIndexBetween(shape, i, j);
-      if(edgeIdx >= 0 && shape.segCurve[edgeIdx]){
-        d = appendGradedBoundaryEdge(d, shape, pts, edgeIdx);
-      } else {
-        d += 'L '+pts[j].x+' '+pts[j].y+' ';
-      }
+  /** Walk boundary edges from vtx fromIdx toward toIdx (increasing index; wrap if closed). */
+  function foreachBoundaryEdgeOnWalk(shape, fromIdx, toIdx, fn){
+    const n = shape.points.length;
+    if(fromIdx === toIdx) return;
+    if(!shape.closed){
+      if(fromIdx >= toIdx) return;
+      for(let k=fromIdx; k<toIdx; k++) fn(k);
+      return;
     }
-    if(closed && m > 2) d += 'Z';
+    let k = fromIdx, steps = 0;
+    while(k !== toIdx && steps <= n){
+      fn(k);
+      k = (k+1)%n;
+      steps++;
+    }
+  }
+  function appendGradedBoundaryWalk(d, shape, pts, fromIdx, toIdx){
+    foreachBoundaryEdgeOnWalk(shape, fromIdx, toIdx, (edgeIdx)=>{
+      d = appendGradedBoundaryEdge(d, shape, pts, edgeIdx);
+    });
+    return d;
+  }
+  function boundaryWalkEdgeList(shape, fromIdx, toIdx){
+    const edges = [];
+    foreachBoundaryEdgeOnWalk(shape, fromIdx, toIdx, (ei)=> edges.push(ei));
+    return edges;
+  }
+  /** Recover original cubic A,C1,C2,B from a de Casteljau split into two cubics (approx t by arc length). */
+  function recoverCubicFromSplitPair(shape, e0, e1, fromIdx, toIdx){
+    const A = shape.points[fromIdx], B = shape.points[toIdx];
+    const c0 = shape.segControl[e0], c1 = shape.segControl[e1];
+    if(!Array.isArray(c0) || !Array.isArray(c1)) return null;
+    const len0 = edgeArcLengthPx(shape, e0), len1 = edgeArcLengthPx(shape, e1);
+    const t = len0 / ((len0+len1) || 1);
+    if(t < 1e-4 || t > 1-1e-4) return null;
+    const L1 = c0[0], R2 = c1[1];
+    return {
+      A, B,
+      c1: {x: A.x+(L1.x-A.x)/t, y: A.y+(L1.y-A.y)/t},
+      c2: {x: (R2.x-t*B.x)/(1-t), y: (R2.y-t*B.y)/(1-t)},
+      curved: true
+    };
+  }
+  /**
+   * Corner→corner cubic skipping excluded midpoints — from current outline (live segControl / points).
+   */
+  function baseCubicControlsForInvisibleSpan(shape, fromIdx, toIdx){
+    const edges = boundaryWalkEdgeList(shape, fromIdx, toIdx);
+    if(!edges.length) return null;
+    const A = shape.points[fromIdx], B = shape.points[toIdx];
+    if(edges.length===2 && shape.segCurve[edges[0]] && shape.segCurve[edges[1]]){
+      const recovered = recoverCubicFromSplitPair(shape, edges[0], edges[1], fromIdx, toIdx);
+      if(recovered) return recovered;
+    }
+    const first = edges[0], last = edges[edges.length-1];
+    function handleOnEdge(edgeIdx, atStart){
+      const [ba, bb] = edgeEndpoints(shape, edgeIdx);
+      const ctrl = shape.segControl[edgeIdx];
+      if(shape.segCurve[edgeIdx] && Array.isArray(ctrl)) return atStart ? {...ctrl[0]} : {...ctrl[1]};
+      if(shape.segCurve[edgeIdx] && ctrl){
+        const q = ctrl;
+        if(atStart) return {x: ba.x+2/3*(q.x-ba.x), y: ba.y+2/3*(q.y-ba.y)};
+        return {x: bb.x+2/3*(q.x-bb.x), y: bb.y+2/3*(q.y-bb.y)};
+      }
+      const sc = straightCubicControls(ba, bb);
+      return atStart ? sc[0] : sc[1];
+    }
+    const c1 = handleOnEdge(first, true);
+    const c2 = handleOnEdge(last, false);
+    const curved = edges.some(ei=>shape.segCurve[ei]) || edges.length > 1;
+    return {A, B, c1, c2, curved};
+  }
+  function gradedCubicForInvisibleSpan(shape, pts, fromIdx, toIdx){
+    const base = baseCubicControlsForInvisibleSpan(shape, fromIdx, toIdx);
+    if(!base) return null;
+    const dA = {x: pts[fromIdx].x-base.A.x, y: pts[fromIdx].y-base.A.y};
+    const dB = {x: pts[toIdx].x-base.B.x, y: pts[toIdx].y-base.B.y};
+    return {
+      a: pts[fromIdx],
+      b: pts[toIdx],
+      c1: {x: base.c1.x+dA.x, y: base.c1.y+dA.y},
+      c2: {x: base.c2.x+dB.x, y: base.c2.y+dB.y},
+      curved: base.curved
+    };
+  }
+  function evalGradedCollapsedSpan(shape, pts, fromIdx, toIdx, t){
+    const g = gradedCubicForInvisibleSpan(shape, pts, fromIdx, toIdx);
+    if(!g) return null;
+    const u = Math.max(0, Math.min(1, t));
+    if(!g.curved) return {x: g.a.x+(g.b.x-g.a.x)*u, y: g.a.y+(g.b.y-g.a.y)*u};
+    return bezierPoint(g.a, g.b, [g.c1, g.c2], u);
+  }
+  /** Grade between corners: one smooth curve — excluded points are not part of the dashed outline. */
+  function appendGradedBoundarySpan(d, shape, pts, fromIdx, toIdx){
+    const g = gradedCubicForInvisibleSpan(shape, pts, fromIdx, toIdx);
+    if(g && g.curved){
+      d += 'C '+g.c1.x+' '+g.c1.y+' '+g.c2.x+' '+g.c2.y+' '+g.b.x+' '+g.b.y+' ';
+    } else if(g) {
+      d += 'L '+g.b.x+' '+g.b.y+' ';
+    } else {
+      d += 'L '+pts[toIdx].x+' '+pts[toIdx].y+' ';
+    }
+    return d;
+  }
+  function appendGradedBoundaryBetweenVis(d, shape, pts, fromIdx, toIdx){
+    if(useGradeSpanBetween(shape, fromIdx, toIdx))
+      return appendGradedBoundarySpan(d, shape, pts, fromIdx, toIdx);
+    const edgeIdx = boundaryEdgeIndexBetween(shape, fromIdx, toIdx);
+    if(edgeIdx >= 0) return appendGradedBoundaryEdge(d, shape, pts, edgeIdx);
+    return appendGradedBoundaryWalk(d, shape, pts, fromIdx, toIdx);
+  }
+  function gradedBoundarySpanArcLengthPx(shape, pts, fromIdx, toIdx){
+    const g = gradedCubicForInvisibleSpan(shape, pts, fromIdx, toIdx);
+    if(!g) return dist(pts[fromIdx], pts[toIdx]);
+    let len = 0, prev = g.a;
+    const steps = 32;
+    for(let k=1;k<=steps;k++){
+      const u = k/steps;
+      const p = g.curved ? bezierPoint(g.a, g.b, [g.c1, g.c2], u) : {x: g.a.x+(g.b.x-g.a.x)*u, y: g.a.y+(g.b.y-g.a.y)*u};
+      len += dist(prev, p);
+      prev = p;
+    }
+    return len;
+  }
+  function gradedBoundaryWalkArcLengthPx(shape, pts, fromIdx, toIdx, sizeIndex){
+    let total = 0;
+    foreachBoundaryEdgeOnWalk(shape, fromIdx, toIdx, (edgeIdx)=>{
+      total += gradedEdgeArcLengthPx(shape, edgeIdx, sizeIndex);
+    });
+    return total;
+  }
+  function shapeHasExcludedGradeCorners(shape){
+    const ex = ensureGradePointExcluded(shape);
+    return ex.some(Boolean);
+  }
+  /**
+   * Nested grade preview — same edge list as buildPathD; pts must include gradedOutlinePoints().
+   */
+  function buildGradedOutlinePathD(shape, pts, closed){
+    const n = pts.length;
+    if(n < 2) return '';
+    const sc = segCount(shape);
+    let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+    for(let i=0;i<sc;i++)
+      d = appendGradedBoundaryEdge(d, shape, pts, i);
+    if(closed) d += 'Z';
     return d;
   }
   function buildGradedPolylinePathD(line, gpts){
     if(!gpts || gpts.length<2) return '';
-    const n = gpts.length;
-    const vis = [];
-    for(let i=0;i<n;i++){
-      const ex = line.points[i] && line.points[i].gradeExcluded;
-      if(ex && i!==0 && i!==n-1) continue;
-      vis.push(i);
-    }
-    if(vis.length < 2) return 'M '+gpts[0].x+' '+gpts[0].y;
-    let ld = 'M '+gpts[vis[0]].x+' '+gpts[vis[0]].y;
-    for(let k=1;k<vis.length;k++){
-      ld += ' L '+gpts[vis[k]].x+' '+gpts[vis[k]].y;
-    }
+    let ld = 'M '+gpts[0].x+' '+gpts[0].y;
+    for(let k=1;k<gpts.length;k++) ld += ' L '+gpts[k].x+' '+gpts[k].y;
     return ld;
   }
   function nearestPieceVertexIndex(shape, p, maxPx){
@@ -1150,6 +1484,240 @@
     return null;
   }
 
+  // Builds the single merged "full pattern" shape from a source half and its mirror image (real,
+  // linked-mirror shape from the Mirror tool, or a synthetic one-off reflection like the Fold Line
+  // tool uses). Carries seam allowance, curves, corner styles, grading, and notches across from
+  // both halves. Returns the new shape — does not touch state.shapes itself.
+  function buildMergedOpenPattern(source, mirror, axisA, axisB){
+    const n = source.points.length;
+    const iSrc = adjacentEdgeIndex(source, axisA, axisB);
+    if(iSrc===null) return null;
+
+    // Full source loop + mirrored short arc (same topology as classic WinCad full pattern).
+    const aIdx = [];
+    for(let p=0;p<n;p++) aIdx.push((iSrc+1+p)%n);
+    const bIdx = [];
+    let k = iSrc;
+    for(let step=0; step<n-2; step++){ k=(k-1+n)%n; bIdx.push(k); }
+    const mergedPoints = aIdx.map(i=>({x:source.points[i].x, y:source.points[i].y}))
+      .concat(bIdx.map(i=>({x:mirror.points[i].x, y:mirror.points[i].y})));
+    const tags = aIdx.map(idx=>({side:'A', idx})).concat(bIdx.map(idx=>({side:'B', idx})));
+    const total = tags.length;
+    const baseA = source.points[axisA], baseB = source.points[axisB];
+    function cloneControl(c, reverse){
+      if(!c) return null;
+      if(Array.isArray(c)) return reverse ? [{...c[1]},{...c[0]}] : [{...c[0]},{...c[1]}];
+      return {...c};
+    }
+    function reflectedGradeSteps(oi){
+      const abs = state.gradeSizes.map((sz,si)=>{
+        if(si===state.baseSizeIndex) return {x:0,y:0};
+        const gp = gradedPoints(source, si);
+        const refl = reflectPoint(gp[oi], gp[axisA], gp[axisB]);
+        const basePos = reflectPoint(source.points[oi], baseA, baseB);
+        return {x: refl.x-basePos.x, y: refl.y-basePos.y};
+      });
+      const steps = state.gradeSizes.map(()=>({dx:0,dy:0}));
+      for(let si=state.baseSizeIndex+1; si<state.gradeSizes.length; si++) steps[si] = {dx: abs[si].x-abs[si-1].x, dy: abs[si].y-abs[si-1].y};
+      for(let si=state.baseSizeIndex-1; si>=0; si--) steps[si] = {dx: abs[si+1].x-abs[si].x, dy: abs[si+1].y-abs[si].y};
+      return steps;
+    }
+
+    const segCurve=[], segControl=[], edgeSeam=[], cornerStyles=[], pointGrades=[], edgeMeta=[];
+    const srcCurve = source.segCurve || [];
+    const srcControl = source.segControl || [];
+    const srcSeam = source.edgeSeam || [];
+    const mirCurve = mirror.segCurve || srcCurve;
+    const mirControl = mirror.segControl || srcControl;
+    const mirSeam = mirror.edgeSeam || srcSeam;
+    for(let p=0;p<total;p++){
+      const cur = tags[p], nxt = tags[(p+1)%total];
+      cornerStyles.push((source.cornerStyles && source.cornerStyles[cur.idx]) || 'miter');
+      pointGrades.push(cur.side==='A' ? source.pointGrades[cur.idx].map(g=>({...g})) : reflectedGradeSteps(cur.idx));
+      if(nxt.idx===(cur.idx+1)%n){
+        segCurve.push(!!srcCurve[cur.idx]);
+        segControl.push(cloneControl(srcControl[cur.idx], false));
+        edgeSeam.push(srcSeam[cur.idx] != null ? srcSeam[cur.idx] : null);
+        edgeMeta.push({arr:'source', idx:cur.idx});
+      } else {
+        const ei = nxt.idx;
+        segCurve.push(!!mirCurve[ei]);
+        segControl.push(cloneControl(mirControl[ei], true));
+        edgeSeam.push(mirSeam[ei] != null ? mirSeam[ei] : null);
+        edgeMeta.push({arr:'mirror', idx:ei});
+      }
+    }
+
+    const merged = newShape(mergedPoints, true);
+    merged.segCurve = segCurve;
+    merged.segControl = segControl;
+    merged.edgeSeam = edgeSeam;
+    merged.cornerStyles = cornerStyles;
+    merged.pointGrades = pointGrades;
+    merged.pieceInfo = {...source.pieceInfo};
+    merged.label = 'Full pattern '+merged.id;
+    merged.color = source.color;
+
+    merged.notches = [];
+    source.notches.forEach(nt=>{
+      edgeMeta.forEach((em,pos)=>{
+        const dg = (nt.distGrade||emptyNotchDistGrade()).map(g=>({...g}));
+        if(em.arr==='source' && em.idx===nt.edgeIndex) merged.notches.push({edgeIndex:pos, t:nt.t, depth:nt.depth, width:nt.width, type:nt.type, distGrade:dg});
+        else if(em.arr==='mirror' && em.idx===nt.edgeIndex) merged.notches.push({edgeIndex:pos, t:1-nt.t, depth:nt.depth, width:nt.width, type:nt.type, distGrade:dg});
+      });
+    });
+
+    const cloneLine = (l,reflect)=>({
+      points: l.points.map(p=> reflect ? reflectPoint(p,baseA,baseB) : {...p}),
+      segCurve: [...l.segCurve],
+      segControl: l.segControl.map(c=> c ? (reflect ? reflectPoint(c,baseA,baseB) : {...c}) : null)
+    });
+    merged.internalLines = (source.internalLines||[]).map(l=>cloneLine(l,false))
+      .concat((source.internalLines||[]).map(l=>cloneLine(l,true)));
+
+    if(source.grainline) merged.grainline = {a:{...source.grainline.a}, b:{...source.grainline.b}};
+    else if(mirror.grainline) merged.grainline = {a:{...mirror.grainline.a}, b:{...mirror.grainline.b}};
+    else merged.grainline = defaultGrainline(mergedPoints);
+
+    // Full pattern is one closed outline — the old mirror/fold axis is a normal edge, not a tool mark.
+    merged.mirrorAxisFinished = false;
+    merged.mirrorDraftAxis = null;
+    merged.mirrorAxisCorner = null;
+    merged.foldEdge = null;
+    padClosedShapeSegments(merged);
+
+    return merged;
+  }
+  function clearFullPatternSeamCache(shape){
+    if(shape) delete shape._bridgeBoundaryCache;
+  }
+  /** Legacy full patterns kept bridge metadata with no real bridges — it broke per-edge seam until removed. */
+  function stripInertFullPatternSeamMetadata(shape){
+    if(!shape) return;
+    if(shape.fullPatternBridges && shape.fullPatternBridges.some(b=>!!b)) return;
+    if(!shape.fullPatternBridges && !shape.fullPatternSource) return;
+    delete shape.fullPatternBridges;
+    delete shape.fullPatternSource;
+    clearFullPatternSeamCache(shape);
+    padClosedShapeSegments(shape);
+  }
+  function cloneFullPatternDragSnapshot(G){
+    if(!G) return null;
+    const mapC = c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null;
+    return {
+      n: G.n,
+      vertexTags: G.vertexTags ? G.vertexTags.map(t=>({side:t.side, idx:t.idx})) : null,
+      segControl: (G.segControl||[]).map(mapC),
+      mirrorSegControl: (G.mirrorSegControl||[]).map(mapC),
+      srcPoints: G.srcPoints ? G.srcPoints.map(p=>({...p})) : null,
+      mirrorPoints: G.mirrorPoints ? G.mirrorPoints.map(p=>({...p})) : null
+    };
+  }
+  /** Rebuild frozen half-outline vertices from the live merged piece (bridge seam follows the move). */
+  function refreshFullPatternSourcePoints(shape){
+    const G = shape && shape.fullPatternSource;
+    if(!G || !G.vertexTags || !G.vertexTags.length) return;
+    clearFullPatternSeamCache(shape);
+    const n = G.n;
+    if(!G.srcPoints) G.srcPoints = [];
+    if(!G.mirrorPoints) G.mirrorPoints = [];
+    for(let i=0;i<n;i++){ G.srcPoints[i] = null; G.mirrorPoints[i] = null; }
+    const tags = G.vertexTags;
+    const m = Math.min(shape.points.length, tags.length);
+    for(let pi=0; pi<m; pi++){
+      const t = tags[pi];
+      const p = shape.points[pi];
+      if(!t || !p) continue;
+      const q = {x:p.x, y:p.y};
+      if(t.side === 'A') G.srcPoints[t.idx] = q;
+      else G.mirrorPoints[t.idx] = q;
+    }
+  }
+  function mapFullPatternSourceControls(shape, mapPt){
+    const G = shape && shape.fullPatternSource;
+    if(!G) return;
+    clearFullPatternSeamCache(shape);
+    const mapC = c=>{
+      if(!c) return null;
+      if(Array.isArray(c)) return [mapPt(c[0]), mapPt(c[1])];
+      return mapPt(c);
+    };
+    if(G.segControl) G.segControl = G.segControl.map(mapC);
+    if(G.mirrorSegControl) G.mirrorSegControl = G.mirrorSegControl.map(mapC);
+  }
+  function translateFullPatternSourceSnapshot(shape, dx, dy){
+    if(!shape || !shape.fullPatternSource || (!dx && !dy)) return;
+    const map = p=>({x:p.x+dx, y:p.y+dy});
+    if(shape.fullPatternSource.vertexTags && shape.fullPatternSource.vertexTags.length){
+      refreshFullPatternSourcePoints(shape);
+      mapFullPatternSourceControls(shape, map);
+      return;
+    }
+    clearFullPatternSeamCache(shape);
+    const G = shape.fullPatternSource;
+    if(G.srcPoints) G.srcPoints = G.srcPoints.map(map);
+    if(G.mirrorPoints) G.mirrorPoints = G.mirrorPoints.map(map);
+    mapFullPatternSourceControls(shape, map);
+  }
+  function remapFullPatternSourceAfterTransform(shape, mapPt){
+    if(!shape || !shape.fullPatternSource) return;
+    mapFullPatternSourceControls(shape, mapPt);
+    if(shape.fullPatternSource.vertexTags && shape.fullPatternSource.vertexTags.length){
+      refreshFullPatternSourcePoints(shape);
+    } else {
+      clearFullPatternSeamCache(shape);
+      const G = shape.fullPatternSource;
+      if(G.srcPoints) G.srcPoints = G.srcPoints.map(mapPt);
+      if(G.mirrorPoints) G.mirrorPoints = G.mirrorPoints.map(mapPt);
+    }
+  }
+  /** During Move drag, reapply transform from drag-start snapshot (no per-frame drift). */
+  function applyFullPatternSourceFromDrag(shape, startG, sdx, sdy){
+    if(!shape || !shape.fullPatternSource || !startG) return;
+    const map = p=>({x:p.x+sdx, y:p.y+sdy});
+    const mapC = c=>{
+      if(!c) return null;
+      if(Array.isArray(c)) return [map(c[0]), map(c[1])];
+      return map(c);
+    };
+    shape.fullPatternSource.segControl = (startG.segControl||[]).map(mapC);
+    shape.fullPatternSource.mirrorSegControl = (startG.mirrorSegControl||[]).map(mapC);
+    if(startG.vertexTags && startG.vertexTags.length){
+      refreshFullPatternSourcePoints(shape);
+    } else {
+      clearFullPatternSeamCache(shape);
+      if(startG.srcPoints) shape.fullPatternSource.srcPoints = startG.srcPoints.map(map);
+      if(startG.mirrorPoints) shape.fullPatternSource.mirrorPoints = startG.mirrorPoints.map(map);
+    }
+  }
+  /** If any merged edges lack seam width, one gap splits `seamEdgeRuns` and the preview vanishes on whole spans. */
+  function fillFullPatternEdgeSeamGaps(shape){
+    if(!shape || !shape.fullPatternBridges) return;
+    const sc = segCount(shape);
+    const vals = [];
+    for(let i=0;i<sc;i++){
+      const v = shape.edgeSeam[i];
+      if(v != null && Math.abs(v) > 0.5) vals.push(v);
+    }
+    if(!vals.length) return;
+    vals.sort((a,b)=>a-b);
+    const fill = vals[Math.floor(vals.length/2)];
+    for(let i=0;i<sc;i++){
+      const v = shape.edgeSeam[i];
+      if(v == null || Math.abs(v) < 0.5) shape.edgeSeam[i] = fill;
+    }
+  }
+
+  function buildSyntheticMirror(shape, axisA, axisB){
+    const A = shape.points[axisA], B = shape.points[axisB];
+    return {
+      points: shape.points.map(p=>reflectPoint(p,A,B)),
+      segCurve: [...shape.segCurve],
+      segControl: shape.segControl.map(c=> c ? (Array.isArray(c) ? [reflectPoint(c[0],A,B),reflectPoint(c[1],A,B)] : reflectPoint(c,A,B)) : null),
+      edgeSeam: [...shape.edgeSeam]
+    };
+  }
+
   function syncMirroredShapes(){
     state.shapes.forEach(s=>{
       if(!s.mirrorOf) return;
@@ -1157,11 +1725,13 @@
       if(!src) return;
       const ends = mirrorAxisEndpointsFromMeta(src, s.mirrorOf);
       if(!ends) return;
+      ensureShapeFeatureGrades(src);
+      if(!src.pointGrades || src.pointGrades.length !== src.points.length) return;
       const A = ends[0], B = ends[1];
       s.points = src.points.map(p=>reflectPoint(p,A,B));
       s.closed = src.closed;
       s.segCurve = [...src.segCurve];
-      s.edgeSeam = [...src.edgeSeam];
+      s.edgeSeam = [...(src.edgeSeam || [])];
       s.segControl = src.segControl.map(c=> c ? (Array.isArray(c) ? [reflectPoint(c[0],A,B), reflectPoint(c[1],A,B)] : reflectPoint(c,A,B)) : null);
       s.buttonPoints = (src.buttonPoints||[]).map(bp=>{
         const r = reflectPoint({x:bp.x,y:bp.y}, A, B);
@@ -1193,6 +1763,8 @@
   function ensureShapeFeatureGrades(shape){
     if(!shape) return;
     ensureGradePointExcluded(shape);
+    ensurePointGradeSamples(shape);
+    ensurePointGradeBridge(shape);
     (shape.buttonPoints||[]).forEach(ensureButtonPointGrades);
     (shape.internalLines||[]).forEach(ensureCutlinePointGrades);
     (shape.notches||[]).forEach(ensureNotchDistGrades);
@@ -1420,11 +1992,54 @@
     });
     if(shape.buttonPoints) shape.buttonPoints.forEach(bp=>{ const p = mapPt(bp); bp.x=p.x; bp.y=p.y; });
     if(shape.mirrorDraftAxis) shape.mirrorDraftAxis = {A: mapPt(shape.mirrorDraftAxis.A), B: mapPt(shape.mirrorDraftAxis.B)};
+    if(shape.fullPatternSource) remapFullPatternSourceAfterTransform(shape, mapPt);
   }
   function mergePanelReady(m){
     if(!m) return false;
     if(m.joined && m.aShapeId!=null && m.bShapeId!=null) return true;
     return m.aIdx.length===2 && m.bIdx.length===2;
+  }
+  /** Arc length of the picked shared seam (short boundary between resolved corner picks). */
+  function mergePickedSeamSpanLength(shape, c0, c1){
+    if(!shape || c0 == null || c1 == null) return 0;
+    if(!mergeSeamPicksValid(shape, c0, c1)) return dist(shape.points[c0], shape.points[c1]);
+    const res = mergeResolvedSeamCorners(shape, c0, c1);
+    const ca = res ? res.c0 : c0, cb = res ? res.c1 : c1;
+    const path = shortBoundaryPathIndices(shape, ca, cb);
+    const len = mergeBoundaryPathArcLength(shape, path);
+    return len > cmToPxAbs(0.01) ? len : dist(shape.points[ca], shape.points[cb]);
+  }
+  /** Anchor A = longer picked seam; moving B = shorter (swap picks if the user clicked in reverse order). */
+  function mergeNormalizeAnchorLargerSeam(m){
+    if(!m || m.joined) return m;
+    if(m.aIdx.length !== 2 || m.bIdx.length !== 2 || m.aShapeId == null || m.bShapeId == null) return m;
+    const shA = shapeById(m.aShapeId), shB = shapeById(m.bShapeId);
+    if(!shA || !shB) return m;
+    const lenA = mergePickedSeamSpanLength(shA, m.aIdx[0], m.aIdx[1]);
+    const lenB = mergePickedSeamSpanLength(shB, m.bIdx[0], m.bIdx[1]);
+    if(lenB <= lenA + cmToPxAbs(0.04)) return m;
+    return Object.assign({}, m, {
+      aShapeId: m.bShapeId,
+      aIdx: m.bIdx.slice(),
+      bShapeId: m.aShapeId,
+      bIdx: m.aIdx.slice()
+    });
+  }
+  function mergeCombineReady(m){
+    if(m && m.joined && m.aShapeId != null && m.bShapeId != null) return true;
+    const pair = findJoinedMergePair(m && (m.aShapeId || state.selectedShapeId));
+    if(!pair) return false;
+    return !!(pair.A.mergePartnerId === pair.B.id
+      && pair.A.mergeSeamCorners && pair.A.mergeSeamCorners.length === 2
+      && pair.B.mergeSeamCorners && pair.B.mergeSeamCorners.length === 2);
+  }
+  /** Unmerge only after the user clicks a corner on one of the two aligned pieces. */
+  function mergeUnmergeReady(m){
+    const pick = m && m.unmergePick;
+    if(!pick || pick.shapeId == null || pick.idx == null) return false;
+    const pair = findJoinedMergePair(pick.shapeId);
+    if(!pair || pair.A.mergePartnerId !== pair.B.id) return false;
+    return pick.shapeId === pair.A.id || pick.shapeId === pair.B.id;
   }
   function snapshotShapeForMergeRestore(shape){
     return JSON.parse(JSON.stringify({
@@ -1483,8 +2098,12 @@
       if(!s.mergePartnerId || seen.has(s.id)) continue;
       const b = shapeById(s.mergePartnerId);
       if(!b) continue;
-      const A = s.id < b.id ? s : b;
-      const B = s.id < b.id ? b : s;
+      let A, B;
+      if(s.mergeJoinAnchor && b.mergeJoinIsMovingPiece){ A = s; B = b; }
+      else if(b.mergeJoinAnchor && s.mergeJoinIsMovingPiece){ A = b; B = s; }
+      else if(s.mergeJoinAnchor || b.mergeJoinIsMovingPiece){ A = s.mergeJoinAnchor ? s : b; B = A === s ? b : s; }
+      else if(b.mergeJoinAnchor || s.mergeJoinIsMovingPiece){ A = b.mergeJoinAnchor ? b : s; B = A === b ? s : b; }
+      else { A = s.id < b.id ? s : b; B = s.id < b.id ? b : s; }
       if(seen.has(A.id)) continue;
       seen.add(A.id); seen.add(B.id);
       pairs.push({A, B});
@@ -1507,6 +2126,7 @@
         m.bShapeId = null;
         m.aIdx = [];
         m.bIdx = [];
+        m.unmergePick = null;
       }
       return;
     }
@@ -1520,15 +2140,18 @@
       else if(B.mergeJoinBeforeSnapshot) movingBId = B.id;
       else if(A.mergeJoinBeforeSnapshot) movingBId = A.id;
     }
+    const mergeError = m.mergeError;
     state.merge = {
       aShapeId: A.id,
       aIdx,
       bShapeId: B.id,
       bIdx,
       joined: true,
-      mergeError: null,
+      mergeError,
       movingBId,
-      bUndoSnapshot: m.bUndoSnapshot || null
+      bUndoSnapshot: m.bUndoSnapshot || null,
+      combineTouch: m.combineTouch || [],
+      unmergePick: m.unmergePick || null
     };
   }
   function clearMergePartnership(A, B){
@@ -1542,6 +2165,8 @@
       delete s.mergeJoinHadReflect;
       delete s.mergeJoinIsMovingPiece;
       delete s.mergeJoinAnchor;
+      delete s.mergeCombineSeamCorners;
+      delete s.mergeSeamPickEnds;
     };
     wipe(A);
     wipe(B);
@@ -1615,6 +2240,11 @@
   function runDoUnmerge(){
     const m = state.merge;
     m.mergeError = null;
+    if(!mergeUnmergeReady(m)){
+      m.mergeError = 'Click a corner on either aligned piece, then <b>Unmerge</b>.';
+      render();
+      return;
+    }
     const pair = resolveMergePairForUnmerge();
     if(!pair){ m.mergeError = 'No joined pair to unmerge.'; render(); return; }
     const anchor = pair.B.mergeJoinIsMovingPiece ? pair.A : pair.A.mergeJoinIsMovingPiece ? pair.B
@@ -1624,52 +2254,574 @@
       render();
       return;
     }
-    state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null};
+    state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null,combineTouch:[],unmergePick:null};
     state.selectedShapeId = anchor.id;
     render();
   }
   function runDoMergeJoin(){
-    const m = state.merge;
-    if(m.joined){ m.mergeError='Already aligned — use Unmerge or Combine.'; render(); return; }
+    let m = state.merge;
+    if(m.joined){ m.mergeError='Already stuck — use <b>Combine</b> for one piece, or <b>Unmerge</b> to separate.'; render(); return; }
     if(m.aIdx.length!==2 || m.bIdx.length!==2){ m.mergeError='Pick two corners on each piece (shared edge), then Merge.'; render(); return; }
     m.mergeError = null;
-    const Bpre = shapeById(m.bShapeId);
-    if(Bpre) Bpre.mergeJoinBeforeSnapshot = snapshotShapeForMergeRestore(Bpre);
-    const ctx = computeMergeAlignFromPicks(m);
-    if(ctx.error){ m.mergeError = ctx.error; render(); return; }
-    mergeJoinPiecesInPlace(ctx);
-    const undoSnap = ctx.B.mergeJoinBeforeSnapshot
-      ? JSON.parse(JSON.stringify(ctx.B.mergeJoinBeforeSnapshot)) : null;
-    state.selectedShapeId = ctx.A.id;
-    state.merge = {
-      aShapeId: ctx.A.id,
-      aIdx: [ctx.a0, ctx.a1],
-      bShapeId: ctx.B.id,
-      bIdx: [ctx.b0, ctx.b1],
-      joined: true,
-      mergeError: null,
-      movingBId: ctx.B.id,
-      bUndoSnapshot: undoSnap
-    };
+    try{
+      state.merge = mergeNormalizeAnchorLargerSeam(m);
+      m = state.merge;
+      const Bpre = shapeById(m.bShapeId);
+      if(Bpre) Bpre.mergeJoinBeforeSnapshot = snapshotShapeForMergeRestore(Bpre);
+      const ctx = computeMergeAlignFromPicks(m);
+      if(ctx.error){ m.mergeError = ctx.error; state.merge.mergeError = ctx.error; render(); return; }
+      mergeJoinPiecesInPlace(ctx);
+      const undoSnap = ctx.B.mergeJoinBeforeSnapshot
+        ? JSON.parse(JSON.stringify(ctx.B.mergeJoinBeforeSnapshot)) : null;
+      state.selectedShapeId = ctx.A.id;
+      state.merge = {
+        aShapeId: ctx.A.id,
+        aIdx: [ctx.a0, ctx.a1],
+        bShapeId: ctx.B.id,
+        bIdx: [ctx.b0, ctx.b1],
+        joined: true,
+        mergeError: null,
+        movingBId: ctx.B.id,
+        bUndoSnapshot: undoSnap,
+        combineTouch: [],
+        unmergePick: null
+      };
+    }catch(err){
+      console.error('runDoMergeJoin', err);
+      state.merge.mergeError = 'Merge failed: ' + (err && err.message ? err.message : 'unexpected error');
+    }
     render();
   }
+  function mergeShapeEdgeArcLengthPx(shape, edgeIdx){
+    if(!shape || edgeIdx == null) return 0;
+    if(!shape.segCurve[edgeIdx]){
+      const [a, b] = edgeEndpoints(shape, edgeIdx);
+      return dist(a, b);
+    }
+    let len = 0, steps = 36, prev = edgeEndpoints(shape, edgeIdx)[0];
+    for(let k=1; k <= steps; k++){
+      const p = edgePointAndNormal(shape, edgeIdx, k / steps).point;
+      len += dist(prev, p);
+      prev = p;
+    }
+    return len;
+  }
+  function mergeBoundaryPathArcLength(shape, pathIndices){
+    if(!shape || !pathIndices || pathIndices.length < 2) return 0;
+    let total = 0;
+    for(let i=0; i<pathIndices.length - 1; i++){
+      const ei = adjacentEdgeIndex(shape, pathIndices[i], pathIndices[i + 1]);
+      if(ei != null) total += mergeShapeEdgeArcLengthPx(shape, ei);
+    }
+    return total;
+  }
+  function mergeOrientSeamPathFromRef(shape, c0, c1, refPt){
+    let path = shortBoundaryPathIndices(shape, c0, c1);
+    if(path.length < 2 || !refPt) return path;
+    if(dist(shape.points[path[path.length - 1]], refPt) < dist(shape.points[path[0]], refPt)) path = path.slice().reverse();
+    return path;
+  }
+  function mergePointOnBoundaryPathAtArcLength(shape, pathIndices, targetLen){
+    if(!shape || !pathIndices || pathIndices.length < 2) return null;
+    const eps = cmToPxAbs(0.012);
+    if(targetLen <= eps) return {vertexIdx: pathIndices[0]};
+    let acc = 0;
+    for(let i=0; i<pathIndices.length - 1; i++){
+      const ei = adjacentEdgeIndex(shape, pathIndices[i], pathIndices[i + 1]);
+      if(ei == null) continue;
+      const elen = mergeShapeEdgeArcLengthPx(shape, ei);
+      if(acc + elen >= targetLen - eps){
+        const need = Math.max(0, targetLen - acc);
+        const t = elen > eps ? Math.min(1, need / elen) : 0;
+        const [a, b] = edgeEndpoints(shape, ei);
+        let pt;
+        if(shape.segCurve[ei]){
+          const ctrl = edgeBezierControl(shape, ei);
+          pt = bezierPoint(a, b, ctrl, t);
+        } else {
+          pt = {x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t};
+        }
+        const nearEnd = dist(pt, b) <= cmToPxAbs(0.035);
+        if(nearEnd && pathIndices[i + 1] != null) return {vertexIdx: pathIndices[i + 1]};
+        const nearStart = dist(pt, a) <= cmToPxAbs(0.035);
+        if(nearStart) return {vertexIdx: pathIndices[i]};
+        return {edgeIdx: ei, t, point: pt, vertexIdx: null};
+      }
+      acc += elen;
+    }
+    return {vertexIdx: pathIndices[pathIndices.length - 1]};
+  }
+  function mergeInsertVertexOnEdge(shape, edgeIdx, pt, t){
+    if(!shape || edgeIdx == null) return null;
+    const [ea, eb] = edgeEndpoints(shape, edgeIdx);
+    let curveSplit = null;
+    let insertPt = {x:pt.x, y:pt.y};
+    if(shape.segCurve[edgeIdx]){
+      const ctrl = edgeBezierControl(shape, edgeIdx);
+      const tt = t != null ? t : findNearestPointOnEdge(shape, edgeIdx, pt).t;
+      if(tt > 0.02 && tt < 0.98){
+        curveSplit = deCasteljauSplit(ea, ctrl, eb, tt);
+        insertPt = {x:curveSplit.point.x, y:curveSplit.point.y};
+      }
+    }
+    insertPointAfter(shape, edgeIdx, insertPt, curveSplit);
+    ensurePointGradeSamples(shape);
+    ensureGradePointExcluded(shape);
+    clearFullPatternSeamCache(shape);
+    return edgeIdx + 1;
+  }
+  /** Drop B's corner onto anchor A's seam edge and insert a vertex if A has no point there yet. */
+  function mergeInsertAnchorPointForBVertex(A, ptB, P1, P2){
+    if(!A || !ptB || !P1 || !P2) return null;
+    const vtxEps = cmToPxAbs(0.032);
+    const seamEps = cmToPxAbs(0.14);
+    if(distPointToSegment(ptB, P1, P2) > seamEps) return null;
+    for(let i=0; i<A.points.length; i++){
+      if(dist(A.points[i], ptB) <= vtxEps) return i;
+    }
+    let bestEi = -1, bestD = Infinity, bestT = 0;
+    const sc = segCount(A);
+    for(let ei=0; ei<sc; ei++){
+      const [ea, eb] = edgeEndpoints(A, ei);
+      if(distPointToSegment(ea, P1, P2) > seamEps && distPointToSegment(eb, P1, P2) > seamEps) continue;
+      const pick = findNearestPointOnEdge(A, ei, ptB);
+      if(pick.dist < bestD){ bestD = pick.dist; bestEi = ei; bestT = pick.t; }
+    }
+    if(bestEi < 0 || bestD > cmToPxAbs(0.35)) return null;
+    if(bestT <= 0.04 || bestT >= 0.96) return null;
+    return mergeInsertVertexOnEdge(A, bestEi, ptB, bestT);
+  }
+  /** On Merge: every B seam corner must exist on anchor A (e.g. B's junction on A's long straight edge). */
+  function mergeEnsureAnchorVerticesFromBSeam(A, a0, a1, B, b0, b1){
+    if(!A || !B || a0 == null || a1 == null || b0 == null || b1 == null) return {a0, a1};
+    const vtxEps = cmToPxAbs(0.032);
+    const beforeA = A.points.map(p=>({x:p.x, y:p.y}));
+    const Pa1 = A.points[a0], Pa2 = A.points[a1];
+    const pathB = mergeOrientSeamPathFromRef(B, b0, b1, Pa1);
+    if(pathB.length < 2) return {a0, a1};
+    const pathA0 = mergeOrientSeamPathFromRef(A, a0, a1, B.points[b0]);
+    const arcAtB = [0];
+    for(let i=0; i<pathB.length - 1; i++){
+      const ei = adjacentEdgeIndex(B, pathB[i], pathB[i + 1]);
+      arcAtB.push(arcAtB[arcAtB.length - 1] + (ei != null ? mergeShapeEdgeArcLengthPx(B, ei) : 0));
+    }
+    for(let bi=0; bi<pathB.length; bi++){
+      const ptB = B.points[pathB[bi]];
+      let onA = false;
+      for(const p of A.points) if(dist(p, ptB) <= vtxEps){ onA = true; break; }
+      if(onA) continue;
+      let pathA = mergeOrientSeamPathFromRef(A, a0, a1, B.points[b0]);
+      let inserted = mergeInsertAnchorPointForBVertex(A, ptB, Pa1, Pa2);
+      if(inserted == null){
+        const hit = mergePointOnBoundaryPathAtArcLength(A, pathA, arcAtB[bi]);
+        if(hit && hit.vertexIdx != null) continue;
+        if(hit && hit.edgeIdx != null) inserted = mergeInsertVertexOnEdge(A, hit.edgeIdx, ptB, hit.t);
+      }
+      if(inserted != null){
+        dropMergeHalvesAfterBoundaryEdit(A);
+        clearFullPatternSeamCache(A);
+      }
+    }
+    const remap = idx=>{
+      if(idx == null || idx >= beforeA.length) return idx;
+      const p = beforeA[idx];
+      for(let i=0; i<A.points.length; i++) if(dist(A.points[i], p) <= vtxEps) return i;
+      return idx;
+    };
+    let a0n = remap(a0), a1n = remap(a1);
+    if(a0n === a1n && A.points.length > 3){
+      const pathA = mergeOrientSeamPathFromRef(A, a0, a1, B.points[b0]);
+      if(pathA.length >= 2){ a0n = pathA[0]; a1n = pathA[pathA.length - 1]; }
+    }
+    return {a0: a0n, a1: a1n};
+  }
+  /** Combine uses A's 1st pick + the new junction point (match B's 2nd pick), not A's far seam end. */
+  function mergeResolveCombineSeamOnA(A, a0, a1Far, B, b0, b1){
+    if(!A || !B || a0 == null || a1Far == null) return null;
+    const vtxEps = cmToPxAbs(0.045);
+    const pathA = mergeOrientSeamPathFromRef(A, a0, a1Far, B.points[b0]);
+    const aStart = pathA[0];
+    const ptB1 = B.points[b1];
+    let combineA1 = null, bestD = cmToPxAbs(0.55);
+    for(let k=1; k<pathA.length; k++){
+      const idx = pathA[k];
+      if(idx === aStart) continue;
+      const d = dist(A.points[idx], ptB1);
+      if(d < bestD){ bestD = d; combineA1 = idx; }
+    }
+    if(combineA1 == null || bestD > cmToPxAbs(0.22)){
+      const pathB = mergeOrientSeamPathFromRef(B, b0, b1, A.points[a0]);
+      const lenB = mergeBoundaryPathArcLength(B, pathB);
+      const hit = mergePointOnBoundaryPathAtArcLength(A, pathA, lenB);
+      if(hit && hit.vertexIdx != null && hit.vertexIdx !== aStart) combineA1 = hit.vertexIdx;
+      else if(hit && hit.edgeIdx != null){
+        const ins = mergeInsertVertexOnEdge(A, hit.edgeIdx, ptB1, hit.t);
+        if(ins != null) combineA1 = ins;
+      }
+    }
+    if(combineA1 == null || combineA1 === aStart){
+      for(let i=0; i<A.points.length; i++){
+        if(i === aStart) continue;
+        if(dist(A.points[i], ptB1) <= vtxEps) { combineA1 = i; break; }
+      }
+    }
+    if(combineA1 == null || combineA1 === aStart) return null;
+    return [aStart, combineA1];
+  }
+  function mergeApplyCombineSeamCornersToCtx(ctx){
+    const A = ctx.A, B = ctx.B;
+    if(!A || !B) return ctx;
+    let a0 = ctx.a0, a1 = ctx.a1;
+    let Pa1 = A.points[a0], Pa2 = A.points[a1];
+    if(A.mergeCombineSeamCorners && A.mergeCombineSeamCorners.length === 2){
+      a0 = A.mergeCombineSeamCorners[0];
+      a1 = A.mergeCombineSeamCorners[1];
+      Pa1 = A.points[a0];
+      Pa2 = A.points[a1];
+    }
+    const lenA = Math.hypot(Pa2.x - Pa1.x, Pa2.y - Pa1.y);
+    const lenB = Math.hypot(B.points[ctx.b1].x - B.points[ctx.b0].x, B.points[ctx.b1].y - B.points[ctx.b0].y);
+    return Object.assign({}, ctx, {
+      a0, a1, Pa1, Pa2,
+      unmatchedEdge: Math.abs(lenA - lenB) > cmToPxAbs(0.08)
+    });
+  }
+  /**
+   * Piece A may have long seam picks; B has a shorter span. Insert A's 2nd corner at the same arc
+   * length as B's pick span so reference combine (one edge per piece) can run.
+   */
+  function mergePrepareReferenceCombineCtx(ctx){
+    const A = ctx.A, B = ctx.B;
+    if(!A || !B) return ctx;
+    let out = mergeApplyCombineSeamCornersToCtx(ctx);
+    let a0 = out.a0, a1 = out.a1, b0 = out.b0, b1 = out.b1;
+    if(A.mergeCombineSeamCorners && A.mergeCombineSeamCorners.length === 2){
+      out.Pa2 = {x:A.points[a1].x, y:A.points[a1].y};
+      out.synthesizedA1 = true;
+      if(adjacentEdgeIndex(A, a0, a1) !== null && adjacentEdgeIndex(B, b0, b1) !== null) return out;
+    }
+    if(adjacentEdgeIndex(A, a0, a1) !== null && adjacentEdgeIndex(B, b0, b1) !== null) return out;
+    const pathB = mergeOrientSeamPathFromRef(B, b0, b1, A.points[a0]);
+    const lenB = mergeBoundaryPathArcLength(B, pathB);
+    if(lenB < cmToPxAbs(0.02)) return out;
+    const pathA = mergeOrientSeamPathFromRef(A, a0, a1, B.points[b0]);
+    if(pathA[0] !== a0) a0 = pathA[0];
+    const hit = mergePointOnBoundaryPathAtArcLength(A, pathA, lenB);
+    if(!hit) return out;
+    let newA1 = hit.vertexIdx;
+    if(newA1 == null && hit.edgeIdx != null){
+      newA1 = mergeInsertVertexOnEdge(A, hit.edgeIdx, hit.point, hit.t);
+      dropMergeHalvesAfterBoundaryEdit(A);
+    }
+    if(newA1 == null) return out;
+    out.a0 = a0;
+    out.a1 = newA1;
+    out.Pa2 = {x:A.points[newA1].x, y:A.points[newA1].y};
+    out.synthesizedA1 = true;
+    A.mergeCombineSeamCorners = [a0, newA1];
+    return out;
+  }
+  /** True when both picks are adjacent (one edge) — win_cad_solution.html merge path. */
+  function mergeReferenceAdjacentPicksReady(A, a0, a1, B, b0, b1){
+    if(!A || !B || a0 == null || a1 == null || b0 == null || b1 == null) return false;
+    return adjacentEdgeIndex(A, a0, a1) !== null && adjacentEdgeIndex(B, b0, b1) !== null;
+  }
+  /** Edge index to follow 1st→2nd click order (for combine splice after pick-order stick). */
+  function mergeAdjacentEdgeStartFromPickOrder(shape, pick0, pick1){
+    if(!shape || pick0 == null || pick1 == null) return null;
+    const n = shape.points.length;
+    if((pick0 + 1) % n === pick1) return pick0;
+    if((pick1 + 1) % n === pick0) return pick1;
+    return adjacentEdgeIndex(shape, pick0, pick1);
+  }
+  /** Stick B to A: 1st pick→1st pick, 2nd→2nd, then optional outward reflect across the seam. */
+  function mergeStickAlignFromPickOrder(A, B, aPick0, aPick1, bPick0, bPick1){
+    if(!A || !B) return null;
+    const Pa1 = A.points[aPick0], Pa2 = A.points[aPick1];
+    const Pb1 = B.points[bPick0], Pb2 = B.points[bPick1];
+    const baseAlign = pickMergeAlignTransform(Pb1, Pb2, Pa1, Pa2);
+    const alignPt = mergeAlignWithOutwardPlacement(baseAlign, Pa1, Pa2, A.points, B.points);
+    const iA = mergeAdjacentEdgeStartFromPickOrder(A, aPick0, aPick1);
+    const iB = mergeAdjacentEdgeStartFromPickOrder(B, bPick0, bPick1);
+    return {Pa1, Pa2, alignPt, iA, iB, aPick0, aPick1, bPick0, bPick1};
+  }
+  /** Rotate rings and splice (shared edge dropped) — same as win_cad_solution.html after B is aligned. */
+  function mergeSpliceShapeReferenceHtml(A, B, iA, iB, ctx){
+    if(!A || !B || iA == null || iB == null) return null;
+    const nA = A.points.length, nB = B.points.length;
+    const rot = (arr, offset)=> arr.slice(offset).concat(arr.slice(0, offset));
+    const cloneCtrl = c=>{
+      if(!c) return null;
+      return Array.isArray(c) ? [{...c[0]}, {...c[1]}] : {...c};
+    };
+    const Pa1 = ctx && ctx.Pa1 ? ctx.Pa1 : A.points[iA];
+    const Pa2 = ctx && ctx.Pa2 ? ctx.Pa2 : A.points[(iA + 1) % nA];
+    const rotatedA = A.points.slice(iA + 1).concat(A.points.slice(0, iA + 1));
+    const rotatedB = B.points.slice(iB + 1).concat(B.points.slice(0, iB + 1));
+    const mergedPoints = rotatedA.concat(rotatedB.slice(1, rotatedB.length - 1));
+    if(mergedPoints.length < 3) return null;
+    const rotA_segCurve = rot(A.segCurve, iA + 1);
+    const rotA_segControl = rot(A.segControl, iA + 1).map(cloneCtrl);
+    const rotA_edgeSeam = rot(A.edgeSeam, iA + 1);
+    const rotA_pointGrades = rot(A.pointGrades, iA + 1);
+    const rotA_cornerStyles = rot(A.cornerStyles, iA + 1);
+    const rotB_segCurve = rot(B.segCurve, iB + 1);
+    const rotB_segControl = rot(B.segControl, iB + 1).map(cloneCtrl);
+    const rotB_edgeSeam = rot(B.edgeSeam, iB + 1);
+    const rotB_pointGrades = rot(B.pointGrades, iB + 1);
+    const rotB_cornerStyles = rot(B.cornerStyles, iB + 1);
+    const merged = newShape(mergedPoints, true);
+    merged.points = mergedPoints.map(p=>({x:p.x, y:p.y}));
+    merged.segCurve = rotA_segCurve.slice(0, nA - 1).concat(rotB_segCurve.slice(0, nB - 1));
+    merged.segControl = rotA_segControl.slice(0, nA - 1).concat(rotB_segControl.slice(0, nB - 1));
+    merged.edgeSeam = rotA_edgeSeam.slice(0, nA - 1).concat(rotB_edgeSeam.slice(0, nB - 1));
+    merged.pointGrades = rotA_pointGrades.concat(rotB_pointGrades.slice(1, nB - 1));
+    merged.cornerStyles = rotA_cornerStyles.concat(rotB_cornerStyles.slice(1, nB - 1));
+    padClosedShapeSegments(merged);
+    while(merged.pointGrades.length < merged.points.length) merged.pointGrades.push(emptyPointGrade());
+    while(merged.cornerStyles.length < merged.points.length) merged.cornerStyles.push('miter');
+    ensurePointGradeSamples(merged);
+    ensureGradePointExcluded(merged);
+    merged.internalLines = (A.internalLines||[]).map(l=>JSON.parse(JSON.stringify(l)))
+      .concat((B.internalLines||[]).map(l=>JSON.parse(JSON.stringify(l))));
+    stripInternalLinesOnSeam(merged, Pa1, Pa2);
+    merged.edgeSeam = new Array(segCount(merged)).fill(null);
+    clearFullPatternSeamCache(merged);
+    merged.notches = (A.notches||[]).map(nt=>({...nt})).concat((B.notches||[]).map(nt=>({...nt})));
+    merged.buttonPoints = (A.buttonPoints||[]).map(bp=>({...bp}))
+      .concat((B.buttonPoints||[]).map(bp=>({...bp})));
+    merged.pieceInfo = {...(A.pieceInfo||{fabric:'', ply:1, cutQty:1})};
+    merged.grainline = defaultGrainline(merged.points);
+    merged.label = 'Piece '+merged.id;
+    merged.color = A.color;
+    merged.combinedFrom = [A.id, B.id];
+    const bPreMerge = B.mergeJoinBeforeSnapshot
+      ? JSON.parse(JSON.stringify(B.mergeJoinBeforeSnapshot))
+      : (state.merge && state.merge.bUndoSnapshot ? JSON.parse(JSON.stringify(state.merge.bUndoSnapshot)) : null);
+    merged.uncombinePair = {
+      a: snapshotShapeForMergeRestore(A),
+      b: snapshotShapeForMergeRestore(B),
+      bPreMerge,
+      aSeam: ctx && ctx.a0 != null ? [ctx.a0, ctx.a1] : [iA, (iA + 1) % nA],
+      bSeam: ctx && ctx.b0 != null ? [ctx.b0, ctx.b1] : [iB, (iB + 1) % nB],
+      crissCross: false
+    };
+    return merged;
+  }
+  /** Edge start index matching 1st→2nd click on the shared seam (for stuck combine splice). */
+  function mergeSeamEdgeStartFromPicks(shape, pick0, pick1){
+    if(!shape || pick0 == null || pick1 == null) return null;
+    const n = shape.points.length;
+    if((pick0 + 1) % n === pick1) return pick0;
+    if((pick1 + 1) % n === pick0) return pick1;
+    return adjacentEdgeIndex(shape, pick0, pick1);
+  }
+  /**
+   * Combine two pieces already aligned/stuck by Merge.
+   * Uses stitch + union fallback only — no mergeSpliceShapeReferenceHtml.
+   */
+  function mergeCombineStuckAsMerged(ctx){
+    if(!ctx || !ctx.A || !ctx.B) return null;
+
+    const A = ctx.A;
+    const B = ctx.B;
+
+    padClosedShapeSegments(A);
+    padClosedShapeSegments(B);
+
+    let pickCtx = Object.assign({}, ctx, {
+      stuckCombine: true,
+      crissCross: false
+    });
+
+    pickCtx = mergePreparePiecesForCombine(pickCtx) || pickCtx;
+    pickCtx = mergePrepareReferenceCombineCtx(pickCtx) || pickCtx;
+
+    pickCtx.stuckCombine = true;
+    pickCtx.crissCross = false;
+
+    if(pickCtx.a0 == null || pickCtx.a1 == null || pickCtx.b0 == null || pickCtx.b1 == null){
+      return {error:'Combine failed — the shared seam could not be resolved.'};
+    }
+
+    pickCtx.Pa1 = {x: pickCtx.A.points[pickCtx.a0].x, y: pickCtx.A.points[pickCtx.a0].y};
+    pickCtx.Pa2 = {x: pickCtx.A.points[pickCtx.a1].x, y: pickCtx.A.points[pickCtx.a1].y};
+
+    const aEdge = adjacentEdgeIndex(pickCtx.A, pickCtx.a0, pickCtx.a1);
+    const bEdge = adjacentEdgeIndex(pickCtx.B, pickCtx.b0, pickCtx.b1);
+
+    if(aEdge == null || bEdge == null){
+      return {error:'Combine failed — select the two corners at the ends of the shared seam on each piece.'};
+    }
+
+    const A0 = pickCtx.A.points[pickCtx.a0];
+    const A1 = pickCtx.A.points[pickCtx.a1];
+    const B0 = pickCtx.B.points[pickCtx.b0];
+    const B1 = pickCtx.B.points[pickCtx.b1];
+
+    const directMatch = dist(A0, B0) <= cmToPxAbs(0.12) && dist(A1, B1) <= cmToPxAbs(0.12);
+    const reverseMatch = dist(A0, B1) <= cmToPxAbs(0.12) && dist(A1, B0) <= cmToPxAbs(0.12);
+
+    if(!directMatch && !reverseMatch){
+      return {error:'Combine failed — the two selected seam endpoints are not aligned. Reset, Merge the pieces again, then Combine.'};
+    }
+
+    let stitched = stitchAlignedPiecesToOneOutline(pickCtx);
+
+    if(!stitched || !stitched.mergedPoints || stitched.mergedPoints.length < 3){
+      return {error:'Could not trace one outline around both pieces. Reset, Merge, then Combine again.'};
+    }
+
+    const probe = {
+      points: stitched.mergedPoints.map(p=>({x:p.x, y:p.y})),
+      segCurve: stitched.segCurve || [],
+      segControl: stitched.segControl || [],
+      edgeSeam: stitched.edgeSeam || [],
+      closed: true
+    };
+    padClosedShapeSegments(probe);
+
+    if(shapeSelfIntersects(probe)){
+      const unionPts = mergeUnionOutlineFromShapes(pickCtx.A, pickCtx.B);
+      if(unionPts && unionPts.length >= 3){
+        const areaA = Math.abs(signedArea(pickCtx.A.points));
+        const areaB = Math.abs(signedArea(pickCtx.B.points));
+        const areaUnion = Math.abs(signedArea(unionPts));
+        if(areaUnion >= (areaA + areaB) * 0.58){
+          const unionResult = mergeCombineOutlineFromUnion(
+            pickCtx.A, pickCtx.B, unionPts,
+            pickCtx.Pa1, pickCtx.Pa2,
+            pickCtx.a0, pickCtx.a1, pickCtx.b0, pickCtx.b1
+          );
+          if(unionResult && unionResult.mergedPoints && unionResult.mergedPoints.length >= 3){
+            const unionProbe = {
+              points: unionResult.mergedPoints,
+              segCurve: unionResult.segCurve || [],
+              segControl: unionResult.segControl || [],
+              edgeSeam: unionResult.edgeSeam || [],
+              closed: true
+            };
+            padClosedShapeSegments(unionProbe);
+            if(!shapeSelfIntersects(unionProbe)) stitched = unionResult;
+          }
+        }
+      }
+    }
+
+    const finalProbe = {
+      points: stitched.mergedPoints,
+      segCurve: stitched.segCurve || [],
+      segControl: stitched.segControl || [],
+      edgeSeam: stitched.edgeSeam || [],
+      closed: true
+    };
+    padClosedShapeSegments(finalProbe);
+
+    if(shapeSelfIntersects(finalProbe)){
+      return {error:'Combine crossed the outline. Reset the merge and select only the two corners at the ends of the shared seam.'};
+    }
+
+    const areaA = Math.abs(signedArea(pickCtx.A.points));
+    const areaB = Math.abs(signedArea(pickCtx.B.points));
+    const areaMerged = Math.abs(signedArea(stitched.mergedPoints));
+
+    if(areaMerged < (areaA + areaB) * 0.58){
+      return {error:'Combine did not produce the full outer outline. Reset, Merge the pieces, and Combine using the shared seam.'};
+    }
+
+    const merged = newShape(stitched.mergedPoints, true);
+    merged.points = stitched.mergedPoints.map(p=>({x:p.x, y:p.y}));
+    merged.segCurve = stitched.segCurve || [];
+    merged.segControl = stitched.segControl || [];
+    merged.edgeSeam = stitched.edgeSeam || [];
+    merged.pointGrades = stitched.pointGrades || [];
+    merged.cornerStyles = stitched.cornerStyles || [];
+    padClosedShapeSegments(merged);
+
+    while(merged.pointGrades.length < merged.points.length) merged.pointGrades.push(emptyPointGrade());
+    while(merged.cornerStyles.length < merged.points.length) merged.cornerStyles.push('miter');
+
+    ensurePointGradeSamples(merged);
+    ensureGradePointExcluded(merged);
+
+    merged.internalLines = (pickCtx.A.internalLines||[]).map(l=>JSON.parse(JSON.stringify(l)))
+      .concat((pickCtx.B.internalLines||[]).map(l=>JSON.parse(JSON.stringify(l))));
+    merged.notches = (pickCtx.A.notches||[]).map(nt=>({...nt}))
+      .concat((pickCtx.B.notches||[]).map(nt=>({...nt})));
+    merged.buttonPoints = (pickCtx.A.buttonPoints||[]).map(bp=>({...bp}))
+      .concat((pickCtx.B.buttonPoints||[]).map(bp=>({...bp})));
+
+    stripInternalLinesOnSeam(merged, pickCtx.Pa1, pickCtx.Pa2);
+    merged.edgeSeam = new Array(segCount(merged)).fill(null);
+    clearFullPatternSeamCache(merged);
+
+    merged.pieceInfo = {...(pickCtx.A.pieceInfo || {fabric:'', ply:1, cutQty:1})};
+    merged.grainline = defaultGrainline(merged.points);
+    merged.label = 'Piece '+merged.id;
+    merged.color = pickCtx.A.color;
+    merged.combinedFrom = [pickCtx.A.id, pickCtx.B.id];
+
+    const bPreMerge = pickCtx.B.mergeJoinBeforeSnapshot
+      ? JSON.parse(JSON.stringify(pickCtx.B.mergeJoinBeforeSnapshot))
+      : (state.merge && state.merge.bUndoSnapshot
+        ? JSON.parse(JSON.stringify(state.merge.bUndoSnapshot)) : null);
+
+    merged.uncombinePair = {
+      a: snapshotShapeForMergeRestore(pickCtx.A),
+      b: snapshotShapeForMergeRestore(pickCtx.B),
+      bPreMerge,
+      aSeam: [pickCtx.a0, pickCtx.a1],
+      bSeam: [pickCtx.b0, pickCtx.b1],
+      crissCross: false
+    };
+
+    clearMergePartnership(pickCtx.A, pickCtx.B);
+    state.shapes = state.shapes.filter(s=>s.id !== pickCtx.A.id && s.id !== pickCtx.B.id);
+    state.shapes.push(merged);
+
+    return merged;
+  }
+
   function runDoMergeCombine(){
-    const m = state.merge;
-    if(!mergePanelReady(m)){ m.mergeError='Pick two corners on each piece (shared edge), then Combine.'; render(); return; }
+    let m = state.merge;
+    syncMergePanelFromShapes();
+    m = state.merge;
+    if(!mergeCombineReady(m)){
+      m.mergeError = m.aIdx.length === 2 && m.bIdx.length === 2 && !m.joined
+        ? 'Pieces are picked — click <b>Merge</b> to stick them, then <b>Combine</b> to weld one outline.'
+        : 'Click <b>Merge</b> first (stick pieces), then <b>Combine</b>.';
+      render();
+      return;
+    }
     m.mergeError = null;
-    const ctx = computeMergeAlignFromPicks(m);
-    if(ctx.error){ m.mergeError = ctx.error; render(); return; }
-    if(!m.joined) mergeJoinPiecesInPlace(ctx);
-    const merged = mergeCombineIntoOnePiece(ctx);
-    state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null};
-    state.selectedShapeId = merged.id;
-    render();
+    try{
+      const ctx0 = computeMergeAlignFromPicks(m);
+      if(ctx0.error){ state.merge.mergeError = ctx0.error; render(); return; }
+      let merged = mergeCombineStuckAsMerged(ctx0);
+      if(!merged){
+        state.merge.mergeError = 'Combine failed — try Reset, re-pick the seam, Merge, then Combine.';
+        render();
+        return;
+      }
+      if(merged.error){
+        state.merge.mergeError = merged.error;
+        render();
+        return;
+      }
+      state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null,combineTouch:[],unmergePick:null};
+      state.selectedShapeId = merged.id;
+      render();
+    }catch(err){
+      console.error('runDoMergeCombine', err);
+      state.merge.mergeError = 'Combine failed: ' + (err && err.message ? err.message : 'unexpected error');
+      render();
+    }
   }
   function runResetMerge(){
     const m = state.merge;
     const pair = resolveMergePairForUnmerge();
     if(pair) clearMergePartnership(pair.A, pair.B);
-    state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null};
+    state.merge = {aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,mergeError:null,movingBId:null,bUndoSnapshot:null,combineTouch:[],unmergePick:null};
     render();
   }
   function runDoUncombine(){
@@ -1714,7 +2866,9 @@
       joined: true,
       mergeError: null,
       movingBId,
-      bUndoSnapshot: bUndo
+      bUndoSnapshot: bUndo,
+      combineTouch: [],
+      unmergePick: null
     };
     return A;
   }
@@ -1724,54 +2878,73 @@
     if(!A || !B) return {error:'Pieces not found.'};
     if(m.joined && A.mergePartnerId===B.id && B.mergePartnerId===A.id
       && A.mergeSeamCorners && B.mergeSeamCorners){
-      const a0 = A.mergeSeamCorners[0], a1 = A.mergeSeamCorners[1];
-      const b0 = B.mergeSeamCorners[0], b1 = B.mergeSeamCorners[1];
-      const Pa1 = A.points[a0], Pa2 = A.points[a1];
+      const aPick0 = A.mergeSeamCorners[0], aPick1 = A.mergeSeamCorners[1];
+      const bPick0 = B.mergeSeamCorners[0], bPick1 = B.mergeSeamCorners[1];
+      if(!mergeSeamPicksValid(A, aPick0, aPick1)) return {error:'Piece A seam corners invalid — Reset merge and pick the shared edge again.'};
+      if(!mergeSeamPicksValid(B, bPick0, bPick1)) return {error:'Piece B seam corners invalid — Reset merge and pick the shared edge again.'};
+      const Pa1 = A.points[aPick0], Pa2 = A.points[aPick1];
       const lenA = Math.hypot(Pa2.x - Pa1.x, Pa2.y - Pa1.y);
-      const lenB = Math.hypot(B.points[b1].x - B.points[b0].x, B.points[b1].y - B.points[b0].y);
+      const lenB = Math.hypot(B.points[bPick1].x - B.points[bPick0].x, B.points[bPick1].y - B.points[bPick0].y);
       const unmatchedEdge = Math.abs(lenA - lenB) > cmToPxAbs(0.08);
-      const crissCross = !!(A.mergeCrissCross || B.mergeCrissCross);
-      return {A, B, a0, a1, b0, b1, Pa1, Pa2, alignPt: p=>({x:p.x,y:p.y}), crissCross, unmatchedEdge};
+      return {
+        A, B, a0:aPick0, a1:aPick1, b0:bPick0, b1:bPick1,
+        Pa1, Pa2, alignPt: p=>({x:p.x,y:p.y}), crissCross:false, unmatchedEdge
+      };
     }
-    const a0 = m.aIdx[0], a1 = m.aIdx[1];
-    let b0 = m.bIdx[0], b1 = m.bIdx[1];
-    if(adjacentEdgeIndex(A, a0, a1)===null) return {error:'Selected points must be adjacent (form a single edge) on piece A.'};
-    if(Math.sign(signedArea(A.points)) !== Math.sign(signedArea(B.points))){
-      const rev = reversedShapeData(B);
-      B.points = rev.points;
-      B.segCurve = rev.segCurve;
-      B.segControl = rev.segControl;
-      B.edgeSeam = rev.edgeSeam;
-      B.pointGrades = rev.pointGrades;
-      B.cornerStyles = rev.cornerStyles;
-      const n = B.points.length;
-      b0 = (n - 1) - m.bIdx[0];
-      b1 = (n - 1) - m.bIdx[1];
-    }
-    if(adjacentEdgeIndex(B, b0, b1)===null) return {error:'Selected points must be adjacent (form a single edge) on piece B.'};
-    const Pa1 = A.points[a0], Pa2 = A.points[a1];
-    const Pb1 = B.points[b0], Pb2 = B.points[b1];
-    const lenA = Math.hypot(Pa2.x - Pa1.x, Pa2.y - Pa1.y);
+    const aPick0 = m.aIdx[0], aPick1 = m.aIdx[1];
+    const bPick0 = m.bIdx[0], bPick1 = m.bIdx[1];
+    if(!mergeSeamPicksValid(A, aPick0, aPick1)) return {error:'On piece A pick two corners on the shared seam (adjacent points, or top and bottom of that seam line).'};
+    if(!mergeSeamPicksValid(B, bPick0, bPick1)) return {error:'On piece B pick two corners on the shared seam (adjacent points, or top and bottom of that seam line).'};
+    const stick = mergeStickAlignFromPickOrder(A, B, aPick0, aPick1, bPick0, bPick1);
+    if(!stick) return {error:'Could not align pieces — check seam picks.'};
+    const lenA = Math.hypot(stick.Pa2.x - stick.Pa1.x, stick.Pa2.y - stick.Pa1.y);
+    const Pb2 = B.points[bPick1], Pb1 = B.points[bPick0];
     const lenB = Math.hypot(Pb2.x - Pb1.x, Pb2.y - Pb1.y);
     const unmatchedEdge = Math.abs(lenA - lenB) > cmToPxAbs(0.08);
-    const baseAlign = pickMergeAlignTransform(Pb1, Pb2, Pa1, Pa2);
-    const alignPt = mergeAlignWithOutwardPlacement(baseAlign, Pa1, Pa2, A.points, B.points);
-    const crissCross = mergeEdgeClickOpposite(A, a0, a1, B, b0, b1);
-    return {A, B, a0, a1, b0, b1, Pa1, Pa2, alignPt, crissCross, unmatchedEdge};
+    const mergeRef = stick.iA != null && stick.iB != null ? {iA:stick.iA, iB:stick.iB} : null;
+    return {
+      A, B, a0:aPick0, a1:aPick1, b0:bPick0, b1:bPick1,
+      Pa1:stick.Pa1, Pa2:stick.Pa2, alignPt:stick.alignPt,
+      crissCross:false, unmatchedEdge, needsWindingFlip:false, mergeRef
+    };
+  }
+  function applyMergeWindingFlip(shape){
+    if(!shape) return;
+    const rev = reversedShapeData(shape);
+    shape.points = rev.points;
+    shape.segCurve = rev.segCurve;
+    shape.segControl = rev.segControl;
+    shape.edgeSeam = rev.edgeSeam;
+    shape.pointGrades = rev.pointGrades;
+    shape.cornerStyles = rev.cornerStyles;
+    ensurePointGradeSamples(shape);
+    ensureGradePointExcluded(shape);
+    shape.points.forEach((p, pi)=>{
+      if(isCornerGradeExcluded(shape, pi)) shape.pointGradeSamples[pi] = {x:p.x, y:p.y};
+    });
+    invalidatePointGradeBridge(shape);
+    clearFullPatternSeamCache(shape);
   }
   function mergeJoinPiecesInPlace(ctx){
+    padClosedShapeSegments(ctx.A);
+    padClosedShapeSegments(ctx.B);
     const b0 = ctx.b0, b1 = ctx.b1;
     const Pb1 = ctx.B.points[b0], Pb2 = ctx.B.points[b1];
-    const baseAlign = pickMergeAlignTransform(Pb1, Pb2, ctx.Pa1, ctx.Pa2);
+    const dstA = ctx.Pa1;
+    const dstB = ctx.Pa2;
+    if(ctx.mergeRef){
+      ctx.A.mergeRefIA = ctx.mergeRef.iA;
+      ctx.B.mergeRefIB = ctx.mergeRef.iB;
+    }
     const cA = polygonCentroid(ctx.A.points);
-    const cB = polygonCentroid(ctx.B.points.map(baseAlign));
+    const cB = polygonCentroid(ctx.B.points.map(ctx.alignPt));
     ctx.B.mergeJoinHadReflect = lineSide(cA, ctx.Pa1, ctx.Pa2) * lineSide(cB, ctx.Pa1, ctx.Pa2) > 0;
     ctx.B.mergeJoinBeforeSnapshot = snapshotShapeForMergeRestore(ctx.B);
     ctx.B.mergeJoinRigidUndo = {
       srcA: {x:Pb1.x, y:Pb1.y},
       srcB: {x:Pb2.x, y:Pb2.y},
-      dstA: {x:ctx.Pa1.x, y:ctx.Pa1.y},
-      dstB: {x:ctx.Pa2.x, y:ctx.Pa2.y}
+      dstA: {x:dstA.x, y:dstA.y},
+      dstB: {x:dstB.x, y:dstB.y}
     };
     ctx.B.mergeJoinIsMovingPiece = true;
     ctx.A.mergeJoinAnchor = true;
@@ -1781,62 +2954,1321 @@
       state.merge.bUndoSnapshot = undoSnap;
     }
     applyPointMapToShape(ctx.B, ctx.alignPt);
+    ctx.A.mergeSeamPickEnds = [ctx.a0, ctx.a1];
     ctx.A.mergePartnerId = ctx.B.id;
     ctx.B.mergePartnerId = ctx.A.id;
     ctx.A.mergeSeamCorners = [ctx.a0, ctx.a1];
     ctx.B.mergeSeamCorners = [ctx.b0, ctx.b1];
-    ctx.A.mergeCrissCross = ctx.crissCross;
-    ctx.B.mergeCrissCross = ctx.crissCross;
+    ctx.A.mergeCrissCross = false;
+    ctx.B.mergeCrissCross = false;
+    delete ctx.A.mergeCombineSeamCorners;
+  }
+  /** Outline weld prep — runs on <b>Combine</b> only (not on Merge stick). */
+  function mergePreparePiecesForCombine(ctx){
+    if(!ctx || !ctx.A || !ctx.B) return ctx;
+    let a0 = ctx.a0, a1 = ctx.a1;
+    try{
+      const seamCorners = mergeEnsureAnchorVerticesFromBSeam(ctx.A, a0, a1, ctx.B, ctx.b0, ctx.b1);
+      a0 = seamCorners.a0;
+      a1 = seamCorners.a1;
+    }catch(err){
+      console.warn('mergeEnsureAnchorVerticesFromBSeam', err);
+    }
+    mergeSnapSeamRunVerticesToAnchor(ctx.A, a0, a1, ctx.B, ctx.b0, ctx.b1);
+    try{
+      const combineA = mergeResolveCombineSeamOnA(ctx.A, a0, a1, ctx.B, ctx.b0, ctx.b1);
+      if(combineA) ctx.A.mergeCombineSeamCorners = combineA;
+    }catch(_e){}
+    ctx.A.mergeSeamCorners = [a0, a1];
+    const res = Object.assign({}, ctx, {a0, a1});
+    res.Pa1 = ctx.A.points[ctx.a0];
+    res.Pa2 = ctx.A.points[ctx.a1];
+    return res;
+  }
+  function padClosedShapeSegments(shape){
+    if(!shape || !shape.points || !shape.points.length) return;
+    if(!shape.segCurve) shape.segCurve = [];
+    if(!shape.segControl) shape.segControl = [];
+    if(!shape.edgeSeam) shape.edgeSeam = [];
+    const sc = segCount(shape);
+    while(shape.segCurve.length < sc){ shape.segCurve.push(false); shape.segControl.push(null); shape.edgeSeam.push(null); }
+    if(shape.segCurve.length > sc){
+      shape.segCurve.length = sc;
+      shape.segControl.length = sc;
+      shape.edgeSeam.length = sc;
+    }
+  }
+  /** Keep vertex-linked arrays aligned after dart (or any point-count change). */
+  function resyncShapeVertexMetadata(shape){
+    if(!shape || !shape.points) return;
+    padClosedShapeSegments(shape);
+    ensureGradePointExcluded(shape);
+    ensurePointGradeSamples(shape);
+    ensurePointGradeBridge(shape);
+    if(!shape.pointGrades || shape.pointGrades.length !== shape.points.length){
+      const prev = shape.pointGrades || [];
+      shape.pointGrades = shape.points.map((_, i) =>
+        (prev[i] && prev[i].length) ? prev[i].map(g=>({...g})) : emptyPointGrade());
+    }
+    if(!shape.cornerStyles || shape.cornerStyles.length !== shape.points.length){
+      const prev = shape.cornerStyles || [];
+      shape.cornerStyles = shape.points.map((_, i) => prev[i] || 'miter');
+    }
+    invalidatePointGradeBridge(shape);
+    ensureShapeFeatureGrades(shape);
+  }
+  function mergeDartPatchOntoShape(shape, patch){
+    shape.points = patch.points;
+    shape.segCurve = patch.segCurve;
+    shape.segControl = patch.segControl;
+    if(patch.pointGrades) shape.pointGrades = patch.pointGrades;
+    if(patch.pointGradeExcluded) shape.pointGradeExcluded = patch.pointGradeExcluded;
+    if(patch.pointGradeSamples) shape.pointGradeSamples = patch.pointGradeSamples;
+    if(patch.pointGradeBridge) shape.pointGradeBridge = patch.pointGradeBridge;
+    if(patch.cornerStyles) shape.cornerStyles = patch.cornerStyles;
+    if(patch.edgeSeam) shape.edgeSeam = patch.edgeSeam;
+    if(patch.notches) shape.notches = patch.notches;
+    if(patch.foldEdge != null) shape.foldEdge = patch.foldEdge;
+    resyncShapeVertexMetadata(shape);
+  }
+  function pushMergeStitchEdge(dst, srcCurve, srcCtrl, srcSeam, srcIdx){
+    dst.segCurve.push(!!srcCurve[srcIdx]);
+    const c = srcCtrl[srcIdx];
+    if(!c) dst.segControl.push(null);
+    else if(Array.isArray(c)) dst.segControl.push([{...c[0]},{...c[1]}]);
+    else dst.segControl.push({...c});
+    dst.edgeSeam.push(srcSeam[srcIdx] != null ? srcSeam[srcIdx] : null);
+  }
+  function pushMergeStraightEdge(dst){
+    dst.segCurve.push(false);
+    dst.segControl.push(null);
+    dst.edgeSeam.push(null);
+  }
+  /**
+   * A ends where the long B chain meets A. Continue along B forward or reversed so the next edge
+   * is the real boundary curve, not a chord across the piece (criss-cross / opposite walks).
+   */
+  function spliceBChainOntoRing(dataA, dataB){
+    const n = dataB.points.length;
+    if(n < 2){
+      return {
+        innerPts: [],
+        innerGrades: [],
+        innerStyles: [],
+        bSegs: {segCurve:[], segControl:[], edgeSeam:[]}
+      };
+    }
+    const endA = dataA.points[dataA.points.length - 1];
+    const d0 = dist(endA, dataB.points[0]);
+    const dL = dist(endA, dataB.points[n - 1]);
+    const attachAtStart = d0 <= dL;
+    const bSegs = {segCurve:[], segControl:[], edgeSeam:[]};
+    if(attachAtStart){
+      const innerPts = dataB.points.slice(1, Math.max(1, n - 1));
+      const innerGrades = dataB.pointGrades.slice(1, Math.max(1, n - 1));
+      const innerStyles = dataB.cornerStyles.slice(1, Math.max(1, n - 1));
+      for(let i=0; i<dataB.segCurve.length; i++) pushMergeStitchEdge(bSegs, dataB.segCurve, dataB.segControl, dataB.edgeSeam, i);
+      return {innerPts, innerGrades, innerStyles, bSegs};
+    }
+    const innerPts = [], innerGrades = [], innerStyles = [];
+    for(let i=n-2; i>=1; i--){
+      innerPts.push(dataB.points[i]);
+      innerGrades.push(dataB.pointGrades[i]);
+      innerStyles.push(dataB.cornerStyles[i]);
+    }
+    if(n >= 2) pushMergeStitchEdge(bSegs, dataB.segCurve, dataB.segControl, dataB.edgeSeam, n - 2);
+    for(let i=n-3; i>=1; i--) pushMergeStitchEdge(bSegs, dataB.segCurve, dataB.segControl, dataB.edgeSeam, i);
+    pushMergeStitchEdge(bSegs, dataB.segCurve, dataB.segControl, dataB.edgeSeam, 0);
+    return {innerPts, innerGrades, innerStyles, bSegs};
+  }
+  function buildMergeRingEdgeData(dataA, bSegs, extraSeamSteps){
+    const dst = {segCurve:[], segControl:[], edgeSeam:[]};
+    for(let i=0; i<dataA.segCurve.length; i++) pushMergeStitchEdge(dst, dataA.segCurve, dataA.segControl, dataA.edgeSeam, i);
+    for(let si=0; si<extraSeamSteps; si++) pushMergeStraightEdge(dst);
+    for(let i=0; i<bSegs.segCurve.length; i++){
+      dst.segCurve.push(bSegs.segCurve[i]);
+      dst.segControl.push(bSegs.segControl[i]);
+      dst.edgeSeam.push(bSegs.edgeSeam[i]);
+    }
+    return dst;
+  }
+  function dedupeClosedMergeRing(pts, segCurve, segControl, edgeSeam, pointGrades, cornerStyles, eps){
+    if(!pts || pts.length < 3) return;
+    let guard = 0;
+    while(guard++ < pts.length + 4){
+      let removed = false;
+      for(let i=0; i<pts.length; i++){
+        const j = (i+1) % pts.length;
+        if(dist(pts[i], pts[j]) > eps) continue;
+        if(pts.length <= 3) return;
+        const prev = pts[(i - 1 + pts.length) % pts.length];
+        const nxt = pts[(j + 1) % pts.length];
+        const bulgeI = distPointToSegment(pts[i], prev, nxt);
+        const bulgeJ = distPointToSegment(pts[j], prev, nxt);
+        if(Math.max(bulgeI, bulgeJ) > cmToPxAbs(0.025)) continue;
+        pts.splice(j, 1);
+        if(i < pointGrades.length) pointGrades.splice(j, 1);
+        if(i < cornerStyles.length) cornerStyles.splice(j, 1);
+        if(i < segCurve.length){
+          segCurve.splice(i, 1);
+          segControl.splice(i, 1);
+          edgeSeam.splice(i, 1);
+        }
+        removed = true;
+        break;
+      }
+      if(!removed) break;
+    }
+    const n = pts.length;
+    while(segCurve.length < n){ pushMergeStraightEdge({segCurve, segControl, edgeSeam}); }
+    if(segCurve.length > n){
+      segCurve.length = n;
+      segControl.length = n;
+      edgeSeam.length = n;
+    }
+  }
+  /** Fit a cubic to the true drawn edge (includes full-pattern bridge arcs). */
+  /** When combine ring skips boundary indices (e.g. notch valley), fit a cubic along the true sub-path. */
+  function mergeFitBoundarySubpath(shape, fromIdx, toIdx, mapPt){
+    const path = shortBoundaryPathIndices(shape, fromIdx, toIdx);
+    if(path.length < 3) return null;
+    const pa = mapPt(shape.points[fromIdx]), pb = mapPt(shape.points[toIdx]);
+    let maxBulge = 0, bulgePt = null;
+    for(let j=0; j<path.length - 1; j++){
+      const ei = adjacentEdgeIndex(shape, path[j], path[j + 1]);
+      if(ei == null) continue;
+      for(let k=1; k<20; k++){
+        const p = edgePointAndNormalOutward(shape, ei, k / 20).point;
+        const bulge = distPointToSegment(p, pa, pb);
+        if(bulge > maxBulge){ maxBulge = bulge; bulgePt = p; }
+      }
+    }
+    if(maxBulge < cmToPxAbs(0.04) || !bulgePt) return null;
+    let seam = null;
+    for(let j=0; j<path.length - 1; j++){
+      const ei = adjacentEdgeIndex(shape, path[j], path[j + 1]);
+      if(ei != null && shape.edgeSeam[ei] != null){ seam = shape.edgeSeam[ei]; break; }
+    }
+    const c1 = {x: pa.x + (bulgePt.x - pa.x) * 0.68, y: pa.y + (bulgePt.y - pa.y) * 0.68};
+    const c2 = {x: pb.x + (bulgePt.x - pb.x) * 0.68, y: pb.y + (bulgePt.y - pb.y) * 0.68};
+    return {curve:true, control:[c1, c2], seam};
+  }
+  function mergeFitCurveFromEdgeSample(shape, ei, fromIdx, toIdx, mapPt, backward){
+    const pa = mapPt(shape.points[fromIdx]), pb = mapPt(shape.points[toIdx]);
+    const steps = 28;
+    let maxBulge = 0, bulgePt = null;
+    for(let k=1; k<steps; k++){
+      const p = edgePointAndNormalOutward(shape, ei, k / steps).point;
+      const bulge = distPointToSegment(p, pa, pb);
+      if(bulge > maxBulge){ maxBulge = bulge; bulgePt = p; }
+    }
+    if(maxBulge < cmToPxAbs(0.05) || !bulgePt) return null;
+    const c1 = {x: pa.x + (bulgePt.x - pa.x) * 0.68, y: pa.y + (bulgePt.y - pa.y) * 0.68};
+    const c2 = {x: pb.x + (bulgePt.x - pb.x) * 0.68, y: pb.y + (bulgePt.y - pb.y) * 0.68};
+    const seam = shape.edgeSeam[ei];
+    const s = seam != null ? seam : null;
+    return backward ? {curve:true, control:[c2, c1], seam:s} : {curve:true, control:[c1, c2], seam:s};
+  }
+  function mergePieceEdgeMeta(shape, fromIdx, toIdx, mapPt){
+    mapPt = mapPt || (p=>({x:p.x, y:p.y}));
+    const nn = shape.points.length;
+    let ei = null, backward = false;
+    if((fromIdx+1)%nn===toIdx){ ei = fromIdx; backward = false; }
+    else if((toIdx+1)%nn===fromIdx){ ei = toIdx; backward = true; }
+    if(ei===null){
+      const span = mergeFitBoundarySubpath(shape, fromIdx, toIdx, mapPt);
+      return span || {curve:false, control:null, seam:null};
+    }
+    const pa = mapPt(shape.points[fromIdx]), pb = mapPt(shape.points[toIdx]);
+    const curve = !!shape.segCurve[ei];
+    const c = shape.segControl[ei];
+    let control = null;
+    if(c){
+      if(Array.isArray(c)){
+        const h0 = mapPt(c[0]), h1 = mapPt(c[1]);
+        control = backward ? [h1, h0] : [h0, h1];
+      } else if(backward && curve) control = straightCubicControls(pa, pb);
+      else control = mapPt(c);
+    }
+    if(curve && control) return {curve:true, control, seam: shape.edgeSeam[ei] != null ? shape.edgeSeam[ei] : null};
+    const fit = mergeFitCurveFromEdgeSample(shape, ei, fromIdx, toIdx, mapPt, backward);
+    if(fit) return fit;
+    return {curve, control, seam: shape.edgeSeam[ei] != null ? shape.edgeSeam[ei] : null};
+  }
+  function mergePointOnSharedSeamInterior(p, P1, P2){
+    if(!p || !P1 || !P2) return false;
+    const seamEps = cmToPxAbs(0.11);
+    const endEps = cmToPxAbs(0.08);
+    if(dist(p, P1) <= endEps || dist(p, P2) <= endEps) return false;
+    return distPointToSegment(p, P1, P2) <= seamEps;
+  }
+  /** Corner indices on the short picked seam run only (not every point near the Pa1–Pa2 line). */
+  function mergeSeamRunInteriorIndexSet(shape, c0, c1){
+    if(!shape || c0 == null || c1 == null) return new Set();
+    const short = shortBoundaryPathIndices(shape, c0, c1);
+    if(short.length < 3) return new Set();
+    const interior = new Set();
+    for(let i=1; i<short.length-1; i++) interior.add(short[i]);
+    return interior;
+  }
+  function mergeVertexIsPickedSeamInterior(shape, idx, c0, c1, P1, P2){
+    if(!shape || idx == null) return false;
+    if(!mergeSeamRunInteriorIndexSet(shape, c0, c1).has(idx)) return false;
+    const p = shape.points[idx];
+    return mergePointOnSharedSeamInterior(p, P1, P2);
+  }
+  function mergeCollectSeamInteriorWorldPoints(A, a0, a1, B, b0, b1){
+    const pts = [];
+    const pushPt = p=>{
+      if(!p) return;
+      if(pts.some(q=> dist(q, p) <= cmToPxAbs(0.04))) return;
+      pts.push({x:p.x, y:p.y});
+    };
+    mergeSeamRunInteriorIndexSet(A, a0, a1).forEach(i=> pushPt(A.points[i]));
+    mergeSeamRunInteriorIndexSet(B, b0, b1).forEach(i=> pushPt(B.points[i]));
+    return pts;
+  }
+  /** Middle corners on the picked short seam (kept on the combined outline along the weld). */
+  function mergeSeamMidpointTagsToInsert(A, aSeam0, aSeam1, Pa1){
+    const path = shortBoundaryPathIndices(A, aSeam0, aSeam1);
+    if(path.length < 3) return [];
+    const mids = [];
+    for(let i=1; i<path.length-1; i++){
+      const idx = path[i];
+      mids.push({
+        pt: {x:A.points[idx].x, y:A.points[idx].y},
+        t: dist(A.points[idx], Pa1),
+        side: 'A',
+        idx,
+        grade: A.pointGrades[idx].map(g=>({...g})),
+        style: A.cornerStyles[idx]
+      });
+    }
+    mids.sort((a,b)=> b.t - a.t);
+    return mids;
+  }
+  function mergePickedSeamMidpointTagsAll(A, aSeam0, aSeam1, B, bSeam0, bSeam1, Pa1){
+    const vtxEps = cmToPxAbs(0.04);
+    const mids = mergeSeamMidpointTagsToInsert(A, aSeam0, aSeam1, Pa1);
+    if(B && bSeam0 != null && bSeam1 != null){
+      mergeSeamMidpointTagsToInsert(B, bSeam0, bSeam1, Pa1).forEach(m=>{
+        if(!mids.some(x=> dist(x.pt, m.pt) <= vtxEps)) mids.push(m);
+      });
+    }
+    mids.sort((a,b)=> b.t - a.t);
+    return mids;
+  }
+  /** Insert seam middle corners on the ring segment at the A↔B weld (not at the polygon tail). */
+  function mergeSplicePickedSeamMidsIntoRing(ringPts, ringTags, mids, Pa1, Pa2){
+    if(!mids.length || !ringPts.length) return;
+    const vtxEps = cmToPxAbs(0.04);
+    const n = ringPts.length;
+    let bestEdge = -1, bestScore = Infinity;
+    for(let i=0; i<n; i++){
+      const cur = ringTags[i], nxt = ringTags[(i+1)%n];
+      let score = distPointToSegment(ringPts[i], Pa1, Pa2) + distPointToSegment(ringPts[(i+1)%n], Pa1, Pa2);
+      if(cur && nxt && cur.side && nxt.side && cur.side !== nxt.side) score -= cmToPxAbs(0.08);
+      if(score < bestScore){ bestScore = score; bestEdge = i; }
+    }
+    if(bestEdge < 0) return;
+    let insertAt = bestEdge + 1;
+    const ordered = mids.slice().sort((a,b)=> a.t - b.t);
+    for(const mid of ordered){
+      if(ringPts.some(p=> dist(p, mid.pt) <= vtxEps)) continue;
+      ringPts.splice(insertAt, 0, {x:mid.pt.x, y:mid.pt.y});
+      ringTags.splice(insertAt, 0, {
+        side:mid.side, idx:mid.idx, grade:mid.grade, style:mid.style
+      });
+      insertAt++;
+    }
+  }
+  function mergeRingTagIndex(tags, side, idx){
+    if(!tags) return -1;
+    for(let i=0; i<tags.length; i++) if(tags[i].side === side && tags[i].idx === idx) return i;
+    return -1;
+  }
+  /** Re-add boundary vertices dropped while stitching (e.g. notch peaks near the join). */
+  function mergeAugmentStitchWithPathVertices(mergedPoints, tags, A, pathA, B, pathB, Pa1, Pa2, aSeam0, aSeam1, bSeam0, bSeam1){
+    const vtxEps = cmToPxAbs(0.035);
+    const pending = [];
+    const collectFromPath = (shape, path, side, c0, c1)=>{
+      if(!path || path.length < 2) return;
+      for(let pi=0; pi<path.length; pi++){
+        const idx = path[pi];
+        if(mergeVertexIsPickedSeamInterior(shape, idx, c0, c1, Pa1, Pa2)) continue;
+        const pt = shape.points[idx];
+        if(mergedPoints.some(p=> dist(p, pt) <= vtxEps)) continue;
+        const prevIdx = path[pi === 0 ? path.length - 1 : pi - 1];
+        const nextIdx = path[(pi + 1) % path.length];
+        const iPrev = mergeRingTagIndex(tags, side, prevIdx);
+        const iNext = mergeRingTagIndex(tags, side, nextIdx);
+        if(iPrev < 0 || iNext < 0) continue;
+        const insertAt = iPrev + 1;
+        pending.push({
+          insertAt,
+          pt: {x:pt.x, y:pt.y},
+          tag: {
+            side, idx,
+            grade: shape.pointGrades[idx].map(g=>({...g})),
+            style: shape.cornerStyles[idx]
+          }
+        });
+      }
+    };
+    collectFromPath(A, pathA, 'A', aSeam0, aSeam1);
+    collectFromPath(B, pathB, 'B', bSeam0, bSeam1);
+    pending.sort((a,b)=> b.insertAt - a.insertAt);
+    pending.forEach(entry=>{
+      mergedPoints.splice(entry.insertAt, 0, entry.pt);
+      tags.splice(entry.insertAt, 0, entry.tag);
+    });
+  }
+  function mergeInsertPickedSeamMidpoints(mergedPoints, tags, A, aSeam0, aSeam1, B, bSeam0, bSeam1, Pa1, Pa2){
+    const mids = mergePickedSeamMidpointTagsAll(A, aSeam0, aSeam1, B, bSeam0, bSeam1, Pa1);
+    if(!mids.length) return;
+    mergeSplicePickedSeamMidsIntoRing(mergedPoints, tags, mids, Pa1, Pa2);
+  }
+  function mergeAppendPickedSeamMidsToVertexRing(ring, A, aSeam0, aSeam1, B, bSeam0, bSeam1, Pa1, Pa2){
+    if(!ring || !ring.length) return ring;
+    const pts = ring.map(r=> r.p);
+    const tags = ring.map(r=>({side:r.side, idx:r.idx, grade:r.grade, style:r.style}));
+    const mids = mergePickedSeamMidpointTagsAll(A, aSeam0, aSeam1, B, bSeam0, bSeam1, Pa1);
+    mergeSplicePickedSeamMidsIntoRing(pts, tags, mids, Pa1, Pa2);
+    return pts.map((p,i)=>({
+      side: tags[i].side, idx: tags[i].idx, p,
+      grade: tags[i].grade, style: tags[i].style
+    }));
+  }
+  /** After endpoint align, weld matching nodes on multi-point shared seams so spacing stays even. */
+  function mergeSnapSeamRunVerticesToAnchor(A, a0, a1, B, b0, b1){
+    const pathA = shortBoundaryPathIndices(A, a0, a1);
+    const pathB = shortBoundaryPathIndices(B, b0, b1);
+    if(pathA.length !== pathB.length || pathA.length < 3) return;
+    for(let i=1; i<pathA.length-1; i++){
+      const pi = pathB[i], ti = pathA[i];
+      if(pi == null || ti == null) continue;
+      B.points[pi] = {x:A.points[ti].x, y:A.points[ti].y};
+    }
+    dropMergeHalvesAfterBoundaryEdit(B);
+  }
+  /** Ensure every boundary vertex between path corners is included (keeps notch / valley points). */
+  function mergeExpandBoundaryPath(shape, path, P1, P2, combineOpts){
+    if(!path || path.length < 2) return path;
+    const n = shape.points.length;
+    const forCombine = !!(combineOpts && combineOpts.forCombine);
+    const seamC0 = combineOpts && combineOpts.seamC0;
+    const seamC1 = combineOpts && combineOpts.seamC1;
+    const out = [];
+    const push = (i)=>{
+      if(i == null) return;
+      if(forCombine && seamC0 != null && mergeVertexIsPickedSeamInterior(shape, i, seamC0, seamC1, P1, P2)) return;
+      if(!out.length || out[out.length-1] !== i) out.push(i);
+    };
+    push(path[0]);
+    for(let i=1; i<path.length; i++){
+      const a = out[out.length-1], b = path[i];
+      if((a + 1) % n === b || (b + 1) % n === a){ push(b); continue; }
+      let mid = shortBoundaryPathIndices(shape, a, b);
+      if(!forCombine && P1 && P2 && mid.length > 2 && mergePathIsMostlySeam(shape, mid, P1, P2)){
+        mid = longBoundaryPathIndices(shape, a, b);
+      }
+      for(let j=1; j<mid.length; j++) push(mid[j]);
+    }
+    if(out.length > 2 && out[0] === out[out.length-1]) out.pop();
+    return out.length >= 2 ? out : path;
+  }
+  /**
+   * Combine outline: walk every polygon corner along the long outer arc (index→index+1),
+   * then splice in join-side short-arc corners (notches) and keep seam middles later.
+   * Does not use union / shortcut / mostly-seam expand heuristics.
+   */
+  function mergeCombinePointToPointPath(shape, c0, c1, P1, P2){
+    if(!shape || c0 == null || c1 == null) return [];
+    let path = longBoundaryPathIndices(shape, c0, c1);
+    path = path.filter(idx=> !mergeVertexIsPickedSeamInterior(shape, idx, c0, c1, P1, P2));
+    path = mergeIntegrateJoinSideShortArc(shape, path, c0, c1, P1, P2);
+    return path.length >= 2 ? path : longBoundaryPathIndices(shape, c0, c1);
+  }
+  /** Indices on the join-side short arc only (notch/dart bulges); never the long outer span. */
+  function mergeJoinSideShortArcIndices(shape, c0, c1, P1, P2){
+    if(!shape || c0 == null || c1 == null) return [];
+    const short = shortBoundaryPathIndices(shape, c0, c1);
+    const longSet = new Set(longBoundaryPathIndices(shape, c0, c1));
+    const out = [];
+    short.forEach(idx=>{
+      if(longSet.has(idx)) return;
+      if(mergeVertexIsPickedSeamInterior(shape, idx, c0, c1, P1, P2)) return;
+      out.push(idx);
+    });
+    return out;
+  }
+  /** Insert join-side short-arc corners at the matching seam end on the long combine walk. */
+  function mergeIntegrateJoinSideShortArc(shape, path, c0, c1, P1, P2){
+    const short = shortBoundaryPathIndices(shape, c0, c1);
+    const longSet = new Set(longBoundaryPathIndices(shape, c0, c1));
+    const byAnchor = new Map();
+    const anchorFor = idx=>{
+      if(idx === c0) return c0;
+      if(idx === c1) return c1;
+      const iShort = short.indexOf(idx);
+      if(iShort < 0) return null;
+      const d0 = Math.abs(iShort - short.indexOf(c0));
+      const d1 = Math.abs(iShort - short.indexOf(c1));
+      return d0 <= d1 ? c0 : c1;
+    };
+    short.forEach(idx=>{
+      if(longSet.has(idx)) return;
+      if(mergeVertexIsPickedSeamInterior(shape, idx, c0, c1, P1, P2)) return;
+      const anchor = anchorFor(idx);
+      if(anchor == null) return;
+      if(!byAnchor.has(anchor)) byAnchor.set(anchor, []);
+      const bucket = byAnchor.get(anchor);
+      if(!bucket.includes(idx)) bucket.push(idx);
+    });
+    byAnchor.forEach((list, anchor)=>{
+      list.sort((ia, ib)=> short.indexOf(ia) - short.indexOf(ib));
+      void anchor;
+    });
+    if(!byAnchor.size) return path;
+    const onPath = new Set(path);
+    const out = [];
+    for(let i=0; i<path.length; i++){
+      out.push(path[i]);
+      const add = byAnchor.get(path[i]);
+      if(!add) continue;
+      add.forEach(idx=>{ if(!onPath.has(idx)) out.push(idx); });
+    }
+    return out;
+  }
+  /**
+   * Combine uses the long outer arc between seam corners — notches/darts on the short join-side
+   * span (between a seam end and a seam middle) are only on that short arc and must be spliced in.
+   */
+  function mergeSpliceNearSeamOuterArc(shape, path, c0, c1, P1, P2){
+    if(!shape || !path || path.length < 2 || c0 == null || c1 == null) return path;
+    const interior = [...mergeSeamRunInteriorIndexSet(shape, c0, c1)];
+    if(!interior.length) return path;
+    const onPath = new Set(path);
+    const byAnchor = new Map();
+    const addForAnchor = (anchor, ordered)=>{
+      if(!ordered.length) return;
+      if(!byAnchor.has(anchor)) byAnchor.set(anchor, []);
+      const bucket = byAnchor.get(anchor);
+      ordered.forEach(idx=>{
+        if(onPath.has(idx) || bucket.includes(idx)) return;
+        bucket.push(idx);
+      });
+    };
+    for(const end of [c0, c1]){
+      for(const mid of interior){
+        const endToMid = shortBoundaryPathIndices(shape, end, mid);
+        const inner = [];
+        for(let si=1; si<endToMid.length-1; si++){
+          const idx = endToMid[si];
+          if(onPath.has(idx)) continue;
+          if(mergeVertexIsPickedSeamInterior(shape, idx, c0, c1, P1, P2)) continue;
+          inner.push(idx);
+        }
+        if(inner.length){
+          addForAnchor(end, inner);
+          continue;
+        }
+        const midToEnd = shortBoundaryPathIndices(shape, mid, end);
+        const innerRev = [];
+        for(let si=midToEnd.length-2; si>=1; si--){
+          const idx = midToEnd[si];
+          if(onPath.has(idx)) continue;
+          if(mergeVertexIsPickedSeamInterior(shape, idx, c0, c1, P1, P2)) continue;
+          innerRev.push(idx);
+        }
+        if(innerRev.length) addForAnchor(end, innerRev);
+      }
+    }
+    if(!byAnchor.size) return path;
+    const out = [];
+    for(let i=0; i<path.length; i++){
+      out.push(path[i]);
+      const add = byAnchor.get(path[i]);
+      if(add) add.forEach(idx=> out.push(idx));
+    }
+    return out;
+  }
+  function mergeNearSeamJoinSideIndexList(shape, c0, c1, P1, P2){
+    const coarse = mergeBestOuterBoundaryPath(shape, c0, c1, P1, P2);
+    const coarseSet = new Set(coarse);
+    const expanded = mergeExpandBoundaryPath(shape, coarse, P1, P2, {forCombine:true, seamC0:c0, seamC1:c1});
+    const fromExpand = expanded.filter(idx=> !coarseSet.has(idx));
+    const fromShort = mergeJoinSideShortArcIndices(shape, c0, c1, P1, P2);
+    const seen = new Set();
+    return fromExpand.concat(fromShort).filter(idx=>{
+      if(seen.has(idx)) return false;
+      seen.add(idx);
+      return true;
+    });
+  }
+  /** Ensure every seam-run corner (ends + middle) and join-side notch verts exist on the combined piece. */
+  function mergeEnsureSeamRunVertsOnCombinedOutline(merged, A, a0, a1, P1, P2, B, b0, b1){
+    if(!merged) return;
+    const gather = (shape, c0, c1)=>{
+      if(!shape || c0 == null || c1 == null) return [];
+      const seen = new Set();
+      const list = [];
+      const push = idx=>{
+        if(idx == null || seen.has(idx)) return;
+        seen.add(idx);
+        list.push(idx);
+      };
+      shortBoundaryPathIndices(shape, c0, c1).forEach(push);
+      mergeSeamRunInteriorIndexSet(shape, c0, c1).forEach(push);
+      mergeNearSeamJoinSideIndexList(shape, c0, c1, P1, P2).forEach(push);
+      return list;
+    };
+    const vtxEps = cmToPxAbs(0.04);
+    gather(A, a0, a1).sort((a,b)=> b - a).forEach(idx=> mergeRestoreNearSeamVertAtIndex(merged, A, idx, vtxEps));
+    gather(B, b0, b1).sort((a,b)=> b - a).forEach(idx=> mergeRestoreNearSeamVertAtIndex(merged, B, idx, vtxEps));
+  }
+  function mergeRestoreNearSeamVertAtIndex(merged, source, idx, vtxEps){
+    if(!merged || !source || idx == null) return;
+    const pt = source.points[idx];
+    if(!pt) return;
+    vtxEps = vtxEps != null ? vtxEps : cmToPxAbs(0.04);
+    if(merged.points.some(p=> dist(p, pt) <= vtxEps)) return;
+    let bestVi = -1, bestD = Infinity;
+    const n = merged.points.length;
+    for(let vi=0; vi<n; vi++){
+      const a = merged.points[vi], b = merged.points[(vi+1)%n];
+      const d = distPointToSegment(pt, a, b);
+      if(d < bestD){ bestD = d; bestVi = vi; }
+    }
+    if(bestVi < 0 || bestD > cmToPxAbs(0.55)) return;
+    insertPointAfter(merged, bestVi, {x:pt.x, y:pt.y}, null);
+    if(merged.pointGrades[bestVi + 1] && source.pointGrades[idx]){
+      merged.pointGrades[bestVi + 1] = source.pointGrades[idx].map(g=>({...g}));
+    }
+    if(merged.cornerStyles[bestVi + 1] != null && source.cornerStyles[idx]){
+      merged.cornerStyles[bestVi + 1] = source.cornerStyles[idx];
+    }
+    padClosedShapeSegments(merged);
+  }
+  /** Union / finish safety net — restore join-side corners dropped off the long combine walk. */
+  function mergeRestoreNearSeamVertsOnCombinedShape(merged, source, c0, c1, P1, P2){
+    if(!merged || !source || c0 == null || c1 == null) return;
+    const idxList = mergeNearSeamJoinSideIndexList(source, c0, c1, P1, P2);
+    if(!idxList.length) return;
+    const vtxEps = cmToPxAbs(0.04);
+    idxList.slice().sort((a,b)=> b - a).forEach(idx=> mergeRestoreNearSeamVertAtIndex(merged, source, idx, vtxEps));
+  }
+  /** Edge meta when the combined ring steps from piece A to B (or back) at the former seam. */
+  function mergeLinkEdgeMeta(cur, nxt, pathA, pathB, A, B, mapB){
+    if(cur.side === 'A' && nxt.side === 'A') return mergePieceEdgeMeta(A, cur.idx, nxt.idx);
+    if(cur.side === 'B' && nxt.side === 'B') return mergePieceEdgeMeta(B, cur.idx, nxt.idx, mapB);
+    if(cur.side === 'A' && nxt.side === 'B'){
+      const j = pathB.indexOf(nxt.idx);
+      const i0 = j > 0 ? pathB[j - 1] : (pathB.length >= 2 ? pathB[0] : nxt.idx);
+      return mergePieceEdgeMeta(B, i0, nxt.idx, mapB);
+    }
+    if(cur.side === 'B' && nxt.side === 'A'){
+      const j = pathB.indexOf(cur.idx);
+      let i1 = cur.idx;
+      if(j >= 0 && j < pathB.length - 1) i1 = pathB[j + 1];
+      else if(pathB.length >= 2) i1 = pathB[pathB.length - 1];
+      return mergePieceEdgeMeta(B, cur.idx, i1, mapB);
+    }
+    return {curve:false, control:null, seam:null};
+  }
+  /** Pick B seam corner index that sits on the same physical point as an A seam corner (side-by-side or stacked). */
+  function mergeBcornerMatchingA(A, aCorner, B, b0, b1){
+    const ref = A.points[aCorner];
+    const eps = cmToPxAbs(0.06);
+    const db0 = dist(B.points[b0], ref), db1 = dist(B.points[b1], ref);
+    if(db0 <= eps) return b0;
+    if(db1 <= eps) return b1;
+    return db0 <= db1 ? b0 : b1;
+  }
+  /** After align, match a corner index on `shape` to a world point on the shared seam. */
+  function mergeVertexNearestPoint(shape, refPt, preferIdx){
+    if(!shape || !refPt) return preferIdx;
+    const eps = cmToPxAbs(0.22);
+    let best = preferIdx, bestD = Infinity;
+    for(let i=0; i<shape.points.length; i++){
+      const d = dist(shape.points[i], refPt);
+      if(d < bestD){ bestD = d; best = i; }
+    }
+    return bestD <= eps ? best : preferIdx;
+  }
+  function mergePathMaxDistFromSeam(shape, indices, P1, P2){
+    if(!indices || !indices.length) return 0;
+    let maxD = 0;
+    for(const i of indices){
+      const d = distPointToSegment(shape.points[i], P1, P2);
+      if(d > maxD) maxD = d;
+    }
+    return maxD;
+  }
+  /** Combine: arc with largest clearance from the shared seam = true outer boundary (not the join line). */
+  function mergeBestOuterBoundaryPath(shape, c0, c1, P1, P2){
+    const cands = [
+      mergeCombineBoundaryPath(shape, c0, c1, P1, P2),
+      mergeCombineBoundaryPath(shape, c1, c0, P2, P1),
+      mergePickOuterBoundaryIndices(shape, c0, c1, P1, P2),
+      mergePickOuterBoundaryIndices(shape, c1, c0, P1, P2)
+    ];
+    let best = cands[0];
+    let bestD = mergePathMaxDistFromSeam(shape, best, P1, P2);
+    for(let ci=1; ci<cands.length; ci++){
+      const cand = cands[ci];
+      if(!cand || cand.length < 2) continue;
+      const d = mergePathMaxDistFromSeam(shape, cand, P1, P2);
+      if(d > bestD + cmToPxAbs(0.02) || (Math.abs(d - bestD) <= cmToPxAbs(0.02) && cand.length > best.length)){
+        bestD = d;
+        best = cand;
+      }
+    }
+    return best && best.length >= 2 ? best : mergeCombineBoundaryPath(shape, c0, c1, P1, P2);
+  }
+  function mergeStitchRetainsBothShapes(A, B, mergedPts, Pa1, Pa2){
+    if(!mergedPts || mergedPts.length < 3) return {ok:false, msg:'Combine outline is empty.'};
+    const areaA = Math.abs(signedArea(A.points));
+    const areaB = Math.abs(signedArea(B.points));
+    const areaM = Math.abs(signedArea(mergedPts));
+    if(areaM < (areaA + areaB) * 0.68){
+      return {ok:false, msg:'Combine did not make one full outline — on each piece click the two corners at the ends of the line between them (only that shared line), then Combine.'};
+    }
+    const pathClear = mergePathMaxDistFromSeam({points:mergedPts}, mergedPts.map((_,i)=>i), Pa1, Pa2);
+    if(pathClear < cmToPxAbs(0.12)){
+      return {ok:false, msg:'Combine kept only the line between the pieces — pick both ends of that line on each piece.'};
+    }
+    return {ok:true};
+  }
+  /** After Merge (two aligned pieces): walk each outer boundary, drop the shared seam edge, one closed ring. */
+  function stitchAlignedPiecesToOneOutline(ctx){
+    const A = ctx.A, B = ctx.B;
+    const mapB = (p)=>({x:p.x, y:p.y});
+    const vtxEps = cmToPxAbs(0.04);
+    let aSeam0, aSeam1, bSeam0, bSeam1, Pa1, Pa2, pathA, pathB, dataA, dataB;
+    if(ctx.stuckCombine){
+      aSeam0 = ctx.a0;
+      aSeam1 = ctx.a1;
+      bSeam0 = ctx.b0;
+      bSeam1 = ctx.b1;
+      Pa1 = A.points[aSeam0];
+      Pa2 = A.points[aSeam1];
+      pathA = mergeCombinePointToPointPath(A, aSeam0, aSeam1, Pa1, Pa2);
+      pathB = mergeCombinePointToPointPath(B, bSeam1, bSeam0, Pa1, Pa2);
+      dataA = extractMergePathData(A, pathA);
+      dataB = extractMergePathData(B, pathB, mapB);
+      if(dataA.points.length >= 2 && dataB.points.length >= 2){
+        const endA = dataA.points[dataA.points.length - 1];
+        if(dist(endA, dataB.points[dataB.points.length - 1]) < dist(endA, dataB.points[0])){
+          pathB = pathB.slice().reverse();
+          dataB = extractMergePathData(B, pathB, mapB);
+        }
+      }
+    } else {
+      const seamA = mergeResolvedSeamCorners(A, ctx.a0, ctx.a1);
+      aSeam0 = seamA ? seamA.c0 : ctx.a0;
+      aSeam1 = seamA ? seamA.c1 : ctx.a1;
+      Pa1 = seamA ? seamA.P1 : ctx.Pa1;
+      Pa2 = seamA ? seamA.P2 : ctx.Pa2;
+      let bAtA0 = mergeBcornerMatchingA(A, aSeam0, B, ctx.b0, ctx.b1);
+      let bAtA1 = mergeBcornerMatchingA(A, aSeam1, B, ctx.b0, ctx.b1);
+      bAtA0 = mergeVertexNearestPoint(B, Pa1, bAtA0);
+      bAtA1 = mergeVertexNearestPoint(B, Pa2, bAtA1);
+      const seamB = mergeResolvedSeamCorners(B, bAtA0, bAtA1) || mergeResolvedSeamCorners(B, ctx.b0, ctx.b1);
+      bSeam0 = seamB ? seamB.c0 : bAtA0;
+      bSeam1 = seamB ? seamB.c1 : bAtA1;
+      pathA = mergeCombinePointToPointPath(A, aSeam0, aSeam1, Pa1, Pa2);
+      pathB = mergeCombinePointToPointPath(B, bSeam0, bSeam1, Pa1, Pa2);
+      dataA = extractMergePathData(A, pathA);
+      dataB = extractMergePathData(B, pathB, mapB);
+      const endA = dataA.points[dataA.points.length - 1];
+      if(dist(endA, dataB.points[dataB.points.length - 1]) < dist(endA, dataB.points[0])){
+        pathB = pathB.slice().reverse();
+        dataB = extractMergePathData(B, pathB, mapB);
+      }
+    }
+    const mergedPoints = [], tags = [];
+    function pushMergeTag(pt, side, idx){
+      const sh = side === 'A' ? A : B;
+      const c0 = side === 'A' ? aSeam0 : bSeam0;
+      const c1 = side === 'A' ? aSeam1 : bSeam1;
+      if(mergeVertexIsPickedSeamInterior(sh, idx, c0, c1, Pa1, Pa2)) return;
+      if(tags.length){
+        const last = tags[tags.length - 1];
+        if(last.side === side && last.idx === idx) return;
+        if(last.side !== side && mergedPoints.length && dist(mergedPoints[mergedPoints.length-1], pt) <= vtxEps){
+          const prev = mergedPoints[mergedPoints.length - 1];
+          const weldPt = dist(pt, Pa1) <= vtxEps || dist(pt, Pa2) <= vtxEps
+            || dist(prev, Pa1) <= vtxEps || dist(prev, Pa2) <= vtxEps;
+          if(weldPt) return;
+        }
+      }
+      mergedPoints.push({x:pt.x, y:pt.y});
+      const src = side === 'A' ? A : B;
+      tags.push({
+        side, idx,
+        grade: src.pointGrades[idx].map(g=>({...g})),
+        style: src.cornerStyles[idx]
+      });
+    }
+    for(let i=0;i<dataA.points.length;i++) pushMergeTag(dataA.points[i], 'A', pathA[i]);
+    for(let i=0;i<dataB.points.length;i++){
+      if(i===0 || i===dataB.points.length-1){
+        const pt = dataB.points[i];
+        const weldPt = dist(pt, Pa1) <= vtxEps || dist(pt, Pa2) <= vtxEps;
+        if(weldPt) continue;
+      }
+      pushMergeTag(dataB.points[i], 'B', pathB[i]);
+    }
+    if(mergedPoints.length>2 && dist(mergedPoints[0], mergedPoints[mergedPoints.length-1]) <= vtxEps){
+      mergedPoints.pop();
+      tags.pop();
+    }
+    mergeInsertPickedSeamMidpoints(mergedPoints, tags, A, aSeam0, aSeam1, B, bSeam0, bSeam1, Pa1, Pa2);
+    const total = mergedPoints.length;
+    const segCurve=[], segControl=[], edgeSeam=[], pointGrades=[], cornerStyles=[];
+    for(let p=0;p<total;p++){
+      const cur = tags[p], nxt = tags[(p+1)%total];
+      pointGrades.push(cur.grade.map(g=>({...g})));
+      cornerStyles.push(cur.style);
+      const em = mergeLinkEdgeMeta(cur, nxt, pathA, pathB, A, B, mapB);
+      segCurve.push(!!em.curve);
+      segControl.push(em.control);
+      edgeSeam.push(em.seam);
+    }
+    padClosedShapeSegments({points: mergedPoints, segCurve, segControl, edgeSeam});
+    return {
+      mergedPoints, segCurve, segControl, edgeSeam, pointGrades, cornerStyles,
+      pathALen: dataA.points.length,
+      pathAOffSeam: mergeBoundaryVerticesOffSeam(A, pathA, Pa1, Pa2),
+      pathAMaxClear: mergePathMaxDistFromSeam(A, pathA, Pa1, Pa2)
+    };
+  }
+  const MERGE_CLIPPER_SCALE = 80;
+  /** Dense outline trace (curves sampled) for boolean union combine. */
+  function flattenClosedShapeOutline(shape){
+    if(!shape || !shape.closed || shape.points.length < 3) return [];
+    const sc = segCount(shape);
+    const vtxEps = cmToPxAbs(0.018);
+    const out = [];
+    const pushPt = (p)=>{
+      if(!p) return;
+      if(!out.length || dist(out[out.length-1], p) > vtxEps) out.push({x:p.x, y:p.y});
+    };
+    for(let i=0; i<sc; i++){
+      const [a,b] = edgeEndpoints(shape, i);
+      if(!shape.segCurve[i]){
+        pushPt(a);
+        pushPt(b);
+        continue;
+      }
+      const ctrl = edgeBezierControl(shape, i);
+      const ts = flattenEdgeTsForOffset(shape, i, cmToPxAbs(0.45));
+      for(let k=0; k<ts.length; k++){
+        const t = ts[k];
+        pushPt(t <= 0 ? a : (t >= 1 ? b : bezierPoint(a, b, ctrl, t)));
+      }
+    }
+    if(out.length > 2 && dist(out[0], out[out.length-1]) <= vtxEps) out.pop();
+    return out.length >= 3 ? out : shape.points.map(p=>({x:p.x, y:p.y}));
+  }
+  function mergeClipperPathFromPts(pts){
+    return pts.map(p=>({X: Math.round(p.x * MERGE_CLIPPER_SCALE), Y: Math.round(p.y * MERGE_CLIPPER_SCALE)}));
+  }
+  function mergePtsFromClipperPath(path){
+    return path.map(pt=>({x: pt.X / MERGE_CLIPPER_SCALE, y: pt.Y / MERGE_CLIPPER_SCALE}));
+  }
+  /** Trace both piece outlines and union into one outer boundary (shared line disappears). */
+  function mergeUnionOutlineFromShapes(A, B){
+    if(typeof ClipperLib === 'undefined') return null;
+    let flatA = flattenClosedShapeOutline(A);
+    let flatB = flattenClosedShapeOutline(B);
+    if(flatA.length < 3 || flatB.length < 3) return null;
+    if(signedArea(flatA) < 0) flatA = flatA.slice().reverse();
+    if(signedArea(flatB) < 0) flatB = flatB.slice().reverse();
+    const clipper = new ClipperLib.Clipper();
+    clipper.AddPath(mergeClipperPathFromPts(flatA), ClipperLib.PolyType.ptSubject, true);
+    clipper.AddPath(mergeClipperPathFromPts(flatB), ClipperLib.PolyType.ptClip, true);
+    const solution = new ClipperLib.Paths();
+    if(!clipper.Execute(ClipperLib.ClipType.ctUnion, solution,
+      ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero)) return null;
+    if(!solution.length) return null;
+    let bestPath = solution[0], bestArea = 0;
+    for(const path of solution){
+      const a = Math.abs(signedArea(mergePtsFromClipperPath(path)));
+      if(a > bestArea){ bestArea = a; bestPath = path; }
+    }
+    let pts = mergePtsFromClipperPath(bestPath);
+    try{
+      const cleanDist = Math.max(1, Math.round(cmToPxAbs(0.05) * MERGE_CLIPPER_SCALE));
+      const cleaned = ClipperLib.Clipper.CleanPolygon(bestPath, cleanDist);
+      if(cleaned && cleaned.length >= 3) pts = mergePtsFromClipperPath(cleaned);
+    }catch(_e){}
+    pts = dedupeClosedRingVertices(pts, cmToPxAbs(0.025));
+    if(pts.length < 3) return null;
+    const areaA = Math.abs(signedArea(A.points));
+    const areaB = Math.abs(signedArea(B.points));
+    const areaU = Math.abs(signedArea(pts));
+    if(areaU < (areaA + areaB) * 0.6) return null;
+    return pts;
+  }
+  /** Curve/seam meta only when two snapped corners are adjacent on the same source piece — never chord across the piece. */
+  function mergeStitchEdgeMetaSamePiece(cur, nxt, A, B){
+    if(!cur || !nxt || !cur.side || !nxt.side || cur.side !== nxt.side || cur.idx == null || nxt.idx == null){
+      return {curve:false, control:null, seam:null};
+    }
+    const sh = cur.side === 'A' ? A : B;
+    const nn = sh.points.length;
+    const adj = (cur.idx + 1) % nn === nxt.idx || (nxt.idx + 1) % nn === cur.idx;
+    if(!adj) return {curve:false, control:null, seam:null};
+    return mergePieceEdgeMeta(sh, cur.idx, nxt.idx, cur.side === 'B' ? (p=>({x:p.x,y:p.y})) : undefined);
+  }
+  function mergeRdpSimplifyOpen(points, eps){
+    if(!points || points.length < 3) return points ? points.slice() : points;
+    let maxD = 0, idx = 0;
+    const a = points[0], b = points[points.length - 1];
+    for(let i=1; i<points.length - 1; i++){
+      const d = distPointToSegment(points[i], a, b);
+      if(d > maxD){ maxD = d; idx = i; }
+    }
+    if(maxD <= eps) return [{x:a.x, y:a.y}, {x:b.x, y:b.y}];
+    const left = mergeRdpSimplifyOpen(points.slice(0, idx + 1), eps);
+    const right = mergeRdpSimplifyOpen(points.slice(idx), eps);
+    return left.slice(0, -1).concat(right);
+  }
+  function mergeRdpSimplifyClosed(pts, eps){
+    if(!pts || pts.length < 4) return pts ? pts.map(p=>({x:p.x, y:p.y})) : pts;
+    let open = pts.map(p=>({x:p.x, y:p.y}));
+    if(dist(open[0], open[open.length - 1]) > eps * 0.5) open = open.concat([{x:open[0].x, y:open[0].y}]);
+    let simp = mergeRdpSimplifyOpen(open, eps);
+    simp = dedupeClosedRingVertices(simp, eps * 0.45);
+    return simp.length >= 3 ? simp : pts.map(p=>({x:p.x, y:p.y}));
+  }
+  /**
+   * Last-resort union outline — heavily simplified so curves are not turned into hundreds of corners.
+   */
+  function mergeStitchedDataFromUnionOutlineSparse(A, B, unionPts, P1, P2){
+    if(!unionPts || unionPts.length < 3) return null;
+    const rdpEps = Math.max(cmToPxAbs(0.055), cmToPxAbs(0.09));
+    let pts = mergeRdpSimplifyClosed(unionPts, rdpEps);
+    const vtxEps = cmToPxAbs(0.04);
+    const filtered = [];
+    pts.forEach(pt=>{
+      if(mergePointOnSharedSeamInterior(pt, P1, P2)) return;
+      if(filtered.length && dist(filtered[filtered.length-1], pt) <= vtxEps) return;
+      filtered.push(pt);
+    });
+    if(filtered.length > 2 && dist(filtered[0], filtered[filtered.length-1]) <= vtxEps) filtered.pop();
+    if(filtered.length < 3) return null;
+    const snapEps = cmToPxAbs(0.2);
+    const ring = filtered.map(pt=>{
+      let pick = null, bestD = snapEps;
+      for(const side of ['A','B']){
+        const sh = side === 'A' ? A : B;
+        for(let i=0; i<sh.points.length; i++){
+          const d = dist(sh.points[i], pt);
+          if(d < bestD){ bestD = d; pick = {side, idx:i}; }
+        }
+      }
+      const src = pick ? (pick.side === 'A' ? A : B) : null;
+      const atVertex = pick && bestD <= snapEps * 0.65;
+      return {
+        p: atVertex ? {x:src.points[pick.idx].x, y:src.points[pick.idx].y} : {x:pt.x, y:pt.y},
+        side: atVertex ? pick.side : null,
+        idx: atVertex ? pick.idx : null,
+        grade: atVertex ? src.pointGrades[pick.idx].map(g=>({...g})) : emptyPointGrade(),
+        style: atVertex ? src.cornerStyles[pick.idx] : 'miter'
+      };
+    });
+    const n = ring.length;
+    const mergedPoints = ring.map(r=>r.p);
+    const segCurve = [], segControl = [], edgeSeam = [], pointGrades = [], cornerStyles = [];
+    for(let p=0; p<n; p++){
+      const cur = ring[p], nxt = ring[(p+1) % n];
+      pointGrades.push(cur.grade.map(g=>({...g})));
+      cornerStyles.push(cur.style);
+      const em = mergeStitchEdgeMetaSamePiece(cur, nxt, A, B);
+      segCurve.push(!!em.curve);
+      segControl.push(em.control);
+      edgeSeam.push(em.seam);
+    }
+    padClosedShapeSegments({points:mergedPoints, segCurve, segControl, edgeSeam});
+    return {
+      mergedPoints, segCurve, segControl, edgeSeam, pointGrades, cornerStyles,
+      pathALen: n, pathAOffSeam: n, pathAMaxClear: cmToPxAbs(1)
+    };
+  }
+  function distPointToShapeBoundary(shape, pt){
+    if(!shape || !pt) return Infinity;
+    const sc = segCount(shape);
+    let minD = Infinity;
+    for(let i=0;i<sc;i++){
+      const steps = shape.segCurve[i] ? 12 : 1;
+      for(let k=0;k<=steps;k++){
+        const p = edgePointAndNormalOutward(shape, i, k/steps).point;
+        minD = Math.min(minD, dist(p, pt));
+      }
+    }
+    return minD;
+  }
+  /** Prefer the source vertex that lies on the piece boundary under this union sample (avoids cross-piece corner snaps at steps). */
+  function mergePickSourceForUnionPoint(A, B, pt, snapEps){
+    let best = null, bestScore = Infinity;
+    for(const side of ['A','B']){
+      const sh = side === 'A' ? A : B;
+      for(let i=0;i<sh.points.length;i++){
+        const dVtx = dist(sh.points[i], pt);
+        if(dVtx > snapEps) continue;
+        const score = distPointToShapeBoundary(sh, pt) + dVtx * 0.15;
+        if(score < bestScore){ bestScore = score; best = {side, idx:i, d:dVtx}; }
+      }
+    }
+    return best;
+  }
+  function mergeRingEntryFromSnap(A, B, pick){
+    const src = pick.side === 'A' ? A : B;
+    const idx = pick.idx;
+    return {
+      side: pick.side, idx,
+      p: {x:src.points[idx].x, y:src.points[idx].y},
+      grade: src.pointGrades[idx].map(g=>({...g})),
+      style: src.cornerStyles[idx]
+    };
+  }
+  function mergeUnionSubpathBetween(unionPts, ptA, ptB){
+    const n = unionPts.length;
+    if(n < 2) return [];
+    let iA = 0, iB = 0, da = Infinity, db = Infinity;
+    for(let i=0;i<n;i++){
+      const dA = dist(unionPts[i], ptA), dB = dist(unionPts[i], ptB);
+      if(dA < da){ da = dA; iA = i; }
+      if(dB < db){ db = dB; iB = i; }
+    }
+    const fwd = []; let k = iA;
+    for(let i=0;i<=n;i++){ fwd.push(k); if(k===iB) break; k = (k+1)%n; }
+    const bwd = []; k = iA;
+    for(let i=0;i<=n;i++){ bwd.push(k); if(k===iB) break; k = (k-1+n)%n; }
+    const idxPath = fwd.length <= bwd.length ? fwd : bwd;
+    return idxPath.map(i=> unionPts[i]);
+  }
+  function mergeChordBulgeFromUnion(a, b, unionPts){
+    const arc = mergeUnionSubpathBetween(unionPts, a, b);
+    if(arc.length < 3) return 0;
+    let maxBulge = 0;
+    for(let j=1;j<arc.length-1;j++) maxBulge = Math.max(maxBulge, distPointToSegment(arc[j], a, b));
+    return maxBulge;
+  }
+  /** Only fix unmatched junction chords (A↔B at the seam) — never flood jagged edges with union samples. */
+  function mergeInsertJunctionStepsOnly(ring, unionPts, A, B, Pa1, Pa2){
+    if(!ring || ring.length < 3 || !unionPts || unionPts.length < 3) return ring;
+    const vtxEps = cmToPxAbs(0.035);
+    const bulgeEps = cmToPxAbs(0.03);
+    const snapEps = cmToPxAbs(0.22);
+    const seamProx = cmToPxAbs(0.14);
+    const n = ring.length;
+    const out = [];
+    const usedSrc = new Set();
+    ring.forEach(r=>{ if(r.side!=null && r.idx!=null) usedSrc.add(r.side+':'+r.idx); });
+    const appendRing = (e)=>{
+      if(!e || !e.p) return;
+      if(!out.length){ out.push(e); return; }
+      const last = out[out.length-1];
+      if(dist(last.p, e.p) <= vtxEps) return;
+      if(last.side!=null && last.side===e.side && last.idx===e.idx) return;
+      out.push(e);
+    };
+    const appendNew = (e)=>{
+      if(!e || !e.p) return;
+      if(e.side!=null && e.idx!=null){
+        const key = e.side+':'+e.idx;
+        if(usedSrc.has(key)) return;
+        usedSrc.add(key);
+      }
+      appendRing(e);
+    };
+    for(let i=0;i<n;i++){
+      const cur = ring[i], nxt = ring[(i+1)%n];
+      appendRing(cur);
+      const crossPiece = !!(cur.side && nxt.side && cur.side !== nxt.side);
+      const nearSeam = distPointToSegment(cur.p, Pa1, Pa2) <= seamProx
+        || distPointToSegment(nxt.p, Pa1, Pa2) <= seamProx;
+      if(!crossPiece || !nearSeam) continue;
+      const bulge = mergeChordBulgeFromUnion(cur.p, nxt.p, unionPts);
+      if(bulge <= bulgeEps) continue;
+      const arc = mergeUnionSubpathBetween(unionPts, cur.p, nxt.p);
+      if(arc.length < 3) continue;
+      const simp = mergeRdpSimplifyOpen(arc.map(p=>({x:p.x, y:p.y})), cmToPxAbs(0.05));
+      for(let j=1;j<simp.length-1;j++){
+        const pt = simp[j];
+        if(mergePointOnSharedSeamInterior(pt, Pa1, Pa2)) continue;
+        const pick = mergePickSourceForUnionPoint(A, B, pt, snapEps);
+        if(pick) appendNew(mergeRingEntryFromSnap(A, B, pick));
+        else appendNew({side:null, idx:null, p:{x:pt.x, y:pt.y}, grade:emptyPointGrade(), style:'miter'});
+      }
+    }
+    if(out.length > 2 && dist(out[0].p, out[out.length-1].p) <= vtxEps) out.pop();
+    return out.length >= 3 ? out : ring;
+  }
+  function mergeCollapseNearCollinearRingVertices(ring){
+    if(!ring || ring.length < 4) return ring;
+    const vtxEps = cmToPxAbs(0.035);
+    const colRad = (175 * Math.PI) / 180;
+    let out = ring.slice();
+    let guard = 0;
+    while(guard++ < out.length + 2 && out.length >= 3){
+      let removed = false;
+      for(let i=0;i<out.length;i++){
+        const entry = out[i];
+        if(entry && entry.side != null && entry.idx != null) continue;
+        const prev = out[(i - 1 + out.length) % out.length].p;
+        const cur = out[i].p;
+        const nxt = out[(i + 1) % out.length].p;
+        const v1x = cur.x - prev.x, v1y = cur.y - prev.y;
+        const v2x = nxt.x - cur.x, v2y = nxt.y - cur.y;
+        const l1 = Math.hypot(v1x, v1y), l2 = Math.hypot(v2x, v2y);
+        if(l1 < vtxEps || l2 < vtxEps) continue;
+        const dot = (v1x/l1)*(v2x/l2) + (v1y/l1)*(v2y/l2);
+        const cross = (v1x/l1)*(v2y/l2) - (v1y/l1)*(v2x/l2);
+        const turn = Math.abs(Math.atan2(cross, dot));
+        if(turn >= colRad && distPointToSegment(cur, prev, nxt) <= cmToPxAbs(0.03)){
+          out.splice(i, 1);
+          removed = true;
+          break;
+        }
+      }
+      if(!removed) break;
+    }
+    return out.length >= 3 ? out : ring;
+  }
+  /** Add union step corners (unmatched width) that are not already on a source vertex. */
+  function mergeAugmentVertexRingWithUnionSteps(ring, unionPts, A, B, Pa1, Pa2){
+    if(!ring || !unionPts || unionPts.length < 3) return ring;
+    const srcSnap = cmToPxAbs(0.16);
+    const srcPts = [];
+    [A, B].forEach(sh=> sh.points.forEach(p=> srcPts.push(p)));
+    const stepPts = mergeRdpSimplifyClosed(unionPts, cmToPxAbs(0.05));
+    const extras = [];
+    stepPts.forEach(pt=>{
+      if(mergePointOnSharedSeamInterior(pt, Pa1, Pa2)) return;
+      let minD = Infinity;
+      for(const sp of srcPts) minD = Math.min(minD, dist(sp, pt));
+      if(minD > srcSnap) extras.push({x:pt.x, y:pt.y});
+    });
+    if(!extras.length) return ring;
+    let out = ring.slice();
+    const insertEps = cmToPxAbs(0.35);
+    extras.forEach(ex=>{
+      let bestI = -1, bestD = insertEps;
+      for(let i=0; i<out.length; i++){
+        const a = out[i].p, b = out[(i+1) % out.length].p;
+        const d = distPointToSegment(ex, a, b);
+        if(d < bestD){ bestD = d; bestI = i; }
+      }
+      if(bestI < 0) return;
+      const dup = out.some(r=> dist(r.p, ex) <= cmToPxAbs(0.04));
+      if(dup) return;
+      out.splice(bestI + 1, 0, {
+        side: null, idx: null, p: {x:ex.x, y:ex.y},
+        grade: emptyPointGrade(), style: 'miter'
+      });
+    });
+    return out;
+  }
+  function mergeCombineOutlineFromUnion(A, B, unionPts, Pa1, Pa2, a0, a1, b0, b1){
+    const areaA = Math.abs(signedArea(A.points));
+    const areaB = Math.abs(signedArea(B.points));
+    const seamA = mergeResolvedSeamCorners(A, a0, a1);
+    const aSeam0 = seamA ? seamA.c0 : a0;
+    const aSeam1 = seamA ? seamA.c1 : a1;
+    const bAtA0 = mergeBcornerMatchingA(A, aSeam0, B, b0, b1);
+    const bAtA1 = mergeBcornerMatchingA(A, aSeam1, B, b0, b1);
+    const seamB = mergeResolvedSeamCorners(B, bAtA0, bAtA1) || mergeResolvedSeamCorners(B, b0, b1);
+    const bSeam0 = seamB ? seamB.c0 : bAtA0;
+    const bSeam1 = seamB ? seamB.c1 : bAtA1;
+    let ring = mergeVertexRingFromUnionSnap(A, B, unionPts, Pa1, Pa2, aSeam0, aSeam1, bSeam0, bSeam1);
+    if(ring && ring.length >= 3){
+      ring = mergeInsertJunctionStepsOnly(ring, unionPts, A, B, Pa1, Pa2);
+      ring = mergeCollapseNearCollinearRingVertices(ring);
+      ring = mergeAppendPickedSeamMidsToVertexRing(ring, A, aSeam0, aSeam1, B, bSeam0, bSeam1, Pa1, Pa2);
+      const fromRing = mergeStitchedDataFromVertexRing(A, B, ring);
+      const areaR = fromRing && fromRing.mergedPoints ? Math.abs(signedArea(fromRing.mergedPoints)) : 0;
+      if(fromRing && areaR >= (areaA + areaB) * 0.55) return fromRing;
+    }
+    return mergeStitchedDataFromUnionOutlineSparse(A, B, unionPts, Pa1, Pa2);
+  }
+  function mergeCombineStitchIsGood(stitched, A, B, unmatchedEdge){
+    if(!stitched || !stitched.mergedPoints || stitched.mergedPoints.length < 3) return false;
+    const areaA = Math.abs(signedArea(A.points));
+    const areaB = Math.abs(signedArea(B.points));
+    const areaM = Math.abs(signedArea(stitched.mergedPoints));
+    if(areaM < (areaA + areaB) * 0.58) return false;
+    if(stitched.pathALen < 3 || stitched.pathAOffSeam < 2) return false;
+    const minVerts = Math.max(6, Math.min(A.points.length, B.points.length));
+    if(stitched.mergedPoints.length >= minVerts) return true;
+    if(stitched.pathAMaxClear < cmToPxAbs(0.12)) return false;
+    return true;
+  }
+  /** Map Clipper union back to original piece vertices (curves/grades preserved). */
+  function mergeVertexRingFromUnionSnap(A, B, unionPts, Pa1, Pa2, aSeam0, aSeam1, bSeam0, bSeam1){
+    if(!unionPts || unionPts.length < 3) return null;
+    const snapEps = cmToPxAbs(0.22);
+    const seamEps = cmToPxAbs(0.11);
+    const vtxEps = cmToPxAbs(0.03);
+    const seamMidA = mergeSeamRunInteriorIndexSet(A, aSeam0, aSeam1);
+    const seamMidB = (bSeam0 != null && bSeam1 != null) ? mergeSeamRunInteriorIndexSet(B, bSeam0, bSeam1) : new Set();
+    const onSeamInterior = (p, side, idx)=>{
+      if(side === 'A' && idx != null && seamMidA.has(idx)) return false;
+      if(side === 'B' && idx != null && seamMidB.has(idx)) return false;
+      if(distPointToSegment(p, Pa1, Pa2) > seamEps) return false;
+      return dist(p, Pa1) > cmToPxAbs(0.08) && dist(p, Pa2) > cmToPxAbs(0.08);
+    };
+    const ring = [];
+    const push = (side, idx)=>{
+      const src = side === 'A' ? A : B;
+      const p = {x: src.points[idx].x, y: src.points[idx].y};
+      if(onSeamInterior(p, side, idx)) return;
+      if(ring.length){
+        const last = ring[ring.length-1];
+        if(last.side === side && last.idx === idx) return;
+        if(dist(last.p, p) <= vtxEps) return;
+      }
+      ring.push({
+        side, idx, p,
+        grade: src.pointGrades[idx].map(g=>({...g})),
+        style: src.cornerStyles[idx]
+      });
+    };
+    const usedSourceVerts = new Set();
+    for(let ui=0; ui<unionPts.length; ui++){
+      const pt = unionPts[ui];
+      const pick = mergePickSourceForUnionPoint(A, B, pt, snapEps);
+      if(!pick) continue;
+      const key = pick.side + ':' + pick.idx;
+      if(usedSourceVerts.has(key)) continue;
+      usedSourceVerts.add(key);
+      push(pick.side, pick.idx);
+    }
+    if(ring.length > 2 && dist(ring[0].p, ring[ring.length-1].p) <= vtxEps) ring.pop();
+    return ring.length >= 3 ? ring : null;
+  }
+  function mergeStitchedDataFromVertexRing(A, B, ring){
+    const mapB = (p)=>({x:p.x, y:p.y});
+    const pathA = [], pathB = [];
+    ring.forEach(r=>{ (r.side === 'A' ? pathA : pathB).push(r.idx); });
+    const mergedPoints = ring.map(r=>({x:r.p.x, y:r.p.y}));
+    const tags = ring.map(r=>({side:r.side, idx:r.idx, grade:r.grade, style:r.style}));
+    const n = mergedPoints.length;
+    const segCurve = [], segControl = [], edgeSeam = [], pointGrades = [], cornerStyles = [];
+    for(let p=0; p<n; p++){
+      const cur = tags[p], nxt = tags[(p+1) % n];
+      pointGrades.push(cur.grade.map(g=>({...g})));
+      cornerStyles.push(cur.style);
+      const em = mergeStitchEdgeMetaSamePiece(cur, nxt, A, B);
+      segCurve.push(!!em.curve);
+      segControl.push(em.control);
+      edgeSeam.push(em.seam);
+    }
+    padClosedShapeSegments({points: mergedPoints, segCurve, segControl, edgeSeam});
+    return {
+      points: mergedPoints,
+      mergedPoints,
+      segCurve, segControl, edgeSeam,
+      pointGrades, cornerStyles
+    };
   }
   function mergeCombineIntoOnePiece(ctx){
     const A = ctx.A, B = ctx.B;
     const a0 = ctx.a0, a1 = ctx.a1, b0 = ctx.b0, b1 = ctx.b1;
-    const mapB = (p)=>({x:p.x, y:p.y});
-    const pathA = longBoundaryPathIndices(A, a1, a0);
-    const dataA = extractMergePathData(A, pathA);
-    const dataB = extractMergePathData(B, longBoundaryPathIndices(B, b0, b1), mapB);
-    const Tb2 = B.points[b1];
-    let mergedPoints, extraSeamSteps = 0;
-    if(ctx.unmatchedEdge){
-      mergedPoints = buildUnmatchedMergePoints(dataA.points, dataB.points, ctx.Pa1, ctx.Pa2, Tb2);
-      const eps = cmToPxAbs(0.05);
-      if(dist(Tb2, ctx.Pa1) > eps) extraSeamSteps++;
-      if(dist(ctx.Pa2, Tb2) > eps && dist(ctx.Pa2, ctx.Pa1) > eps) extraSeamSteps++;
+    refreshFullPatternSourcePoints(A);
+    refreshFullPatternSourcePoints(B);
+    clearFullPatternSeamCache(A);
+    clearFullPatternSeamCache(B);
+    const areaA = Math.abs(signedArea(A.points));
+    const areaB = Math.abs(signedArea(B.points));
+    let stitched = stitchAlignedPiecesToOneOutline(ctx);
+    const stitchGood = mergeCombineStitchIsGood(stitched, A, B, ctx.unmatchedEdge);
+    const areaM0 = stitched && stitched.mergedPoints ? Math.abs(signedArea(stitched.mergedPoints)) : 0;
+    let stitchBlocked = false;
+    if(ctx.stuckCombine && stitched && stitched.mergedPoints){
+      const probe = {
+        points: stitched.mergedPoints,
+        segCurve: stitched.segCurve,
+        segControl: stitched.segControl,
+        edgeSeam: stitched.edgeSeam,
+        closed: true
+      };
+      padClosedShapeSegments(probe);
+      if(shapeSelfIntersects(probe)) stitchBlocked = true;
+    }
+    const unionPts = mergeUnionOutlineFromShapes(A, B);
+    const areaUnion = unionPts ? Math.abs(signedArea(unionPts)) : 0;
+    const unionGood = unionPts && areaUnion >= (areaA + areaB) * 0.58;
+    if(!stitchBlocked && (stitchGood || areaM0 >= (areaA + areaB) * 0.58)){
+      /* point-to-point boundary walk — one vertex per source corner (weld interior only removed) */
+    } else if(unionGood){
+      const fromUnion = mergeCombineOutlineFromUnion(A, B, unionPts, ctx.Pa1, ctx.Pa2, a0, a1, b0, b1);
+      if(!fromUnion){
+        return {error:'Could not map the combined outer outline — Reset, re-pick seam ends, Merge, then Combine.'};
+      }
+      stitched = fromUnion;
     } else {
-      mergedPoints = dataA.points.concat(dataB.points.slice(1, dataB.points.length - 1));
+      return {error:'Could not trace one outline around both pieces — align them along the shared edge, then Combine.'};
     }
-    const merged = newShape(mergedPoints, true);
-    let mSegCurve = dataA.segCurve.slice();
-    let mSegControl = dataA.segControl.slice();
-    let mEdgeSeam = dataA.edgeSeam.slice();
-    let mPointGrades = dataA.pointGrades.slice();
-    let mCornerStyles = dataA.cornerStyles.slice();
-    for(let si=0; si<extraSeamSteps; si++){
-      mSegCurve.push(false);
-      mSegControl.push(null);
-      mEdgeSeam.push(null);
-      mPointGrades.push(emptyPointGrade());
-      mCornerStyles.push('miter');
+    const areaM = Math.abs(signedArea(stitched.mergedPoints));
+    if(areaM < (areaA + areaB) * 0.58){
+      return {error:'Could not trace one outline around both pieces — align them so the shared edge matches, then Combine.'};
     }
-    const bInnerSeg = Math.max(0, dataB.segCurve.length - 1);
-    merged.segCurve = mSegCurve.concat(dataB.segCurve.slice(0, bInnerSeg));
-    merged.segControl = mSegControl.concat(dataB.segControl.slice(0, bInnerSeg));
-    merged.edgeSeam = mEdgeSeam.concat(dataB.edgeSeam.slice(0, bInnerSeg));
-    merged.pointGrades = mPointGrades.concat(dataB.pointGrades.slice(1, dataB.pointGrades.length - 1));
-    merged.cornerStyles = mCornerStyles.concat(dataB.cornerStyles.slice(1, dataB.cornerStyles.length - 1));
-    const Bpts = B.points, BsegCurve = B.segCurve, BsegControl = B.segControl;
-    const transformedBsegControl = BsegControl.map(c=>{
-      if(!c) return null;
-      return Array.isArray(c) ? [mapB(c[0]), mapB(c[1])] : mapB(c);
-    });
-    const mergePreviewHalves = buildMergeHalvesFromPieces(A, B, Bpts, BsegCurve, transformedBsegControl, mapB);
+    const merged = newShape(stitched.mergedPoints, true);
+    merged.points = stitched.mergedPoints;
+    merged.segCurve = stitched.segCurve;
+    merged.segControl = stitched.segControl;
+    merged.edgeSeam = stitched.edgeSeam;
+    merged.pointGrades = stitched.pointGrades;
+    merged.cornerStyles = stitched.cornerStyles;
+    padClosedShapeSegments(merged);
+    while(merged.pointGrades.length < merged.points.length) merged.pointGrades.push(emptyPointGrade());
+    while(merged.cornerStyles.length < merged.points.length) merged.cornerStyles.push('miter');
+    if(merged.pointGrades.length > merged.points.length) merged.pointGrades.length = merged.points.length;
+    if(merged.cornerStyles.length > merged.points.length) merged.cornerStyles.length = merged.points.length;
+    ensurePointGradeSamples(merged);
+    ensureGradePointExcluded(merged);
+    merged.internalLines = (A.internalLines||[]).map(l=>JSON.parse(JSON.stringify(l)))
+      .concat((B.internalLines||[]).map(l=>JSON.parse(JSON.stringify(l))));
+    stripInternalLinesOnSeam(merged, ctx.Pa1, ctx.Pa2);
+    const seamAFin = mergeResolvedSeamCorners(A, a0, a1);
+    const aSeam0Fin = seamAFin ? seamAFin.c0 : a0;
+    const aSeam1Fin = seamAFin ? seamAFin.c1 : a1;
+    const bAt0 = mergeBcornerMatchingA(A, aSeam0Fin, B, b0, b1);
+    const bAt1 = mergeBcornerMatchingA(A, aSeam1Fin, B, b0, b1);
+    const seamBFin = mergeResolvedSeamCorners(B, bAt0, bAt1) || mergeResolvedSeamCorners(B, b0, b1);
+    const bSeam0Fin = seamBFin ? seamBFin.c0 : bAt0;
+    const bSeam1Fin = seamBFin ? seamBFin.c1 : bAt1;
+    mergeRestoreNearSeamVertsOnCombinedShape(merged, A, aSeam0Fin, aSeam1Fin, ctx.Pa1, ctx.Pa2);
+    mergeRestoreNearSeamVertsOnCombinedShape(merged, B, bSeam0Fin, bSeam1Fin, ctx.Pa1, ctx.Pa2);
+    mergeEnsureSeamRunVertsOnCombinedOutline(merged, A, aSeam0Fin, aSeam1Fin, ctx.Pa1, ctx.Pa2, B, bSeam0Fin, bSeam1Fin);
+    mergeFinishCombinedOutline(merged, ctx.Pa1, ctx.Pa2, null, true);
+    // Fresh combined piece — drop inherited seam allowance so the user can set it again on the new outline.
+    const scM = segCount(merged);
+    merged.edgeSeam = new Array(scM).fill(null);
+    clearFullPatternSeamCache(merged);
+    merged.notches = (A.notches||[]).map(nt=>({...nt})).concat((B.notches||[]).map(nt=>({...nt})));
+    merged.buttonPoints = (A.buttonPoints||[]).map(bp=>({...bp, pointGrade: bp.pointGrade ? bp.pointGrade.map(g=>({...g})) : undefined}))
+      .concat((B.buttonPoints||[]).map(bp=>({...bp, pointGrade: bp.pointGrade ? bp.pointGrade.map(g=>({...g})) : undefined})));
+    merged.pieceInfo = {...(A.pieceInfo||{fabric:'', ply:1, cutQty:1})};
     merged.mergeUnmatchedEdge = ctx.unmatchedEdge;
     merged.mergeCrissCross = ctx.crissCross;
-    merged.grainline = mergePreviewHalves[0].grainline || mergePreviewHalves[1].grainline || defaultGrainline(mergedPoints);
-    merged.mergedFromLabels = mergePreviewHalves.map(h=>h.label).filter(Boolean);
+    merged.grainline = A.grainline ? {a:{...A.grainline.a}, b:{...A.grainline.b}}
+      : (B.grainline ? {a:{...B.grainline.a}, b:{...B.grainline.b}} : defaultGrainline(merged.points));
+    merged.mergedFromLabels = [A.label, B.label].filter(Boolean);
     merged.mergeHalves = null;
-    copyMirrorMarkOntoMerged(merged, A, B, mapB);
-    merged.label = 'Merged '+merged.id;
+    delete merged.fullPatternSource;
+    delete merged.fullPatternBridges;
+    clearFullPatternSeamCache(merged);
+    merged.mirrorAxisFinished = false;
+    merged.mirrorDraftAxis = null;
+    merged.mirrorAxisCorner = null;
+    merged.label = 'Piece '+merged.id;
+    merged.combinedFrom = [A.id, B.id];
     merged.color = A.color;
     const bPreMerge = B.mergeJoinBeforeSnapshot
       ? JSON.parse(JSON.stringify(B.mergeJoinBeforeSnapshot))
@@ -1882,6 +4314,8 @@
       edgeSeam: new Array(sc).fill(null),
       pointGrades: points.map(()=>emptyPointGrade()),
       pointGradeExcluded: points.map(()=>false),
+      pointGradeSamples: points.map(p=>({x:p.x, y:p.y})),
+      pointGradeBridge: points.map(()=>null),
       notches: [],
       internalLines: [],
       buttonPoints: [], // internal marker points (e.g. button placement) — each has its own per-size grade like a boundary point
@@ -1943,6 +4377,53 @@
     state.selectedPointIndex = null;
     return shape;
   }
+  function pointsFromRegularPolygon(cx, cy, rPx, sides){
+    const n = Math.max(3, Math.min(64, sides|0));
+    const pts = [];
+    for(let i=0;i<n;i++){
+      const a = (i/n)*Math.PI*2 - Math.PI/2;
+      pts.push({x: cx + Math.cos(a)*rPx, y: cy + Math.sin(a)*rPx});
+    }
+    return pts;
+  }
+  /** Top-left of bounding box at (xCm,yCm), same anchoring as Rectangle. */
+  function addCircleAtPlacement(xCm, yCm, radiusCm){
+    const r = Math.max(0.25, parseFloat(radiusCm)||1);
+    const rPx = cmToPx(r);
+    const x = cmToPx(xCm), y = cmToPx(yCm);
+    const shape = newShape(pointsFromCircle(x + rPx, y + rPx, rPx), true);
+    shape.label = 'Circle '+shape.id;
+    shape.independentSelect = true;
+    state.shapes.push(shape);
+    state.selectedShapeId = shape.id;
+    state.selectedPointIndex = null;
+    return shape;
+  }
+  function addEllipseAtPlacement(xCm, yCm, rxCm, ryCm){
+    const rx = Math.max(0.25, parseFloat(rxCm)||1);
+    const ry = Math.max(0.25, parseFloat(ryCm)||1);
+    const rxPx = cmToPx(rx), ryPx = cmToPx(ry);
+    const x = cmToPx(xCm), y = cmToPx(yCm);
+    const shape = newShape(pointsFromEllipse(x + rxPx, y + ryPx, rxPx, ryPx), true);
+    shape.label = 'Ellipse '+shape.id;
+    shape.independentSelect = true;
+    state.shapes.push(shape);
+    state.selectedShapeId = shape.id;
+    state.selectedPointIndex = null;
+    return shape;
+  }
+  function addRegularPolygonAtPlacement(xCm, yCm, sides, radiusCm){
+    const r = Math.max(0.25, parseFloat(radiusCm)||1);
+    const rPx = cmToPx(r);
+    const x = cmToPx(xCm), y = cmToPx(yCm);
+    const shape = newShape(pointsFromRegularPolygon(x + rPx, y + rPx, rPx, sides), true);
+    shape.label = 'Polygon '+shape.id;
+    shape.independentSelect = true;
+    state.shapes.push(shape);
+    state.selectedShapeId = shape.id;
+    state.selectedPointIndex = null;
+    return shape;
+  }
   function pathFromPoints(pts, closed){
     if(!pts.length) return '';
     let d = 'M '+pts[0].x+' '+pts[0].y+' ';
@@ -1952,25 +4433,73 @@
   }
   function shapeById(id){ return state.shapes.find(s=>s.id===id); }
   function hasLiveMirror(id){ return state.shapes.some(s=>s.mirrorOf && s.mirrorOf.sourceId===id); }
+  function liveMirrorPartner(sourceId){ return state.shapes.find(s=>s.mirrorOf && s.mirrorOf.sourceId===sourceId) || null; }
+  function mirrorToolSourceShape(){
+    const tid = state.mirrorTargetId || state.selectedShapeId;
+    if(!tid) return null;
+    const s = shapeById(tid);
+    if(!s) return null;
+    if(s.mirrorOf) return shapeById(s.mirrorOf.sourceId) || null;
+    return s;
+  }
+  function liveMirrorPanelHTML(source){
+    if(!source) return '';
+    const linked = liveMirrorPartner(source.id);
+    if(!linked) return '';
+    return '<div class="divider"></div><div class="empty-hint">This piece has a live mirror: <b>'+linked.label+'</b>. Edit '+source.label+' with the Select tool and the mirror updates automatically. <b>Open full pattern</b> merges both halves into one closed piece (fold line removed).</div>'+
+      '<button type="button" class="btn primary" id="openFullPattern">Open full pattern (merge into one piece)</button>';
+  }
+  function runOpenFullPattern(){
+    let source = state.mirrorTargetId != null ? shapeById(state.mirrorTargetId) : mirrorToolSourceShape();
+    if(!source){ alert('Select the original piece (not the mirror copy).'); return; }
+    if(source.mirrorOf) source = shapeById(source.mirrorOf.sourceId) || source;
+    const mirror = liveMirrorPartner(source.id);
+    if(!mirror){ alert('No live mirror found for this piece.'); return; }
+    const mo = mirror.mirrorOf || {};
+    let axisA = mo.axisA, axisB = mo.axisB;
+    if(axisA == null || axisB == null || adjacentEdgeIndex(source, axisA, axisB) === null){
+      const axisPair = resolveOpenPatternAxisVertices(source, mirror);
+      if(!axisPair){
+        alert('Could not match the mirror axis to a fold edge. Pick two adjacent corner points on the fold edge, or finish the axis line on the fold.');
+        return;
+      }
+      axisA = axisPair[0];
+      axisB = axisPair[1];
+    }
+    const merged = buildMergedOpenPattern(source, mirror, axisA, axisB);
+    if(!merged){ alert('Could not determine the shared fold edge.'); return; }
+    state.shapes = state.shapes.filter(sh=>sh.id!==source.id && sh.id!==mirror.id);
+    state.shapes.push(merged);
+    state.mirrorTargetId = null;
+    state.mirrorAxis = [];
+    state.mirrorAxisLine = null;
+    state.selectedShapeId = merged.id;
+    render();
+  }
 
+  function gradeInterpTOnEdge(shape, edgeIdx, newPt, nextIdx){
+    const a = shape.points[edgeIdx], b = shape.points[nextIdx];
+    if(shape.segCurve[edgeIdx]){
+      const ctrl = shape.segControl[edgeIdx] || defaultControl(a, b);
+      let bestT = 0, bestD = Infinity;
+      for(let k=0;k<=48;k++){
+        const u = k/48;
+        const p = bezierPoint(a, b, ctrl, u);
+        const dd = dist(p, newPt);
+        if(dd < bestD){ bestD = dd; bestT = u; }
+      }
+      return bestT;
+    }
+    const abLen = dist(a, b) || 1;
+    return Math.max(0, Math.min(1, dist(a, newPt)/abLen));
+  }
   function insertPointAfter(shape, index, newPt, curveSplit){
     const wasCurved = shape.segCurve[index];
-    const n = shape.points.length;
-    const nextIdx = shape.closed ? (index+1)%n : index+1;
-    const ga = shape.pointGrades[index];
-    // interpolate the new point's per-size grade from its two neighbours (weighted by where it falls
-    // along the original edge) so it grades smoothly with the rest of the piece instead of staying
-    // frozen at its base-size position whenever a different size is previewed
-    let newGrade;
-    if(nextIdx < shape.points.length && shape.pointGrades[nextIdx]){
-      const a = shape.points[index], b = shape.points[nextIdx];
-      const abLen = dist(a,b) || 1;
-      const t = Math.max(0, Math.min(1, dist(a,newPt)/abLen));
-      const gb = shape.pointGrades[nextIdx];
-      newGrade = ga.map((g,si)=>({dx: g.dx+(gb[si].dx-g.dx)*t, dy: g.dy+(gb[si].dy-g.dy)*t}));
-    } else {
-      newGrade = ga.map(g=>({...g}));
-    }
+    const newGrade = emptyPointGrade();
+    // Keep undivided edge controls so "Exclude from grading" can restore the pre-insert curve for nesting.
+    const originalCtrl = wasCurved
+      ? cloneSegCtrl(curveSplit && curveSplit.originalCtrl ? curveSplit.originalCtrl : shape.segControl[index])
+      : null;
     shape.points.splice(index+1, 0, newPt);
     shape.segCurve.splice(index+1, 0, wasCurved && !!curveSplit);
     shape.segControl.splice(index+1, 0, curveSplit ? curveSplit.rightCtrl : null);
@@ -1978,6 +4507,10 @@
     shape.pointGrades.splice(index+1, 0, newGrade);
     ensureGradePointExcluded(shape);
     shape.pointGradeExcluded.splice(index+1, 0, false);
+    ensurePointGradeSamples(shape);
+    shape.pointGradeSamples.splice(index+1, 0, {x:newPt.x, y:newPt.y});
+    ensurePointGradeBridge(shape);
+    shape.pointGradeBridge.splice(index+1, 0, originalCtrl ? {ctrl: cloneSegCtrl(originalCtrl)} : null);
     if(shape.cornerStyles) shape.cornerStyles.splice(index+1, 0, 'miter');
     if(wasCurved){
       if(curveSplit){
@@ -2072,11 +4605,17 @@
       const rp = rot(shape.points, off), rpg = rot(shape.pointGrades, off);
       ensureGradePointExcluded(shape);
       const rpgx = rot(shape.pointGradeExcluded, off);
+      ensurePointGradeSamples(shape);
+      const rpgs = rot(shape.pointGradeSamples, off);
+      ensurePointGradeBridge(shape);
+      const rpgb = rot(shape.pointGradeBridge, off);
       const rcs = shape.cornerStyles ? rot(shape.cornerStyles, off) : null;
       const rsc = rot(shape.segCurve, off), rsco = rot(shape.segControl, off), res = rot(shape.edgeSeam, off);
       shape.points = rp.slice(0, n-1);
       shape.pointGrades = rpg.slice(0, n-1);
       shape.pointGradeExcluded = rpgx.slice(0, n-1);
+      shape.pointGradeSamples = rpgs.slice(0, n-1);
+      shape.pointGradeBridge = rpgb.slice(0, n-1);
       if(rcs) shape.cornerStyles = rcs.slice(0, n-1);
       shape.segCurve = rsc.slice(0, n-2).concat([false]);
       shape.segControl = rsco.slice(0, n-2).concat([null]);
@@ -2086,6 +4625,10 @@
       shape.pointGrades = shape.pointGrades.slice(1);
       ensureGradePointExcluded(shape);
       shape.pointGradeExcluded = shape.pointGradeExcluded.slice(1);
+      ensurePointGradeSamples(shape);
+      shape.pointGradeSamples = shape.pointGradeSamples.slice(1);
+      ensurePointGradeBridge(shape);
+      shape.pointGradeBridge = shape.pointGradeBridge.slice(1);
       if(shape.cornerStyles) shape.cornerStyles = shape.cornerStyles.slice(1);
       shape.segCurve = shape.segCurve.slice(1);
       shape.segControl = shape.segControl.slice(1);
@@ -2095,6 +4638,10 @@
       shape.pointGrades = shape.pointGrades.slice(0, n-1);
       ensureGradePointExcluded(shape);
       shape.pointGradeExcluded = shape.pointGradeExcluded.slice(0, n-1);
+      ensurePointGradeSamples(shape);
+      shape.pointGradeSamples = shape.pointGradeSamples.slice(0, n-1);
+      ensurePointGradeBridge(shape);
+      shape.pointGradeBridge = shape.pointGradeBridge.slice(0, n-1);
       if(shape.cornerStyles) shape.cornerStyles = shape.cornerStyles.slice(0, n-1);
       shape.segCurve = shape.segCurve.slice(0, n-2);
       shape.segControl = shape.segControl.slice(0, n-2);
@@ -2104,6 +4651,10 @@
       shape.pointGrades.splice(index,1);
       ensureGradePointExcluded(shape);
       shape.pointGradeExcluded.splice(index,1);
+      ensurePointGradeSamples(shape);
+      shape.pointGradeSamples.splice(index,1);
+      ensurePointGradeBridge(shape);
+      shape.pointGradeBridge.splice(index,1);
       if(shape.cornerStyles) shape.cornerStyles.splice(index,1);
       shape.segCurve = shape.segCurve.slice(0,index-1).concat([false]).concat(shape.segCurve.slice(index+1));
       shape.segControl = shape.segControl.slice(0,index-1).concat([null]).concat(shape.segControl.slice(index+1));
@@ -2304,7 +4855,14 @@
   /** True when 1st→2nd click runs opposite ways along each piece’s shared edge (criss-cross / flip merge). */
   function mergeEdgeClickOpposite(A, a0, a1, B, b0, b1){
     const nA=A.points.length, nB=B.points.length;
-    return ((a0+1)%nA===a1) !== ((b0+1)%nB===b1);
+    const adjA = (a0+1)%nA===a1;
+    const adjB = (b0+1)%nB===b1;
+    if(adjA && adjB) return adjA !== adjB;
+    if(adjA !== adjB) return true;
+    const Pa1 = A.points[a0], Pa2 = A.points[a1];
+    const same = dist(Pa1, B.points[b0]) + dist(Pa2, B.points[b1]);
+    const cross = dist(Pa1, B.points[b1]) + dist(Pa2, B.points[b0]);
+    return cross + cmToPxAbs(0.04) < same;
   }
   /** After rigid edge match, mirror B across the seam if its body would overlap A instead of sitting beside it. */
   function mergeAlignWithOutwardPlacement(baseAlign, Pa1, Pa2, Apts, Bpts){
@@ -2334,7 +4892,7 @@
     if((i2+1)%n===i1) return i2;
     return null;
   }
-  /** Long boundary walk between two adjacent corners (skips the short shared edge). */
+  /** Long boundary walk between two vertices (picks longer arc when not on a shared seam edge). */
   function longBoundaryPathIndices(shape, fromIdx, toIdx){
     const n = shape.points.length;
     const fwd = []; let k = fromIdx;
@@ -2342,6 +4900,84 @@
     const bwd = []; k = fromIdx;
     for(let i=0;i<=n;i++){ bwd.push(k); if(k===toIdx) break; k=(k-1+n)%n; }
     return fwd.length > bwd.length ? fwd : bwd;
+  }
+  function mergeSeamPicksValid(shape, c0, c1){
+    if(adjacentEdgeIndex(shape, c0, c1) !== null) return true;
+    const eps = cmToPxAbs(0.15);
+    const P1 = shape.points[c0], P2 = shape.points[c1];
+    const short = shortBoundaryPathIndices(shape, c0, c1);
+    if(short.length < 2) return false;
+    return short.every(i=> distPointToSegment(shape.points[i], P1, P2) <= eps);
+  }
+  /** Expand picks to the full collinear seam run (top/bottom of a multi-node shared edge). */
+  function mergeResolvedSeamCorners(shape, c0, c1){
+    if(!shape || c0 == null || c1 == null) return null;
+    const Pc0 = shape.points[c0], Pc1 = shape.points[c1];
+    if(adjacentEdgeIndex(shape, c0, c1) !== null) return {c0, c1, P1: Pc0, P2: Pc1};
+    const eps = cmToPxAbs(0.15);
+    const short = shortBoundaryPathIndices(shape, c0, c1);
+    if(short.length < 2 || !short.every(i=> distPointToSegment(shape.points[i], Pc0, Pc1) <= eps)) return null;
+    const i0 = short[0], i1 = short[short.length - 1];
+    return {c0: i0, c1: i1, P1: shape.points[i0], P2: shape.points[i1]};
+  }
+  function mergeBoundaryVerticesOffSeam(shape, indices, P1, P2, eps){
+    eps = eps != null ? eps : cmToPxAbs(0.12);
+    if(!indices || !indices.length) return 0;
+    return indices.filter(i=> distPointToSegment(shape.points[i], P1, P2) > eps).length;
+  }
+  /** True when a boundary walk is only the shared join seam (Combine must skip it). */
+  function mergePathIsMostlySeam(shape, indices, P1, P2){
+    if(!indices || indices.length < 3) return true;
+    return mergeBoundaryVerticesOffSeam(shape, indices, P1, P2) < 2;
+  }
+  function mergePickOuterBoundaryIndices(shape, startIdx, endIdx, P1, P2){
+    const n = shape.points.length;
+    const fwd = []; let k = startIdx;
+    for(let i=0;i<=n+1;i++){ fwd.push(k); if(k===endIdx) break; k=(k+1)%n; }
+    const bwd = []; k = startIdx;
+    for(let i=0;i<=n+1;i++){ bwd.push(k); if(k===endIdx) break; k=(k-1+n)%n; }
+    const offFwd = mergeBoundaryVerticesOffSeam(shape, fwd, P1, P2);
+    const offBwd = mergeBoundaryVerticesOffSeam(shape, bwd, P1, P2);
+    if(offFwd !== offBwd) return offFwd > offBwd ? fwd : bwd;
+    return mergeOuterBoundaryIndices(shape, startIdx, endIdx);
+  }
+  /** Outer boundary walk that drops the whole shared seam (single edge or multi-vertex line). */
+  function mergeCombineBoundaryPath(shape, c0, c1, P1, P2){
+    const short = shortBoundaryPathIndices(shape, c0, c1);
+    const long = longBoundaryPathIndices(shape, c0, c1);
+    const dShort = mergePathMaxDistFromSeam(shape, short, P1, P2);
+    const dLong = mergePathMaxDistFromSeam(shape, long, P1, P2);
+    const tie = cmToPxAbs(0.05);
+    if(dLong > dShort + tie) return long;
+    if(dShort > dLong + tie) return short;
+    const shortOff = mergeBoundaryVerticesOffSeam(shape, short, P1, P2);
+    const longOff = mergeBoundaryVerticesOffSeam(shape, long, P1, P2);
+    if(longOff > shortOff) return long;
+    if(shortOff > longOff) return short;
+    return mergePickOuterBoundaryIndices(shape, c0, c1, P1, P2);
+  }
+  /** Merge combine: walk startIdx → endIdx on the outer boundary only — never the short picked seam edge. */
+  function mergeOuterBoundaryIndices(shape, startIdx, endIdx){
+    const n = shape.points.length;
+    const fwd = []; let k = startIdx;
+    for(let i=0;i<=n+1;i++){ fwd.push(k); if(k===endIdx) break; k=(k+1)%n; }
+    const bwd = []; k = startIdx;
+    for(let i=0;i<=n+1;i++){ bwd.push(k); if(k===endIdx) break; k=(k-1+n)%n; }
+    if(adjacentEdgeIndex(shape, startIdx, endIdx) !== null) return fwd.length > bwd.length ? fwd : bwd;
+    if((startIdx+1)%n===endIdx) return bwd;
+    if((endIdx+1)%n===startIdx) return fwd;
+    if((startIdx-1+n)%n===endIdx) return fwd;
+    if((endIdx-1+n)%n===startIdx) return bwd;
+    return fwd.length >= bwd.length ? fwd : bwd;
+  }
+  /** Shorter of the two boundary walks between two vertices (for full-pattern bridge arcs). */
+  function shortBoundaryPathIndices(shape, fromIdx, toIdx){
+    const n = shape.points.length;
+    const fwd = []; let k = fromIdx;
+    for(let i=0;i<=n;i++){ fwd.push(k); if(k===toIdx) break; k=(k+1)%n; }
+    const bwd = []; k = fromIdx;
+    for(let i=0;i<=n;i++){ bwd.push(k); if(k===toIdx) break; k=(k-1+n)%n; }
+    return fwd.length <= bwd.length ? fwd : bwd;
   }
   function cloneSegControl(c){
     if(!c) return null;
@@ -2354,23 +4990,120 @@
     const segCurve = [], segControl = [], edgeSeam = [];
     const pointGrades = indices.map(i=> shape.pointGrades[i].map(g=>({...g})));
     const cornerStyles = indices.map(i=> shape.cornerStyles[i]);
+    const nn = shape.points.length;
     for(let j=0;j<n-1;j++){
-      const ei = adjacentEdgeIndex(shape, indices[j], indices[j+1]);
-      if(ei===null) continue;
+      const iv = indices[j], ik = indices[j+1];
+      let ei = null, backward = false;
+      if((iv+1)%nn === ik){ ei = iv; backward = false; }
+      else if((ik+1)%nn === iv){ ei = ik; backward = true; }
+      if(ei===null){
+        segCurve.push(false);
+        segControl.push(null);
+        edgeSeam.push(null);
+        continue;
+      }
       segCurve.push(!!shape.segCurve[ei]);
       const c = shape.segControl[ei];
       if(!c) segControl.push(null);
       else if(Array.isArray(c)){
-        segControl.push([pointMap(c[0]), pointMap(c[1])]);
-      } else segControl.push(pointMap(c));
+        const h0 = pointMap(c[0]), h1 = pointMap(c[1]);
+        segControl.push(backward ? [h1, h0] : [h0, h1]);
+      } else if(backward && shape.segCurve[ei]){
+        const pa = pointMap(shape.points[iv]), pb = pointMap(shape.points[ik]);
+        segCurve[segCurve.length - 1] = true;
+        segControl.push(straightCubicControls(pa, pb));
+      } else segControl.push(c ? pointMap(c) : null);
       edgeSeam.push(shape.edgeSeam[ei]);
     }
     return {points:vtx, segCurve, segControl, edgeSeam, pointGrades, cornerStyles};
+  }
+  function stripInternalLinesOnSeam(shape, P1, P2){
+    if(!shape || !P1 || !P2) return;
+    const eps = cmToPxAbs(0.12);
+    shape.internalLines = (shape.internalLines||[]).filter(line=>{
+      if(!line.points || line.points.length < 2) return true;
+      return !line.points.every(p=> distPointToSegment(p, P1, P2) <= eps);
+    });
+  }
+  /** Drop picked-seam middle nodes after Combine — not outer corners that sit near the join line. */
+  function mergePruneSharedSeamInteriorVertices(shape, P1, P2, seamInteriorPts){
+    if(!shape || !shape.closed || shape.points.length < 4 || !P1 || !P2) return;
+    const killEps = cmToPxAbs(0.05);
+    const shouldDrop = p=>{
+      if(seamInteriorPts && seamInteriorPts.length){
+        return seamInteriorPts.some(k=> dist(k, p) <= killEps);
+      }
+      return mergePointOnSharedSeamInterior(p, P1, P2);
+    };
+    let guard = 0;
+    while(guard++ < shape.points.length + 2 && shape.points.length > 3){
+      let idx = -1;
+      for(let i=0; i<shape.points.length; i++){
+        if(shouldDrop(shape.points[i])){ idx = i; break; }
+      }
+      if(idx < 0) break;
+      deletePointAt(shape, idx);
+    }
+  }
+  function mergeClearEdgeSeamOnSharedSegment(shape, P1, P2){
+    if(!shape || !P1 || !P2) return;
+    const sc = segCount(shape);
+    const seamEps = cmToPxAbs(0.11);
+    const endEps = cmToPxAbs(0.08);
+    for(let i=0; i<sc; i++){
+      const [a,b] = edgeEndpoints(shape, i);
+      const onSeam = distPointToSegment(a, P1, P2) <= seamEps && distPointToSegment(b, P1, P2) <= seamEps;
+      if(!onSeam) continue;
+      const atEndA = dist(a, P1) <= endEps || dist(a, P2) <= endEps;
+      const atEndB = dist(b, P1) <= endEps || dist(b, P2) <= endEps;
+      if(atEndA && atEndB) continue;
+      shape.edgeSeam[i] = null;
+    }
+    clearFullPatternSeamCache(shape);
+  }
+  function mergeFinishCombinedOutline(shape, P1, P2, seamInteriorPts, keepPickedSeamMids){
+    if(!shape) return;
+    if(!keepPickedSeamMids) mergePruneSharedSeamInteriorVertices(shape, P1, P2, seamInteriorPts);
+    mergeClearEdgeSeamOnSharedSegment(shape, P1, P2);
+    const eps = cmToPxAbs(0.035);
+    dedupeClosedMergeRing(shape.points, shape.segCurve, shape.segControl, shape.edgeSeam,
+      shape.pointGrades, shape.cornerStyles, eps);
+    invalidatePointGradeBridge(shape);
+    clearFullPatternSeamCache(shape);
+  }
+  /** Closed ring only: drop a duplicate last vertex equal to the first — do not merge other points. */
+  function closeMergeRingOnly(pts, segCurve, segControl, edgeSeam, pointGrades, cornerStyles, eps){
+    eps = eps != null ? eps : cmToPxAbs(0.02);
+    if(pts.length > 2 && dist(pts[0], pts[pts.length-1]) <= eps){
+      pts.pop();
+      if(pointGrades.length) pointGrades.pop();
+      if(cornerStyles.length) cornerStyles.pop();
+      if(segCurve.length > pts.length) segCurve.pop();
+      if(segControl.length > pts.length) segControl.pop();
+      if(edgeSeam.length > pts.length) edgeSeam.pop();
+    }
+    const n = pts.length;
+    while(segCurve.length < n) pushMergeStraightEdge({segCurve, segControl, edgeSeam});
+    if(segCurve.length > n){
+      segCurve.length = n;
+      segControl.length = n;
+      edgeSeam.length = n;
+    }
   }
   function signedArea(pts){
     let a=0, n=pts.length;
     for(let i=0;i<n;i++){ const p=pts[i], q=pts[(i+1)%n]; a += p.x*q.y - q.x*p.y; }
     return a/2;
+  }
+  /** Removes consecutive duplicate vertices on a closed outline (merge / mirror combine). */
+  function dedupeClosedRingVertices(pts, eps){
+    if(!pts || !pts.length) return pts;
+    const out = [{x:pts[0].x, y:pts[0].y}];
+    for(let i=1;i<pts.length;i++){
+      if(dist(pts[i], out[out.length-1]) > eps) out.push({x:pts[i].x, y:pts[i].y});
+    }
+    if(out.length>2 && dist(out[0], out[out.length-1]) <= eps) out.pop();
+    return out.length >= 3 ? out : pts;
   }
   // Returns a reversed-winding copy of a shape's point/edge/vertex data (points, segCurve, segControl,
   // edgeSeam, pointGrades, cornerStyles), correctly remapping edge-indexed arrays to the new order.
@@ -2391,6 +5124,15 @@
     const pointGrades = shape.pointGrades.slice().reverse();
     const cornerStyles = shape.cornerStyles.slice().reverse();
     return {points, segCurve, segControl, edgeSeam, pointGrades, cornerStyles};
+  }
+  function flipSelectedPiece(axis){
+    const shape = shapeById(state.selectedShapeId);
+    if(!shape){
+      alert('Select a piece first, then click Flip Horizontal or Flip Vertical.');
+      return false;
+    }
+    flipShapeAxis(shape, axis==='v' ? 'v' : 'h');
+    return true;
   }
   function flipShapeAxis(shape, axis){
     if(!shape) return;
@@ -2453,6 +5195,7 @@
   function clearCanvasSelection(){
     state.selectedShapeId = null;
     state.selectedPointIndex = null;
+    state.selectMultiVertices = [];
     state.selectedGuideId = null;
     state.selectedEdge = null;
     state.selectedCorner = null;
@@ -2615,23 +5358,25 @@
   }
   // Graded outline uses the same control-point shift as the nested grade preview on canvas.
   function gradedEdgeEndpointsAndControl(shape, idx, sizeIndex){
-    const pts = gradedPoints(shape, sizeIndex);
+    const pts = gradedOutlinePoints(shape, sizeIndex);
     const n = pts.length;
     const a = pts[idx];
     const b = pts[(idx+1)%n];
     if(!shape.segCurve[idx]) return {a, b, ctrl: null};
     const ctrl0 = shape.segControl[idx];
+    const ba = cornerBasePointForDelta(shape, idx);
+    const bb = cornerBasePointForDelta(shape, (idx+1)%n);
     if(Array.isArray(ctrl0)){
       return {
         a, b,
         ctrl: [
-          {x: ctrl0[0].x+(a.x-shape.points[idx].x), y: ctrl0[0].y+(a.y-shape.points[idx].y)},
-          {x: ctrl0[1].x+(b.x-shape.points[(idx+1)%n].x), y: ctrl0[1].y+(b.y-shape.points[(idx+1)%n].y)},
+          {x: ctrl0[0].x+(a.x-ba.x), y: ctrl0[0].y+(a.y-ba.y)},
+          {x: ctrl0[1].x+(b.x-bb.x), y: ctrl0[1].y+(b.y-bb.y)},
         ],
       };
     }
     const c = ctrl0 || defaultControl(shape.points[idx], shape.points[(idx+1)%n]);
-    return {a, b, ctrl: {x: c.x+(a.x-shape.points[idx].x), y: c.y+(a.y-shape.points[idx].y)}};
+    return {a, b, ctrl: {x: c.x+(a.x-ba.x), y: c.y+(a.y-ba.y)}};
   }
   function gradedEdgeArcLengthPx(shape, idx, sizeIndex, steps=24){
     const {a, b, ctrl} = gradedEdgeEndpointsAndControl(shape, idx, sizeIndex);
@@ -2661,33 +5406,52 @@
   function formatLengthInDisplayUnit(cm){
     return cmToDisplayUnit(cm).toFixed(2)+' '+state.unit;
   }
-  function edgeLengthResultBoxHTML(shape, idx, title){
-    const isCurve = shape.segCurve[idx];
-    let inner = '';
-    if(state.gradeSizes.length>1){
-      inner += '<div class="metric"><span class="k">'+(title||'Edge length')+'</span><span class="v" style="font-size:10px;color:var(--muted)">all sizes</span></div>';
+  function edgeLengthResultBoxHTML(shape, idx, opts){
+    opts = opts || {};
+    const isCurve = !!shape.segCurve[idx];
+    const bi = state.baseSizeIndex;
+    if(opts.compact){
+      const alongCm = pxToCm(gradedEdgeArcLengthPx(shape, idx, bi));
+      let html = '<div class="edge-stats-card">'+
+        '<div class="edge-stats-row edge-stats-row--primary">'+
+        '<span class="edge-stats-k">Length along edge</span>'+
+        '<span class="edge-stats-v">'+formatLengthInDisplayUnit(alongCm)+'</span></div>';
+      if(isCurve){
+        const {a,b} = gradedEdgeEndpointsAndControl(shape, idx, bi);
+        html += '<div class="edge-stats-row"><span class="edge-stats-k">Chord (straight)</span>'+
+          '<span class="edge-stats-v">'+formatLengthInDisplayUnit(pxToCm(dist(a,b)))+'</span></div>';
+      }
+      if(state.gradeSizes.length>1){
+        html += '<p class="edge-stats-note">Per-size lengths and grade rules live in <button type="button" class="btn-link" id="openGradingFromEdge">Grading</button>.</p>';
+      }
+      html += '</div>';
+      return html;
+    }
+    const multi = state.gradeSizes.length>1;
+    let thead = '';
+    if(multi){
+      thead = isCurve
+        ? '<thead><tr><th scope="col">Size</th><th scope="col">Along edge</th><th scope="col">Chord</th></tr></thead>'
+        : '<thead><tr><th scope="col">Size</th><th scope="col">Length</th></tr></thead>';
+    }
+    let rows = '';
+    if(multi){
       state.gradeSizes.forEach((sz,si)=>{
         const lenCm = pxToCm(gradedEdgeArcLengthPx(shape, idx, si));
-        const isBase = si===state.baseSizeIndex;
-        inner += '<div class="metric"><span class="k">'+sz.name+(isBase?' (base)':'')+'</span><span class="v">'+formatLengthInDisplayUnit(lenCm)+'</span></div>';
-      });
-      if(isCurve){
-        inner += '<div class="metric"><span class="k">Chord (straight)</span><span class="v" style="font-size:10px;color:var(--muted)">per size</span></div>';
-        state.gradeSizes.forEach((sz,si)=>{
+        const isBase = si===bi;
+        const name = sz.name+(isBase?' <span class="edge-size-base">base</span>':'');
+        if(isCurve){
           const {a,b} = gradedEdgeEndpointsAndControl(shape, idx, si);
-          const isBase = si===state.baseSizeIndex;
-          inner += '<div class="metric"><span class="k">'+sz.name+(isBase?' (base)':'')+'</span><span class="v">'+formatLengthInDisplayUnit(pxToCm(dist(a,b)))+'</span></div>';
-        });
-      }
+          rows += '<tr><td class="edge-size-name">'+name+'</td><td class="edge-size-val">'+formatLengthInDisplayUnit(lenCm)+'</td>'+
+            '<td class="edge-size-val">'+formatLengthInDisplayUnit(pxToCm(dist(a,b)))+'</td></tr>';
+        } else {
+          rows += '<tr><td class="edge-size-name">'+name+'</td><td class="edge-size-val">'+formatLengthInDisplayUnit(lenCm)+'</td></tr>';
+        }
+      });
     } else {
-      const alongCm = pxToCm(edgeArcLengthPx(shape, idx));
-      inner = '<div class="metric"><span class="k">'+(title||'Line length')+'</span><span class="v">'+formatLengthInDisplayUnit(alongCm)+'</span></div>';
-      if(isCurve){
-        const [a,b]=edgeEndpoints(shape,idx);
-        inner += '<div class="metric"><span class="k">Chord (straight)</span><span class="v">'+formatLengthInDisplayUnit(pxToCm(dist(a,b)))+'</span></div>';
-      }
+      return edgeLengthResultBoxHTML(shape, idx, {compact:true});
     }
-    return '<div class="result-box" style="margin-bottom:12px">'+inner+'</div>';
+    return '<div class="edge-size-table-wrap"><table class="edge-size-table">'+thead+'<tbody>'+rows+'</tbody></table></div>';
   }
   function gradeStepInputId(pIdx, opts, si, axis){
     opts = opts || {};
@@ -2786,7 +5550,14 @@
     state.gradeSizes.forEach((sz,si)=>{
       const g = pointGradeArr[si] || {dx:0,dy:0};
       const isBase = si===state.baseSizeIndex;
-      const total = cumulativeGrade(pointGradeArr, si, state.baseSizeIndex);
+      let total;
+      if(pIdx != null && !opts.cutline && opts.buttonIdx==null){
+        const pos = cornerGradePosition(shape, pIdx, si);
+        const base = isCornerGradeExcluded(shape, pIdx) ? cornerSamplePosition(shape, pIdx) : shape.points[pIdx];
+        total = {dx: pos.x-base.x, dy: pos.y-base.y};
+      } else {
+        total = cumulativeGrade(pointGradeArr, si, state.baseSizeIndex);
+      }
       const checked = state.gradeSelectedSizes.includes(si);
       html += '<tr style="'+(isBase?'opacity:.55':'')+'">';
       if(cornerOnlyCopy) html += '<td><input type="checkbox" data-pg-sel="'+si+'" '+(checked?'checked':'')+'></td>';
@@ -2880,6 +5651,40 @@
       if(p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY) idxs.push(i);
     });
     return idxs;
+  }
+  /** Outline vertices inside a marquee — box-select picks corners, not the whole piece bbox. */
+  function collectVerticesInMarquee(minX, maxX, minY, maxY){
+    const hits = [];
+    state.shapes.forEach(s=>{
+      if(s.mirrorOf) return;
+      s.points.forEach((p, i)=>{
+        if(p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY) hits.push({shapeId:s.id, index:i});
+      });
+    });
+    return hits;
+  }
+  function applyVertexMarqueeSelection(minX, maxX, minY, maxY){
+    const vtxHits = collectVerticesInMarquee(minX, maxX, minY, maxY);
+    if(!vtxHits.length) return false;
+    const byShape = {};
+    vtxHits.forEach(h=>{
+      if(!byShape[h.shapeId]) byShape[h.shapeId] = [];
+      byShape[h.shapeId].push(h.index);
+    });
+    let shapeId = vtxHits[0].shapeId, bestCount = 0;
+    Object.keys(byShape).forEach(sid=>{
+      const n = byShape[sid].length;
+      if(n > bestCount){ bestCount = n; shapeId = +sid; }
+    });
+    const idxs = byShape[shapeId].slice().sort((a,b)=>a-b);
+    state.selectedShapeId = shapeId;
+    state.selectedPointIndex = idxs[0];
+    state.selectMultiVertices = idxs.length > 1 ? idxs : [];
+    state.selectedEdge = null;
+    state.selectedCutline = null;
+    state.multiSelect = [];
+    clearGradeMultiCorners();
+    return true;
   }
   function applyGradeStepToCornerIndices(shape, indices, si, axis, valueCm){
     if(!shape || !indices.length || si===state.baseSizeIndex) return;
@@ -2987,42 +5792,14 @@
     return {forward, backward};
   }
   function visibleSegmentLengthPx(shape, pts, i, j, sizeIndex){
+    if(useGradeSpanBetween(shape, i, j)) return gradedBoundarySpanArcLengthPx(shape, pts, i, j);
     const edgeIdx = boundaryEdgeIndexBetween(shape, i, j);
-    if(edgeIdx >= 0 && shape.segCurve[edgeIdx]) return gradedEdgeArcLengthPx(shape, edgeIdx, sizeIndex);
-    return dist(pts[i], pts[j]);
+    if(edgeIdx >= 0) return gradedEdgeArcLengthPx(shape, edgeIdx, sizeIndex);
+    return gradedBoundaryWalkArcLengthPx(shape, pts, i, j, sizeIndex);
   }
-  /** Length along the graded outline that skips excluded points (matches dashed grade preview). */
+  /** Length along dashed grade preview (matches buildGradedOutlinePathD). */
   function gradedEffectiveOutlinePathLengthPx(shape, fromIdx, toIdx, sizeIndex){
-    const pts = gradedPoints(shape, sizeIndex);
-    const vis = gradedOutlineVertexIndices(shape);
-    if(vis.length < 2) return {forward: dist(pts[fromIdx], pts[toIdx]), backward: null};
-    const ia = vis.indexOf(fromIdx), ib = vis.indexOf(toIdx);
-    if(ia < 0 || ib < 0){
-      const pa = ia >= 0 ? pts[fromIdx] : shape.points[fromIdx];
-      const pb = ib >= 0 ? pts[toIdx] : shape.points[toIdx];
-      return {forward: dist(pa, pb), backward: null};
-    }
-    if(ia === ib) return {forward: 0, backward: 0};
-    const m = vis.length;
-    if(!shape.closed){
-      const lo = Math.min(ia, ib), hi = Math.max(ia, ib);
-      let total = 0;
-      for(let k=lo; k<hi; k++) total += visibleSegmentLengthPx(shape, pts, vis[k], vis[k+1], sizeIndex);
-      return {forward: total, backward: null};
-    }
-    let forward = 0, k = ia;
-    while(k !== ib){
-      forward += visibleSegmentLengthPx(shape, pts, vis[k], vis[(k+1)%m], sizeIndex);
-      k = (k+1)%m;
-    }
-    let backward = 0;
-    k = ia;
-    while(k !== ib){
-      const kp = (k-1+m)%m;
-      backward += visibleSegmentLengthPx(shape, pts, vis[kp], vis[k], sizeIndex);
-      k = kp;
-    }
-    return {forward, backward};
+    return gradedBoundaryPathLengthPx(shape, fromIdx, toIdx, sizeIndex);
   }
   function boundaryEdgesClockwise(shape, fromVtx, toVtx){
     const n = shape.points.length;
@@ -3234,7 +6011,7 @@
       '</div>';
   }
   function toolClearsMeasureSession(resolved){
-    return ['draw','trace','trace2','circle','ellipse','rectangle','marker','blend','mirror','merge','fold',
+    return ['draw','trace','trace2','circle','ellipse','polygon','rectangle','marker','blend','mirror','merge','fold',
       'foldunfold','slash','split','offset','transform','fillet','dart','button','cutline','notch','seam'].includes(resolved);
   }
   // Walks forward along the boundary starting at the beginning of startEdgeIdx, for the given
@@ -3333,17 +6110,299 @@
     const dx=b.x-a.x, dy=b.y-a.y, len=Math.hypot(dx,dy)||1;
     return {point:{x:a.x+dx*t, y:a.y+dy*t}, nx:dy/len, ny:-dx/len, tx:dx/len, ty:dy/len};
   }
-  /** Same as edgePointAndNormal but nx/ny point away from the piece interior (for offset / seam). */
-  function edgePointAndNormalOutward(shape, edgeIdx, t){
-    const geo = edgePointAndNormal(shape, edgeIdx, t);
-    if(!shape.closed) return geo;
-    const c = centroid(shape.points);
-    const vx = geo.point.x - c.x, vy = geo.point.y - c.y;
-    if(vx*vx + vy*vy < 1e-8) return geo;
-    const dot = geo.nx*vx + geo.ny*vy;
-    if(dot >= 0) return geo;
-    return {...geo, nx:-geo.nx, ny:-geo.ny};
+  function shapeBoundarySignedArea(shape){
+    const pts = shape.points;
+    if(!pts || !pts.length) return 0;
+    let a = 0;
+    const n = pts.length;
+    for(let i=0;i<n;i++){
+      const p = pts[i], q = pts[(i+1)%n];
+      a += p.x*q.y - q.x*p.y;
+    }
+    return a * 0.5;
   }
+  /** Reflex corner from vertex ring only (used while building a merged outline). */
+  function isReflexCornerOnData(points, cornerIdx){
+    const n = points.length;
+    if(n<3) return false;
+    const prev = points[(cornerIdx-1+n)%n], cur = points[cornerIdx], next = points[(cornerIdx+1)%n];
+    const tin = {x: cur.x-prev.x, y: cur.y-prev.y};
+    const tout = {x: next.x-cur.x, y: next.y-cur.y};
+    const cross = tin.x*tout.y - tin.y*tout.x;
+    const ccw = polygonSignedArea2(points) >= 0;
+    return ccw ? cross < -1e-5 : cross > 1e-5;
+  }
+  function polygonSignedArea2(pts){
+    if(!pts || pts.length<3) return 0;
+    let a=0;
+    for(let i=0;i<pts.length;i++){
+      const p=pts[i], q=pts[(i+1)%pts.length];
+      a += p.x*q.y - q.x*p.y;
+    }
+    return a*0.5;
+  }
+  /** Reflex (concave) corner on a closed boundary — offset miters fold inward here. */
+  function isReflexCorner(shape, cornerIdx){
+    if(!shape || !shape.closed) return false;
+    const n = shape.points.length;
+    const sc = segCount(shape);
+    const prevEdge = (cornerIdx - 1 + n) % n;
+    const nextEdge = cornerIdx;
+    if(prevEdge >= sc || nextEdge >= sc) return false;
+    const pIn0 = edgePointAndNormal(shape, prevEdge, 0.88).point;
+    const pIn1 = edgePointAndNormal(shape, prevEdge, 1).point;
+    const pOut0 = edgePointAndNormal(shape, nextEdge, 0).point;
+    const pOut1 = edgePointAndNormal(shape, nextEdge, Math.min(0.12, 1)).point;
+    const tin = {x: pIn1.x-pIn0.x, y: pIn1.y-pIn0.y};
+    const tout = {x: pOut1.x-pOut0.x, y: pOut1.y-pOut0.y};
+    const cross = tin.x*tout.y - tin.y*tout.x;
+    const ccw = shapeBoundarySignedArea(shape) >= 0;
+    return ccw ? cross < -1e-5 : cross > 1e-5;
+  }
+  /** Add-dart leg positions — same math as win_cad_solution.html (edgePointAndNormal, tip opposite normal). */
+  function dartGeometryOnEdge(shape, edgeIdx, distCm, intakeCm, lengthCm){
+    if(!shape || edgeIdx==null) return null;
+    const edgeLenCm = pxToCm(edgeArcLengthPx(shape, edgeIdx));
+    const distCmClamped = Math.max(0, Math.min(edgeLenCm, distCm));
+    const distPx = cmToPx(distCmClamped);
+    const halfIntakePx = cmToPx(intakeCm) / 2;
+    const lengthPx = cmToPx(lengthCm);
+    const edgePx = edgeArcLengthPx(shape, edgeIdx);
+    const tA = tFromArcLengthPx(shape, edgeIdx, Math.max(0, distPx - halfIntakePx));
+    const tB = tFromArcLengthPx(shape, edgeIdx, Math.min(edgePx, distPx + halfIntakePx));
+    const tCenter = tFromArcLengthPx(shape, edgeIdx, distPx);
+    if(tA <= 0 || tB >= 1 || tA >= tB) return null;
+    const legA = edgePointAndNormal(shape, edgeIdx, tA).point;
+    const legB = edgePointAndNormal(shape, edgeIdx, tB).point;
+    const centerData = edgePointAndNormal(shape, edgeIdx, tCenter);
+    const tip = {x: centerData.point.x - centerData.nx * lengthPx, y: centerData.point.y - centerData.ny * lengthPx};
+    return {legA, legB, tip, edgeIdx};
+  }
+  /** After add-dart splits one edge into four, carry seam/grade/notch metadata from the source piece. */
+  function applyDartInsertArraysFromSource(src, ns, splitEdgeIdx){
+    padClosedShapeSegments(src);
+    padClosedShapeSegments(ns);
+    const n = src.points.length;
+    const insertAt = splitEdgeIdx + 1;
+    const spliceArr = (arr, fill)=>{
+      if(!arr) return undefined;
+      const out = arr.slice(0, insertAt);
+      for(let j = 0; j < 3; j++) out.push(typeof fill === 'function' ? fill(j) : fill);
+      for(let k = insertAt; k < n; k++) out.push(arr[k]);
+      return out;
+    };
+    ns.pointGrades = spliceArr(src.pointGrades, () => emptyPointGrade());
+    ensureGradePointExcluded(src);
+    ns.pointGradeExcluded = spliceArr(src.pointGradeExcluded, false);
+    ensurePointGradeSamples(src);
+    ns.pointGradeSamples = spliceArr(src.pointGradeSamples, j => ({
+      x: ns.points[insertAt + j].x,
+      y: ns.points[insertAt + j].y,
+    }));
+    ensurePointGradeBridge(src);
+    ns.pointGradeBridge = spliceArr(src.pointGradeBridge, null);
+    if(src.cornerStyles) ns.cornerStyles = spliceArr(src.cornerStyles, 'miter');
+    padClosedShapeSegments(src);
+    const seamOnEdge = (src.edgeSeam && src.edgeSeam[splitEdgeIdx]) || null;
+    const sc = ns.segCurve.length;
+    ns.edgeSeam = new Array(sc).fill(null);
+    for(let e = 0; e < sc; e++){
+      if(e < splitEdgeIdx) ns.edgeSeam[e] = src.edgeSeam && src.edgeSeam[e] != null ? src.edgeSeam[e] : null;
+      else if(e < splitEdgeIdx + 4) ns.edgeSeam[e] = seamOnEdge;
+      else ns.edgeSeam[e] = src.edgeSeam && src.edgeSeam[e - 3] != null ? src.edgeSeam[e - 3] : null;
+    }
+    ns.notches = (src.notches || []).map(nt => {
+      const copy = {...nt, id: nt.id || uid()};
+      if(copy.edgeIndex > splitEdgeIdx) copy.edgeIndex += 3;
+      return copy;
+    });
+    ns.internalLines = src.internalLines ? JSON.parse(JSON.stringify(src.internalLines)) : [];
+    ns.buttonPoints = src.buttonPoints
+      ? src.buttonPoints.map(bp => ({
+        ...bp,
+        pointGrade: bp.pointGrade ? bp.pointGrade.map(g => ({...g})) : emptyPointGrade(),
+      }))
+      : [];
+    ns.grainline = src.grainline
+      ? {A: {...src.grainline.A}, B: {...src.grainline.B}}
+      : ns.grainline;
+    if(src.foldEdge != null) ns.foldEdge = src.foldEdge > splitEdgeIdx ? src.foldEdge + 3 : src.foldEdge;
+    ns.fillColor = src.fillColor;
+    ns.strokeWidth = src.strokeWidth;
+    ns.fillOpacity = src.fillOpacity;
+    ns.lineDash = src.lineDash;
+    ns.independentSelect = src.independentSelect;
+    if(src.foldInfo) ns.foldInfo = {...src.foldInfo};
+  }
+  /** Walk corner indices along a closed ring from `from` until `stop` (inclusive). */
+  function dartRingWalkIndices(from, stop, n){
+    const out = [];
+    for(let k = from, guard = 0; guard <= n; guard++){
+      out.push(k);
+      if(k === stop) break;
+      k = (k + 1) % n;
+    }
+    if(!out.length || out[out.length - 1] !== stop) return null;
+    return out;
+  }
+  /** Remap per-vertex arrays after slash-and-rotate transfer (same ring walk as reference HTML). */
+  function applyDartTransferArraysFromSource(src, ns, arrayA, arrayB, tipIdx){
+    ensureGradePointExcluded(src);
+    ensurePointGradeSamples(src);
+    ensurePointGradeBridge(src);
+    const pick = (arr, idx, fallback)=>{
+      if(!arr || idx == null) return typeof fallback === 'function' ? fallback() : fallback;
+      const v = arr[idx];
+      if(v == null && typeof fallback === 'function') return fallback();
+      if(Array.isArray(v)) return v.map(x=>({...x}));
+      if(v && typeof v === 'object' && !Array.isArray(v)) return {...v};
+      return v != null ? v : (typeof fallback === 'function' ? fallback() : fallback);
+    };
+    const oldForNew = [];
+    arrayB.forEach((k,j)=>{ oldForNew[j] = k; });
+    oldForNew[arrayB.length] = tipIdx;
+    for(let j = 0; j < arrayA.length - 1; j++) oldForNew[arrayB.length + 1 + j] = arrayA[j];
+    ns.pointGrades = oldForNew.map(k => pick(src.pointGrades, k, emptyPointGrade));
+    ns.pointGradeExcluded = oldForNew.map(k => !!(src.pointGradeExcluded && src.pointGradeExcluded[k]));
+    ns.pointGradeSamples = oldForNew.map((k, ni) => {
+      const p = ns.points[ni];
+      const s = src.pointGradeSamples && src.pointGradeSamples[k];
+      return s ? {...s} : {x:p.x, y:p.y};
+    });
+    ns.pointGradeBridge = oldForNew.map(k => src.pointGradeBridge ? src.pointGradeBridge[k] : null);
+    if(src.cornerStyles) ns.cornerStyles = oldForNew.map(k => src.cornerStyles[k] || 'miter');
+    if(src.edgeSeam && src.edgeSeam.length === segCount(src)){
+      const sc = ns.segCurve.length;
+      ns.edgeSeam = new Array(sc).fill(null);
+      const nv = oldForNew.length;
+      for(let e = 0; e < sc; e++){
+        const a = oldForNew[e];
+        const b = oldForNew[(e + 1) % nv];
+        const wasEdge = adjacentEdgeIndex(src, a, b);
+        ns.edgeSeam[e] = wasEdge != null && src.edgeSeam[wasEdge] ? {...src.edgeSeam[wasEdge]} : null;
+      }
+    }
+    if(src.foldEdge != null){
+      const fa = src.foldEdge;
+      const fb = (fa + 1) % src.points.length;
+      for(let e = 0; e < ns.segCurve.length; e++){
+        const na = oldForNew[e];
+        const nb = oldForNew[(e + 1) % oldForNew.length];
+        if(na === fa && nb === fb){ ns.foldEdge = e; break; }
+      }
+    }
+    ns.notches = (src.notches || []).map(nt => {
+      const copy = {...nt, id: nt.id || uid()};
+      if(nt.cornerIndex != null){
+        const ni = oldForNew.indexOf(nt.cornerIndex);
+        if(ni >= 0) copy.cornerIndex = ni;
+      }
+      if(nt.edgeIndex != null){
+        const ea = nt.edgeIndex;
+        const eb = (ea + 1) % src.points.length;
+        for(let e = 0; e < ns.segCurve.length; e++){
+          const oa = oldForNew[e % oldForNew.length];
+          const ob = oldForNew[(e + 1) % oldForNew.length];
+          if(adjacentEdgeIndex(src, oa, ob) === ea
+            || adjacentEdgeIndex(src, ob, oa) === ea){ copy.edgeIndex = e; break; }
+        }
+      }
+      return copy;
+    });
+  }
+  function carryDartPieceStyle(src, ns){
+    ns.label = src.label;
+    ns.color = src.color;
+    ns.pieceInfo = {...src.pieceInfo};
+    ns.fillColor = src.fillColor;
+    ns.strokeWidth = src.strokeWidth;
+    ns.fillOpacity = src.fillOpacity;
+    ns.lineDash = src.lineDash;
+    ns.independentSelect = src.independentSelect;
+    ns.grainline = src.grainline
+      ? {A: {...src.grainline.A}, B: {...src.grainline.B}}
+      : ns.grainline;
+    ns.internalLines = src.internalLines ? JSON.parse(JSON.stringify(src.internalLines)) : [];
+    ns.buttonPoints = src.buttonPoints ? src.buttonPoints.map(bp => ({...bp})) : [];
+    ns.notches = src.notches ? src.notches.map(nt => ({...nt})) : [];
+    if(src.foldEdge != null) ns.foldEdge = src.foldEdge;
+    if(src.foldInfo) ns.foldInfo = {...src.foldInfo};
+  }
+  /**
+   * Outward normal from boundary winding only.
+   * Right-hand normal of the tangent is outward for a positive-area (CCW in this y-down
+   * coordinate system) outline and inward for the opposite winding — flip that case once.
+   * Do not flip per sample toward the centroid: concave scallops and notches point
+   * toward the centroid and were being pushed back into the piece.
+   */
+  function samplePointTangentOnPolyline(pts, t){
+    if(!pts || pts.length < 2) return null;
+    const lens = [0];
+    for(let i=1;i<pts.length;i++) lens.push(lens[i-1] + dist(pts[i-1], pts[i]));
+    const total = lens[lens.length-1] || 1;
+    const target = Math.max(0, Math.min(1, t)) * total;
+    let i = 1;
+    while(i < pts.length && lens[i] < target) i++;
+    if(i >= pts.length) i = pts.length - 1;
+    const i0 = Math.max(0, i - 1);
+    const segLen = lens[i] - lens[i0] || 1;
+    const u = Math.max(0, Math.min(1, (target - lens[i0]) / segLen));
+    const a = pts[i0], b = pts[i];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    return {point:{x:a.x + dx*u, y:a.y + dy*u}, tx:dx/len, ty:dy/len};
+  }
+  function buildBridgeBoundaryPointSeries(shape, edgeIdx){
+    const bridges = shape.fullPatternBridges;
+    const G = shape.fullPatternSource;
+    if(!bridges || !G || edgeIdx < 0 || edgeIdx >= bridges.length || !bridges[edgeIdx]) return null;
+    if(!shape._bridgeBoundaryCache) shape._bridgeBoundaryCache = {};
+    if(shape._bridgeBoundaryCache[edgeIdx]) return shape._bridgeBoundaryCache[edgeIdx];
+    const br = bridges[edgeIdx];
+    const pseudo = {points: G.srcPoints, closed: true};
+    const path = shortBoundaryPathIndices(pseudo, br.fromV, br.toV);
+    if(path.length < 2){
+      shape._bridgeBoundaryCache[edgeIdx] = null;
+      return null;
+    }
+    const mirrorSet = new Set(br.mirrorEdges || []);
+    let out = [];
+    for(let j=0;j<path.length-1;j++){
+      const va = path[j], vb = path[j+1];
+      let ei = adjacentEdgeIndex(pseudo, va, vb);
+      let rev = false;
+      if(ei == null){ ei = adjacentEdgeIndex(pseudo, vb, va); rev = true; }
+      if(ei == null) continue;
+      const mini = seamMiniShapeFromSourceEdge(G, ei, mirrorSet.has(ei), rev);
+      const ts = flattenEdgeTsForOffset(mini, 0, cmToPxAbs(0.35));
+      for(let ti=0;ti<ts.length;ti++){
+        const p = edgePointAndNormal(mini, 0, ts[ti]).point;
+        if(!out.length) out.push(p);
+        else if(dist(out[out.length-1], p) > cmToPxAbs(0.008)) out.push(p);
+      }
+    }
+    shape._bridgeBoundaryCache[edgeIdx] = out.length >= 2 ? out : null;
+    return shape._bridgeBoundaryCache[edgeIdx];
+  }
+  function edgePointAndNormalOutward(shape, edgeIdx, t){
+    let geo = null;
+    if(shape.fullPatternBridges && shape.fullPatternBridges[edgeIdx]){
+      const arc = buildBridgeBoundaryPointSeries(shape, edgeIdx);
+      const samp = arc && arc.length >= 2 ? samplePointTangentOnPolyline(arc, t) : null;
+      if(samp){
+        const len = Math.hypot(samp.tx, samp.ty) || 1;
+        geo = {point:samp.point, nx:samp.ty/len, ny:-samp.tx/len, tx:samp.tx/len, ty:samp.ty/len};
+      }
+    }
+    if(!geo) geo = edgePointAndNormal(shape, edgeIdx, t);
+    let nx = geo.nx, ny = geo.ny;
+    if(shape.closed && shapeBoundarySignedArea(shape) < 0){
+      nx = -nx; ny = -ny;
+    }
+    return {...geo, nx, ny};
+  }
+  const DEBUG_SEAM_GEOMETRY = false;
+  function seamDebugOn(){ return DEBUG_SEAM_GEOMETRY || (typeof window !== 'undefined' && !!window.wcsSeamDebug); }
   /** Closest point on one edge to `pos` — used by the Notch tool for edge/body clicks. */
   function findNearestPointOnEdge(shape, edgeIdx, pos){
     const [a,b] = edgeEndpoints(shape, edgeIdx);
@@ -4145,7 +7204,7 @@
     if(tool==='align') return 'none';
   const hasInternalCuts = !!(shape.internalLines && shape.internalLines.length);
     if((shape.mergeHalves && shape.mergeHalves.length || hasInternalCuts) && (tool==='select' || tool==='move')) return 'none';
-    if(!['select','button','dart','cutline','fillet','split','offset','fold','foldunfold','slash','mirror','seam','notch','transform'].includes(tool)) return 'none';
+    if(!['select','button','dart','cutline','fillet','split','offset','fold','foldunfold','slash','mirror','seam','notch','transform','distribute','align','blend','marker'].includes(tool)) return 'none';
     return shape.closed ? 'visibleFill' : 'visibleStroke';
   }
 
@@ -4224,7 +7283,8 @@
         startCutlineControls: (shape.internalLines||[]).map(l=>(l.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null)),
         startButtonPoints: (shape.buttonPoints||[]).map(bp=>({x:bp.x,y:bp.y})),
         startMirrorAxis: mirrorDraftDragSnapshot(shape),
-        startMergeHalves: cloneMergeHalves(shape.mergeHalves)}, grabExtra);
+        startMergeHalves: cloneMergeHalves(shape.mergeHalves),
+        startFullPatternSource: cloneFullPatternDragSnapshot(shape.fullPatternSource)}, grabExtra);
       return true;
     }
     const cluster = connectedShapeCluster(shapeId);
@@ -4239,7 +7299,8 @@
       startCutlineControls: (shape.internalLines||[]).map(l=>(l.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null)),
       startButtonPoints: (shape.buttonPoints||[]).map(bp=>({x:bp.x,y:bp.y})),
       startMirrorAxis: mirrorDraftDragSnapshot(shape),
-      startMergeHalves: cloneMergeHalves(shape.mergeHalves)}, grabExtra);
+      startMergeHalves: cloneMergeHalves(shape.mergeHalves),
+      startFullPatternSource: cloneFullPatternDragSnapshot(shape.fullPatternSource)}, grabExtra);
     return true;
   }
 
@@ -4294,6 +7355,7 @@
   function startSelectPointDrag(shapeId, idx, pos){
     state.selectedShapeId = shapeId;
     state.selectedPointIndex = idx;
+    state.selectMultiVertices = [];
     state.selectedEdge = null;
     state.selectedCutline = null;
     const shape = shapeById(shapeId);
@@ -4342,15 +7404,17 @@
     if(!a || !b) return null;
     if(base.segCurve[edgeIdx]){
       const ctrl0 = base.segControl[edgeIdx];
+      const ba = cornerBasePointForDelta(base, edgeIdx);
+      const bb = cornerBasePointForDelta(base, (edgeIdx+1)%n);
       let ctrl;
       if(Array.isArray(ctrl0)){
         ctrl = [
-          {x:ctrl0[0].x+(a.x-base.points[edgeIdx].x), y:ctrl0[0].y+(a.y-base.points[edgeIdx].y)},
-          {x:ctrl0[1].x+(b.x-base.points[(edgeIdx+1)%n].x), y:ctrl0[1].y+(b.y-base.points[(edgeIdx+1)%n].y)},
+          {x:ctrl0[0].x+(a.x-ba.x), y:ctrl0[0].y+(a.y-ba.y)},
+          {x:ctrl0[1].x+(b.x-bb.x), y:ctrl0[1].y+(b.y-bb.y)},
         ];
       } else {
         const c = ctrl0 || defaultControl(base.points[edgeIdx], base.points[(edgeIdx+1)%n]);
-        ctrl = {x:c.x+(a.x-base.points[edgeIdx].x), y:c.y+(a.y-base.points[edgeIdx].y)};
+        ctrl = {x:c.x+(a.x-ba.x), y:c.y+(a.y-ba.y)};
       }
       const p = bezierPoint(a,b,ctrl,t);
       const d = bezierDerivative(a,b,ctrl,t);
@@ -4479,13 +7543,256 @@
       return ix ? [ob, ix, oa2] : [ob, oa2];
     }
   }
-  // closes an open end of a seam-allowance run back to the piece's actual corner point,
-  // instead of leaving a floating tick disconnected from the outline.
+  /** Optional stub on the offset only (never chord from piece corner — those read as stray tails). */
   function endCapTick(cornerPt, atPoint){
-    return [cornerPt, atPoint];
+    return [];
+  }
+  function appendSeamJoinPoints(current, joinPts){
+    if(!joinPts || !joinPts.length) return;
+    const eps = cmToPxAbs(0.035);
+    joinPts.forEach(p=>{
+      const tail = current[current.length-1];
+      if(!tail || dist(tail, p) > eps) current.push(p);
+    });
+  }
+  function seamGeomLog(tag, data){
+    if(seamDebugOn()) console.log('[SEAM '+tag+']', data);
+  }
+  /** Numeric cleanup only — not used to repair bad seam geometry. */
+  function seamNumericCleanup(pts, closed){
+    if(!pts || !pts.length) return pts;
+    const eps = cmToPxAbs(0.035);
+    let p = collapseNearDuplicatePoints(pts, eps);
+    if(p.length >= 2 && closed){
+      const first = p[0], last = p[p.length-1];
+      if(dist(first, last) <= eps) p = p.slice(0, -1);
+    }
+    return p.length >= 1 ? p : pts;
+  }
+  function seamMiniShapeFromSourceEdge(G, ei, useMirror, reverse){
+    const n = G.n;
+    const src = {points: G.srcPoints, segCurve: G.segCurve, segControl: G.segControl};
+    const mir = {points: G.mirrorPoints, segCurve: G.mirrorSegCurve, segControl: G.mirrorSegControl};
+    const pick = useMirror ? mir : src;
+    let p0 = pick.points[ei], p1 = pick.points[(ei+1)%n];
+    let curved = pick.segCurve[ei];
+    let ctrl = pick.segControl[ei];
+    if(reverse){
+      const t = p0; p0 = p1; p1 = t;
+      if(ctrl && Array.isArray(ctrl)) ctrl = [{...ctrl[1]},{...ctrl[0]}];
+    }
+    return {
+      points: [{x:p0.x,y:p0.y},{x:p1.x,y:p1.y}],
+      segCurve: [!!curved],
+      segControl: [ctrl ? (Array.isArray(ctrl)?ctrl.map(q=>({...q})):{...ctrl}) : null],
+      closed: false
+    };
+  }
+  /** Offset along the true boundary arc for full-pattern bridge edges (not a straight chord). */
+  function seamOffsetFullPatternBridge(shape, edgeIdx, seamPx){
+    const bridges = shape.fullPatternBridges;
+    const G = shape.fullPatternSource;
+    if(!bridges || !G || edgeIdx<0 || edgeIdx>=bridges.length) return null;
+    const br = bridges[edgeIdx];
+    if(!br) return null;
+    const pseudo = {points: G.srcPoints, closed: true};
+    const path = shortBoundaryPathIndices(pseudo, br.fromV, br.toV);
+    if(path.length < 2) return null;
+    const mirrorSet = new Set(br.mirrorEdges || []);
+    let out = [];
+    for(let j=0;j<path.length-1;j++){
+      const va = path[j], vb = path[j+1];
+      let ei = adjacentEdgeIndex(pseudo, va, vb);
+      let rev = false;
+      if(ei==null){ ei = adjacentEdgeIndex(pseudo, vb, va); rev = true; }
+      if(ei==null) continue;
+      const mini = seamMiniShapeFromSourceEdge(G, ei, mirrorSet.has(ei), rev);
+      const chunk = seamOffsetPointsPure(mini, 0, seamPx);
+      if(!chunk || !chunk.length) continue;
+      if(!out.length) out = chunk.slice();
+      else{
+        for(let k=1;k<chunk.length;k++) out.push(chunk[k]);
+      }
+    }
+    return out.length >= 2 ? seamNumericCleanup(out, false) : null;
+  }
+  function seamOffsetPointsPureChordFallback(shape, edgeIdx, seamPx){
+    const ts = flattenEdgeTsForOffset(shape, edgeIdx, seamPx);
+    const pts = ts.map(t=>{
+      const g = edgePointAndNormalOutward(shape, edgeIdx, t);
+      return {x: g.point.x + g.nx*seamPx, y: g.point.y + g.ny*seamPx};
+    });
+    return seamNumericCleanup(pts, false);
+  }
+  /** Per-edge outward offset samples (no notches) for seam preview geometry. */
+  function seamOffsetPointsPure(shape, edgeIdx, seamPx){
+    const bridge = seamOffsetFullPatternBridge(shape, edgeIdx, seamPx);
+    if(bridge) return bridge;
+    const ts = flattenEdgeTsForOffset(shape, edgeIdx, seamPx);
+    const pts = ts.map(t=>{
+      const g = edgePointAndNormalOutward(shape, edgeIdx, t);
+      return {x: g.point.x + g.nx*seamPx, y: g.point.y + g.ny*seamPx};
+    });
+    return seamNumericCleanup(pts, false);
   }
   // Computes the join point(s) between two adjacent seamed edges' offset outlines, per corner style.
-  function seamCornerPoints(style, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB){
+  function seamMiterLimitPx(seamA, seamB){
+    const seamMax = Math.max(seamA, seamB, 1);
+    const k = state.seamMiterLimit != null ? +state.seamMiterLimit : 15;
+    return seamMax * Math.max(2, Math.min(40, k || 15));
+  }
+  function offsetJoinTurnRad(obTangentFrom, ob, oa2, ob2){
+    const v1x = ob.x-obTangentFrom.x, v1y = ob.y-obTangentFrom.y;
+    const v2x = ob2.x-oa2.x, v2y = ob2.y-oa2.y;
+    const l1 = Math.hypot(v1x,v1y)||1, l2 = Math.hypot(v2x,v2y)||1;
+    const cross = (v1x/l1)*(v2y/l2) - (v1y/l1)*(v2x/l2);
+    const dot = (v1x/l1)*(v2x/l2) + (v1y/l1)*(v2y/l2);
+    return Math.abs(Math.atan2(cross, dot));
+  }
+  function seamAcuteMiterRad(){
+    const deg = state.seamAcuteMiterDeg != null ? +state.seamAcuteMiterDeg : 28;
+    return Math.max(12, Math.min(60, deg)) * Math.PI / 180;
+  }
+  function seamAcuteMaxSpikePx(seamA, seamB){
+    const seamMax = Math.max(seamA, seamB, 1);
+    const k = state.seamAcuteMaxSpike != null ? +state.seamAcuteMaxSpike : 1.75;
+    return seamMax * Math.max(1.25, Math.min(3, k));
+  }
+  function cornerBoundaryTurnRad(shape, cornerIdx){
+    if(!shape || cornerIdx==null || !shape.closed) return null;
+    const n = shape.points.length;
+    const sc = segCount(shape);
+    const prevE = (cornerIdx - 1 + n) % n;
+    const nextE = cornerIdx;
+    if(prevE >= sc || nextE >= sc) return null;
+    const tin = edgePointAndNormalOutward(shape, prevE, 0.995);
+    const tout = edgePointAndNormalOutward(shape, nextE, 0.005);
+    const cross = tin.tx*tout.ty - tin.ty*tout.tx;
+    const dot = tin.tx*tout.tx + tin.ty*tout.ty;
+    return Math.abs(Math.atan2(cross, dot));
+  }
+  function isAcuteSeamCorner(shape, cornerIdx){
+    const tr = cornerBoundaryTurnRad(shape, cornerIdx);
+    return tr != null && tr < seamAcuteMiterRad();
+  }
+  /** Offset-line directions only — never fall back to original-boundary tangents. */
+  function miterJoinLines(shape, cornerIdx, obTangentFrom, ob, oa2, ob2, seamA, seamB){
+    const eps = cmToPxAbs(0.025);
+    const aDx = ob.x - obTangentFrom.x, aDy = ob.y - obTangentFrom.y;
+    const bDx = ob2.x - oa2.x, bDy = ob2.y - oa2.y;
+    const aLen = Math.hypot(aDx, aDy);
+    const bLen = Math.hypot(bDx, bDy);
+    if(aLen > eps && bLen > eps){
+      const atx = aDx / aLen, aty = aDy / aLen;
+      const btx = bDx / bLen, bty = bDy / bLen;
+      const cross = atx * bty - aty * btx;
+      const dot = atx * btx + aty * bty;
+      const ext = Math.max(seamA, seamB, dist(ob, oa2), cmToPx(0.5)) * 50;
+      return {
+        a1: ob,
+        a2: {x: ob.x + atx * ext, y: ob.y + aty * ext},
+        b1: oa2,
+        b2: {x: oa2.x + btx * ext, y: oa2.y + bty * ext},
+        turn: Math.abs(Math.atan2(cross, dot))
+      };
+    }
+    return {
+      a1: obTangentFrom, a2: ob, b1: oa2, b2: ob2,
+      turn: offsetJoinTurnRad(obTangentFrom, ob, oa2, ob2)
+    };
+  }
+  function seamMiterApexValid(apex, cornerPt, seamA, seamB, shape, cornerIdx, style, ob, oa2){
+    if(!apex || !isFinite(apex.x) || !isFinite(apex.y)) return false;
+    const limit = seamMiterLimitPx(seamA, seamB);
+    const dCorner = dist(apex, cornerPt);
+    if(dCorner > limit + cmToPxAbs(0.05)) return false;
+    if(ob && dist(apex, ob) > limit + cmToPxAbs(0.05)) return false;
+    if(oa2 && dist(apex, oa2) > limit + cmToPxAbs(0.05)) return false;
+    const turn = cornerBoundaryTurnRad(shape, cornerIdx);
+    if(turn != null && turn < seamAcuteMiterRad()){
+      const acuteMax = seamAcuteMaxSpikePx(seamA, seamB);
+      if(dCorner > acuteMax + cmToPxAbs(0.05)) return false;
+    }
+    return true;
+  }
+  function clampPointAlongRay(from, toward, maxDist){
+    const d = dist(from, toward);
+    if(d < 1e-6) return {x: toward.x, y: toward.y};
+    if(d <= maxDist) return toward;
+    const t = maxDist / d;
+    return {x: from.x + (toward.x-from.x)*t, y: from.y + (toward.y-from.y)*t};
+  }
+  function offsetPerpendicularCap(at, alongFrom, seamPx){
+    const dx = at.x-alongFrom.x, dy = at.y-alongFrom.y;
+    const len = Math.hypot(dx,dy)||1;
+    const nx = -dy/len, ny = dx/len;
+    const w = Math.max((seamPx||cmToPx(1))*0.55, cmToPxAbs(0.12));
+    return [{x: at.x-nx*w, y: at.y-ny*w}, {x: at.x+nx*w, y: at.y+ny*w}];
+  }
+  function appendMiterClipOrBevel(pts, style, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx){
+    const lines = miterJoinLines(shape, cornerIdx, obTangentFrom, ob, oa2, ob2, seamA, seamB);
+    const ix = lineIntersect(lines.a1, lines.a2, lines.b1, lines.b2);
+    const turn = lines.turn;
+    const minTurn = (10 * Math.PI) / 180;
+    const sharpRad = seamAcuteMiterRad();
+    const miterLimit = seamMiterLimitPx(seamA, seamB);
+    const acuteMax = seamAcuteMaxSpikePx(seamA, seamB);
+    const seamAvg = (seamA+seamB)/2 || 1;
+    if(!ix || turn < minTurn){
+      let apex = ix;
+      if(!apex && shape && cornerIdx != null){
+        const n = shape.points.length;
+        const prevE = shape.closed ? (cornerIdx - 1 + n) % n : cornerIdx - 1;
+        const nextE = cornerIdx;
+        if(prevE >= 0 && nextE < segCount(shape)){
+          apex = offsetTangentLineIntersect(shape, prevE, nextE, seamA, seamB);
+        }
+      }
+      if(apex && seamMiterApexValid(apex, cornerPt, seamA, seamB, shape, cornerIdx, style, ob, oa2)){
+        pts.push(ob, apex, oa2);
+        return;
+      }
+      pts.push(ob, oa2);
+      return;
+    }
+  if(style==='bevel'){
+      pts.push(ob, oa2);
+      return;
+    }
+    let apex = ix;
+    const miterDist = dist(ix, cornerPt);
+    if(turn < sharpRad) apex = clampPointAlongRay(cornerPt, ix, acuteMax);
+    else if(miterDist > miterLimit){
+      if(shape && cornerIdx != null){
+        const n = shape.points.length;
+        const prevE = shape.closed ? (cornerIdx - 1 + n) % n : cornerIdx - 1;
+        const nextE = cornerIdx;
+        if(prevE >= 0 && nextE < segCount(shape)){
+          const trim = offsetTangentLineIntersect(shape, prevE, nextE, seamA, seamB);
+          if(trim && seamMiterApexValid(trim, cornerPt, seamA, seamB, shape, cornerIdx, style, ob, oa2)){
+            pts.push(ob, trim, oa2);
+            return;
+          }
+        }
+      }
+      pts.push(ob, oa2);
+      return;
+    }
+    if(!seamMiterApexValid(apex, cornerPt, seamA, seamB, shape, cornerIdx, style, ob, oa2)){
+      pts.push(ob, oa2);
+      return;
+    }
+    if(style==='clip'){
+      const clip = Math.min(seamAvg*0.5, dist(apex,ob)*0.9, dist(apex,oa2)*0.9);
+      const d1 = {x:ob.x-apex.x, y:ob.y-apex.y}, l1 = Math.hypot(d1.x,d1.y)||1;
+      const d2 = {x:oa2.x-apex.x, y:oa2.y-apex.y}, l2 = Math.hypot(d2.x,d2.y)||1;
+      pts.push(ob, {x:apex.x+d1.x/l1*clip, y:apex.y+d1.y/l1*clip}, {x:apex.x+d2.x/l2*clip, y:apex.y+d2.y/l2*clip}, oa2);
+      return;
+    }
+    if(turn < sharpRad) pts.push(ob, apex, oa2);
+    else pts.push(apex);
+  }
+  function seamCornerPoints(style, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx){
     const pts=[];
     if(style==='bevel'){
       pts.push(ob, oa2);
@@ -4517,6 +7824,11 @@
       if(stepPrev && stepNext && dist(stepPrev,cornerPt)<=perpLimit && dist(stepNext,cornerPt)<=perpLimit){
         pts.push(ob, {x:(stepPrev.x+stepNext.x)/2, y:(stepPrev.y+stepNext.y)/2}, oa2);
       } else pts.push(ob, oa2); // no clean symmetric step (near-parallel edges) — plain bevel instead
+    } else if(style==='reflex-bevel'){
+      const lines = miterJoinLines(shape, cornerIdx, obTangentFrom, ob, oa2, ob2, seamA, seamB);
+      const ix = lineIntersect(lines.a1, lines.a2, lines.b1, lines.b2);
+      if(ix && seamMiterApexValid(ix, cornerPt, seamA, seamB, shape, cornerIdx, style, ob, oa2)) pts.push(ob, ix, oa2);
+      else pts.push(ob, oa2);
     } else if(style==='notch'){
       // Cuts a V-shaped wedge out of the seam allowance, routing it straight into the piece's actual
       // corner point instead of building an outward apex — the technique used on concave/tight
@@ -4549,32 +7861,7 @@
         pts.push(ob, peak, drop, oa2);
       } else pts.push(ob, oa2); // next edge has no length/seam to extend along — plain bevel instead
     } else {
-      const ix = lineIntersect(obTangentFrom,ob,oa2,ob2);
-      // A miter join only makes sense if the intersection point is actually "past" both ob and oa2
-      // (i.e. the two offset edges are opening away from each other toward it) — at a sharp or
-      // near-tangent point (like a mirror/fold tip), the edges are curving back toward each other
-      // instead, so the "intersection" ends up behind one or both edges and the miter overlaps
-      // itself instead of extending outward. Checking that direction, on top of the distance limit,
-      // catches the overlap case the plain distance check alone was missing.
-      const seamAvg = (seamA+seamB)/2 || 1;
-      const pastOb = ix && ((ix.x-obTangentFrom.x)*(ob.x-obTangentFrom.x) + (ix.y-obTangentFrom.y)*(ob.y-obTangentFrom.y)) >= -seamAvg*0.5;
-      const pastOa2 = ix && ((ix.x-ob2.x)*(oa2.x-ob2.x) + (ix.y-ob2.y)*(oa2.y-ob2.y)) >= -seamAvg*0.5;
-      const miterLimit = Math.max(seamA, seamB)*3 + 6;
-      if(style==='clip'){
-        // Bulk-reducing point: build the corner exactly like a normal mitered point (so the seam
-        // allowance still comes to a full point along most of its length), then trim just the very
-        // tip off with a small flat facet. This is the standard "clip the corner" technique used on
-        // collar points, cuffs, and other sharp corners so they lie flat once turned right-side-out.
-        // Unlike Bevel — which cuts a full diagonal across the whole gap between ob and oa2 no matter
-        // how wide that gap is — the trim here is always small and proportional to the seam allowance.
-        if(ix && pastOb && pastOa2 && dist(ix, cornerPt) <= miterLimit){
-          const clip = Math.min(seamAvg*0.5, dist(ix,ob)*0.9, dist(ix,oa2)*0.9);
-          const d1 = {x:ob.x-ix.x, y:ob.y-ix.y}, l1 = Math.hypot(d1.x,d1.y)||1;
-          const d2 = {x:oa2.x-ix.x, y:oa2.y-ix.y}, l2 = Math.hypot(d2.x,d2.y)||1;
-          pts.push(ob, {x:ix.x+d1.x/l1*clip, y:ix.y+d1.y/l1*clip}, {x:ix.x+d2.x/l2*clip, y:ix.y+d2.y/l2*clip}, oa2);
-        } else pts.push(ob, oa2); // no clean apex to clip (very shallow/near-tangent corner) — plain bevel instead
-      } else if(ix && pastOb && pastOa2 && dist(ix, cornerPt) <= miterLimit) pts.push(ix);
-      else pts.push(ob, oa2); // miter would spike out unreasonably far or fold back on itself — bevel instead
+      appendMiterClipOrBevel(pts, style==='miter'||!style ? 'miter' : style, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx);
     }
     return pts;
   }
@@ -4611,76 +7898,470 @@
     }
     return pts;
   }
-  /** Straight corners use mitered seam joins even if corner style is still 'round' on legacy pieces. */
-  function seamCornerStyleAt(shape, cornerIdx){
-    const style = (shape.cornerStyles && shape.cornerStyles[cornerIdx]) || 'miter';
-    if(style !== 'round' && style !== 'bevel') return style;
-    const n = shape.points.length;
-    const sc = segCount(shape);
-    const prevEdge = shape.closed ? (cornerIdx - 1 + n) % n : cornerIdx - 1;
-    const nextEdge = cornerIdx < sc ? cornerIdx : -1;
-    const prevStraight = prevEdge >= 0 && prevEdge < sc && !shape.segCurve[prevEdge];
-    const nextStraight = nextEdge >= 0 && !shape.segCurve[nextEdge];
-    if(prevStraight && nextStraight) return 'miter';
-    return style;
-  }
-  function buildSeamPolylines(shape){
-    // returns continuous seam-allowance polylines — joined at corners where consecutive
-    // edges both carry a seam value (using each corner's own style), broken wherever seam
-    // coverage stops (matches real patterns where allowance is only applied to some edges),
-    // with a small end-cap tick marking where a seam run starts/ends without a seamed neighbor.
-    const sc = segCount(shape);
-    const n = shape.points.length;
-    const offsets = new Array(sc).fill(null);
-    for(let i=0;i<sc;i++){
-      // edgeCutPoints already samples this edge, offsets it by the seam allowance, AND cuts a real
-      // V-nick into the point sequence wherever a V notch sits — reusing it here means the seam
-      // line you see on screen/in the PDF matches the nick that export files actually cut, instead
-      // of a smooth uncut line with a separate mark floating next to it.
-      if(shape.edgeSeam[i]) offsets[i] = edgeCutPoints(shape, i);
+  /** Drops sharp fold-backs only (radius smaller than allowance), not gentle curve sampling. */
+  function pruneOffsetInwardKinks(pts){
+    if(!pts || pts.length < 3) return pts;
+    const micro = cmToPxAbs(0.14);
+    const out = [pts[0]];
+    for(let i=1;i<pts.length-1;i++){
+      const a = out[out.length-1], b = pts[i], c = pts[i+1];
+      const abx = b.x-a.x, aby = b.y-a.y, bcx = c.x-b.x, bcy = c.y-b.y;
+      const lab = Math.hypot(abx,aby)||1, lbc = Math.hypot(bcx,bcy)||1;
+      const dot = (abx/lab)*(bcx/lbc) + (aby/lab)*(bcy/lbc);
+      if(dot < -0.65 && lab < micro && lbc < micro) continue;
+      out.push(b);
     }
-    const polylines = [];
-    let current = null;
-    for(let i=0;i<sc;i++){
-      if(!offsets[i]){ if(current && current.length>1) polylines.push(current); current=null; continue; }
-      const oa = offsets[i][0], ob = offsets[i][offsets[i].length-1];
-      // for corner-join math, use the curve's local tangent near this end (not the far chord) —
-      // otherwise a curved edge's seam corner gets computed as if the edge were straight.
-      const obTangentFrom = offsets[i].length>2 ? offsets[i][offsets[i].length-2] : oa;
-      const prevIdx = i>0 ? i-1 : (shape.closed ? sc-1 : -1);
-      if(!current){
-        const prevSeamed = prevIdx>=0 && offsets[prevIdx];
-        if(prevSeamed){
-          // this run wraps around from the piece's last edge (only possible at i===0 on a closed,
-          // fully-seamed piece) — seed it with the SAME mitred corner point the wrap-around join
-          // computes below, instead of the raw unmitred offset point, so the ring actually closes.
-          const prevOffsets = offsets[prevIdx];
-          const prevOb = prevOffsets[prevOffsets.length-1];
-          const prevObTangentFrom = prevOffsets.length>2 ? prevOffsets[prevOffsets.length-2] : prevOffsets[0];
-          const ob2 = offsets[i].length>1 ? offsets[i][1] : oa;
-          const cornerStyle0 = seamCornerStyleAt(shape, i);
-          current = seamCornerPoints(cornerStyle0, prevObTangentFrom, prevOb, oa, ob2, shape.points[i], shape.edgeSeam[prevIdx], shape.edgeSeam[i]);
-        } else {
-          current = [oa];
-          polylines.push(endCapTick(shape.points[i], oa));
+    out.push(pts[pts.length-1]);
+    return out.length >= 2 ? out : pts;
+  }
+  function collapseNearDuplicatePoints(pts, eps){
+    if(!pts || !pts.length) return pts;
+    const out = [pts[0]];
+    for(let i=1;i<pts.length;i++){
+      if(dist(out[out.length-1], pts[i]) > eps) out.push(pts[i]);
+    }
+    return out.length >= 1 ? out : pts;
+  }
+  function removeSpikeTails(pts){
+    if(!pts || pts.length < 4) return pts;
+    let out = pts.slice();
+    for(let pass=0; pass<4 && out.length>=4; pass++){
+      const n = out.length;
+      const a = out[n-3], b = out[n-2], c = out[n-1];
+      const lbc = Math.hypot(c.x-b.x, c.y-b.y);
+      if(lbc < cmToPxAbs(0.04)){
+        out.pop();
+        continue;
+      }
+      const abx = b.x-a.x, aby = b.y-a.y, bcx = c.x-b.x, bcy = c.y-b.y;
+      const lab = Math.hypot(abx,aby)||1;
+      const dot = (abx/lab)*(bcx/lbc) + (aby/lab)*(bcy/lbc);
+      if(dot < -0.4){ out.pop(); continue; }
+      break;
+    }
+    return out;
+  }
+  function removeMicroSpikes(pts, closed){
+    const eps = cmToPxAbs(0.045);
+    let out = pts.slice();
+    for(let iter=0; iter<6 && out.length>3; iter++){
+      const n = out.length;
+      const next = [];
+      let removed = false;
+      for(let i=0;i<n;i++){
+        const prev = out[(i-1+n)%n], cur = out[i], nxt = out[(i+1)%n];
+        if(i===0 && !closed) { next.push(cur); continue; }
+        if(i===n-1 && !closed) { next.push(cur); continue; }
+        const l1 = Math.hypot(cur.x-prev.x, cur.y-prev.y);
+        const l2 = Math.hypot(nxt.x-cur.x, nxt.y-cur.y);
+        if(l1 < eps || l2 < eps){ removed = true; continue; }
+        const abx = cur.x-prev.x, aby = cur.y-prev.y, bcx = nxt.x-cur.x, bcy = nxt.y-cur.y;
+        const lab = Math.hypot(abx,aby)||1, lbc = Math.hypot(bcx,bcy)||1;
+        const dot = (abx/lab)*(bcx/lbc) + (aby/lab)*(bcy/lbc);
+        if(l1 < cmToPxAbs(0.12) && dot < -0.25){ removed = true; continue; }
+        next.push(cur);
+      }
+      out = next.length >= 2 ? next : out;
+      if(!removed) break;
+    }
+    return out;
+  }
+  function sealClosedOffsetRing(pts, closed){
+    if(!closed || !pts || pts.length < 3) return pts;
+    const eps = cmToPxAbs(0.05);
+    const first = pts[0], last = pts[pts.length-1];
+    if(dist(first, last) <= eps) return pts.slice(0, -1);
+    return pts;
+  }
+  function cleanupOffsetPolyline(pts, closed){
+    const eps = cmToPxAbs(0.035);
+    let p = collapseNearDuplicatePoints(pts, eps);
+    p = removeMicroSpikes(p, closed);
+    p = removeSpikeTails(p);
+    p = pruneOffsetInwardKinks(p);
+    p = removeSelfLoops(p, closed);
+    p = sealClosedOffsetRing(p, closed);
+    p = collapseNearDuplicatePoints(p, eps);
+    return p;
+  }
+  function seamCornerNearlyTangent(obTangentFrom, ob, oa2, ob2){
+    if(dist(ob, oa2) > cmToPxAbs(0.15)) return false;
+    const v1x = ob.x-obTangentFrom.x, v1y = ob.y-obTangentFrom.y;
+    const v2x = ob2.x-oa2.x, v2y = ob2.y-oa2.y;
+    const l1 = Math.hypot(v1x,v1y)||1, l2 = Math.hypot(v2x,v2y)||1;
+    const dot = (v1x/l1)*(v2x/l2) + (v1y/l1)*(v2y/l2);
+    return dot > 0.992;
+  }
+  function offsetPolylineIsClosed(pts){
+    if(!pts || pts.length < 3) return false;
+    const a = pts[0], b = pts[pts.length-1];
+    return Math.hypot(a.x-b.x, a.y-b.y) < Math.max(2, cmToPxAbs(0.12));
+  }
+  function edgeHasSeamAllowance(shape, edgeIdx, edgeAmounts){
+    if(shape.foldEdge === edgeIdx) return false;
+    const v = edgeAmounts != null ? edgeAmounts[edgeIdx] : shape.edgeSeam[edgeIdx];
+    return v != null && Math.abs(v) > 0.5;
+  }
+  function seamAmountAt(shape, edgeIdx, edgeAmounts){
+    return edgeAmounts != null ? (edgeAmounts[edgeIdx] || 0) : (shape.edgeSeam[edgeIdx] || 0);
+  }
+  /** Consecutive seamed edges; on closed pieces start at the first unseamed edge so a wrap-around run stays one group. */
+  function seamEdgeRuns(shape, edgeAmounts){
+    const sc = segCount(shape);
+    const runs = [];
+    let run = [];
+    const flush = ()=>{ if(run.length){ runs.push(run.slice()); run = []; } };
+    const ingest = (i)=>{
+      if(edgeHasSeamAllowance(shape, i, edgeAmounts)) run.push(i);
+      else flush();
+    };
+    if(shape.closed && sc > 0){
+      let start = 0, foundGap = false;
+      for(let i=0;i<sc;i++){
+        if(!edgeHasSeamAllowance(shape, i, edgeAmounts)){
+          start = (i+1)%sc;
+          foundGap = true;
+          break;
         }
       }
-      for(let k=1;k<offsets[i].length-1;k++) current.push(offsets[i][k]); // interior curve samples, if any
-      const nextIdx = i+1<sc ? i+1 : (shape.closed ? 0 : -1);
-      const cornerStyle = seamCornerStyleAt(shape, (i+1)%n);
-      if(nextIdx>=0 && offsets[nextIdx]){
-        const oa2 = offsets[nextIdx][0], ob2 = offsets[nextIdx][1];
-        const cornerPt = shape.points[(i+1)%n];
-        seamCornerPoints(cornerStyle, obTangentFrom, ob, oa2, ob2, cornerPt, shape.edgeSeam[i], shape.edgeSeam[nextIdx]).forEach(p=>current.push(p));
+      if(foundGap){
+        for(let k=0;k<sc;k++) ingest((start+k)%sc);
       } else {
-        current.push(ob);
-        polylines.push(endCapTick(shape.points[(i+1)%n], ob));
-        polylines.push(current);
-        current = null;
+        for(let i=0;i<sc;i++) ingest(i);
+      }
+    } else {
+      for(let i=0;i<sc;i++) ingest(i);
+    }
+    flush();
+    return runs;
+  }
+  function lightCleanupSeamPolyline(pts){
+    if(!pts || !pts.length) return pts;
+    const eps = cmToPxAbs(0.035);
+    let p = collapseNearDuplicatePoints(pts, eps);
+    p = removeMicroSpikes(p, false);
+    p = removeSpikeTails(p);
+    return collapseNearDuplicatePoints(p, eps);
+  }
+  function segmentCrossesPolyline(a, b, pts){
+    if(!pts || pts.length < 2) return false;
+    for(let j=0;j<pts.length-1;j++){
+      if(segIntersect2(a, b, pts[j], pts[j+1])) return true;
+    }
+    return false;
+  }
+  function seamCornerJoinBevelFallback(obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx){
+    if(shape && cornerIdx != null){
+      const n = shape.points.length;
+      const prevE = shape.closed ? (cornerIdx - 1 + n) % n : cornerIdx - 1;
+      const nextE = cornerIdx;
+      if(prevE >= 0 && nextE < segCount(shape)){
+        const ix = offsetTangentLineIntersect(shape, prevE, nextE, seamA, seamB);
+        if(ix && seamMiterApexValid(ix, cornerPt, seamA, seamB, shape, cornerIdx, 'miter', ob, oa2)){
+          return [ob, ix, oa2];
+        }
       }
     }
-    if(current && current.length>1) polylines.push(current);
-    return polylines.map(pl => removeSelfLoops(pl, false));
+    return seamCornerPoints('bevel', obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx);
+  }
+  function sanitizeSeamCornerJoin(join, cornerPt, seamA, seamB, style, ob, oa2){
+    if(!join || !join.length) return null;
+    const miterish = !style || style==='miter' || style==='clip' || style==='reflex-bevel';
+    if(!miterish) return join;
+    const interior = join.filter(p=>dist(p, ob)>cmToPxAbs(0.03) && dist(p, oa2)>cmToPxAbs(0.03));
+    for(let k=0;k<interior.length;k++){
+      if(!seamMiterApexValid(interior[k], cornerPt, seamA, seamB, null, null, style, ob, oa2)) return null;
+    }
+    return join;
+  }
+  function seamBevelJoin(ob, oa2){
+    return [ob, oa2];
+  }
+  function seamEngineAppendCornerJoin(current, style, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx){
+    let join = seamCornerPoints(style, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx);
+    join = sanitizeSeamCornerJoin(join, cornerPt, seamA, seamB, style, ob, oa2);
+    if(!join) join = seamBevelJoin(ob, oa2);
+    const trial = current.concat(join);
+    if(trial.length >= 4 && polylineSelfIntersects(trial, false)) join = seamBevelJoin(ob, oa2);
+    appendSeamJoinPoints(current, join);
+    seamGeomLog('join', {cornerIdx, style, seamA, seamB, joinType: style, joinCount: join.length});
+  }
+  function offsetSampleAt(shape, edgeIdx, t, seamPx){
+    const g = edgePointAndNormalOutward(shape, edgeIdx, t);
+    return {
+      onOffset: {x: g.point.x + g.nx*seamPx, y: g.point.y + g.ny*seamPx},
+      tx: g.tx, ty: g.ty, nx: g.nx, ny: g.ny, onBoundary: g.point
+    };
+  }
+  function offsetTangentLineIntersect(shape, prevE, nextE, seamA, seamB){
+    const tPad = 0.006;
+    const a0 = offsetSampleAt(shape, prevE, Math.max(0, 1 - tPad), seamA);
+    const a1 = offsetSampleAt(shape, prevE, 1, seamA);
+    const b0 = offsetSampleAt(shape, nextE, 0, seamB);
+    const b1 = offsetSampleAt(shape, nextE, Math.min(1, tPad), seamB);
+    const ext = Math.max(seamA, seamB, cmToPx(1)) * 80;
+    return lineIntersect(
+      a1.onOffset, {x: a1.onOffset.x - a0.tx*ext, y: a1.onOffset.y - a0.ty*ext},
+      b0.onOffset, {x: b0.onOffset.x + b1.tx*ext, y: b0.onOffset.y + b1.ty*ext}
+    );
+  }
+  function cleanEdgeOffsetPolyline(pts){
+    return seamNumericCleanup(pts, false);
+  }
+  /**
+   * Corner trim must only adjust the edge END — never search the whole polyline for the
+   * closest sample to a miter apex (that truncates curved offsets to a mid-edge stub and
+   * makes the orange seam disappear).
+   */
+  function trimPolylineAtEnd(pts, cutPt){
+    if(!pts || !pts.length) return cutPt ? [cutPt] : [];
+    if(!cutPt) return pts.slice();
+    const out = pts.length >= 2 ? pts.slice(0, -1) : [];
+    out.push(cutPt);
+    return collapseNearDuplicatePoints(out, cmToPxAbs(0.02));
+  }
+  /** Corner trim must only adjust the edge START — same rule as trimPolylineAtEnd. */
+  function trimPolylineAtStart(pts, cutPt){
+    if(!pts || !pts.length) return cutPt ? [cutPt] : [];
+    if(!cutPt) return pts.slice();
+    const out = [cutPt].concat(pts.length >= 2 ? pts.slice(1) : []);
+    return collapseNearDuplicatePoints(out, cmToPxAbs(0.02));
+  }
+  function computeSeamCornerJoinMeta(shape, prevE, nextE, cornerIdx, seamA, seamB){
+    const cornerPt = shape.points[cornerIdx];
+    const epsT = 0.007;
+    const ob = offsetSampleAt(shape, prevE, 1, seamA).onOffset;
+    const obTangentFrom = offsetSampleAt(shape, prevE, Math.max(0, 1 - epsT), seamA).onOffset;
+    const oa2 = offsetSampleAt(shape, nextE, 0, seamB).onOffset;
+    const ob2 = offsetSampleAt(shape, nextE, Math.min(1, epsT), seamB).onOffset;
+    let style = seamCornerStyleAt(shape, cornerIdx);
+    const tangIx = offsetTangentLineIntersect(shape, prevE, nextE, seamA, seamB);
+    if(style === 'miter' && tangIx && isReflexCorner(shape, cornerIdx)){
+      style = 'reflex-bevel';
+    }
+    let between = seamCornerPoints(style, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx);
+    between = sanitizeSeamCornerJoin(between, cornerPt, seamA, seamB, style, ob, oa2);
+    if(!between) between = seamCornerJoinBevelFallback(obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx);
+    if((style === 'miter' || style === 'reflex-bevel' || !style) && tangIx && seamMiterApexValid(tangIx, cornerPt, seamA, seamB, shape, cornerIdx, style, ob, oa2)){
+      between = [tangIx];
+    }
+    let trimPrev = ob, trimNext = oa2;
+    if(between.length === 1){
+      trimPrev = trimNext = between[0];
+      between = [];
+    } else if(between.length >= 2){
+      trimPrev = between[0];
+      trimNext = between[between.length - 1];
+      between = between.length > 2 ? between.slice(1, between.length - 1) : [];
+      if(seamCornerNearlyTangent(obTangentFrom, ob, oa2, ob2)){
+        trimPrev = ob;
+        trimNext = oa2;
+        between = [];
+      }
+    }
+    const meta = { trimPrev, trimNext, between, cornerPt, style, ob, oa2, obTangentFrom, oa2t: oa2, ob2, seamA, seamB, prevE, nextE, cornerIdx };
+    if(seamDebugOn()){
+      const lines = miterJoinLines(shape, cornerIdx, obTangentFrom, ob, oa2, ob2, seamA, seamB);
+      console.log('[SEAM corner]', {
+        cornerIdx, previousEdge: prevE, nextEdge: nextE, seamA, seamB,
+        ob, oa2, obTangentFrom, ob2,
+        turn: lines.turn,
+        miterDist: tangIx ? dist(tangIx, cornerPt) : null,
+        miterLimit: seamMiterLimitPx(seamA, seamB),
+        selectedStyle: style
+      });
+    }
+    return meta;
+  }
+  function validateCornerJoinMeta(meta, existingContour, shape){
+    if(!meta.between || !meta.between.length) return meta;
+    const trial = existingContour.concat(meta.between);
+    if(trial.length >= 4 && polylineSelfIntersects(trial, false)){
+      let trim = null;
+      if(shape && meta.prevE != null && meta.nextE != null){
+        trim = offsetTangentLineIntersect(shape, meta.prevE, meta.nextE, meta.seamA, meta.seamB);
+        const limit = seamMiterLimitPx(meta.seamA, meta.seamB);
+        if(trim && dist(trim, meta.cornerPt) > limit + cmToPxAbs(0.1)) trim = null;
+      }
+      if(trim){
+        return {...meta, between: [], trimPrev: trim, trimNext: trim};
+      }
+      return {...meta, between: [], trimPrev: meta.ob, trimNext: meta.oa2};
+    }
+    return meta;
+  }
+  /**
+   * Close an open seam run at a piece vertex where the next/prev edge has no allowance —
+   * line from the offset endpoint back to the stitching-line corner (inward), not a
+   * perpendicular tick that sticks out past the corner.
+   */
+  function seamRunOpenBoundaryCap(shape, edgeIdx, which, seamPx){
+    const t = which === 'start' ? 0 : 1;
+    const n = shape.points.length;
+    const cornerIdx = which === 'start' ? edgeIdx : edgeIdx + 1;
+    if(cornerIdx < 0 || cornerIdx >= n) return [];
+    const cornerPt = shape.points[cornerIdx];
+    const s0 = offsetSampleAt(shape, edgeIdx, t, seamPx);
+    if(dist(s0.onOffset, cornerPt) < cmToPxAbs(0.02)) return [];
+    return [cornerPt];
+  }
+  /** Single authoritative seam run builder — full ring or partial run, no alternate builders. */
+  function seamEngineBuildRun(shape, run, edgeAmounts, offsetPointsForEdge, closesFullRing){
+    const n = shape.points.length;
+    const joins = [];
+    for(let ri=0; ri<run.length - 1; ri++){
+      const cornerIdx = shape.closed ? (run[ri] + 1) % n : run[ri] + 1;
+      joins.push(computeSeamCornerJoinMeta(shape, run[ri], run[ri + 1], cornerIdx,
+        seamAmountAt(shape, run[ri], edgeAmounts), seamAmountAt(shape, run[ri + 1], edgeAmounts)));
+    }
+    if(closesFullRing && run.length > 1){
+      joins.push(computeSeamCornerJoinMeta(shape, run[run.length - 1], run[0], 0,
+        seamAmountAt(shape, run[run.length - 1], edgeAmounts), seamAmountAt(shape, run[0], edgeAmounts)));
+    }
+    let contour = [];
+    const wrapJoin = closesFullRing && joins.length ? joins[joins.length - 1] : null;
+    for(let ri=0; ri<run.length; ri++){
+      const i = run[ri];
+      const seamA = seamAmountAt(shape, i, edgeAmounts);
+      let pl = offsetPointsForEdge(shape, i, seamA);
+      if((!pl || pl.length < 2) && offsetPointsForEdge === seamOffsetPointsPure){
+        pl = seamOffsetPointsPureChordFallback(shape, i, seamA);
+      }
+      if(!pl || pl.length < 2){
+        seamGeomLog('edge-skip', {edgeIndex: i, seamPx: seamA, reason:'no-offset-points'});
+        continue;
+      }
+      pl = seamNumericCleanup(pl, false);
+      seamGeomLog('edge', {
+        edgeIndex: i, seamPx: seamA, isCurve: !!shape.segCurve[i],
+        sampleCount: pl.length
+      });
+      const joinBefore = ri > 0 ? joins[ri - 1] : (closesFullRing && wrapJoin ? wrapJoin : null);
+      const joinAfter = ri < run.length - 1 ? joins[ri] : (closesFullRing && ri === run.length - 1 ? wrapJoin : null);
+      if(joinBefore) pl = trimPolylineAtStart(pl, joinBefore.trimNext);
+      if(joinAfter) pl = trimPolylineAtEnd(pl, joinAfter.trimPrev);
+      if(joinBefore && (ri > 0 || closesFullRing)){
+        const jb = validateCornerJoinMeta(joinBefore, contour, shape);
+        if(jb.between && jb.between.length) appendSeamJoinPoints(contour, jb.between);
+      }
+      if(ri === 0 && !closesFullRing){
+        appendSeamJoinPoints(contour, seamRunOpenBoundaryCap(shape, i, 'start', seamA));
+      }
+      appendSeamJoinPoints(contour, pl);
+    }
+    if(!closesFullRing && run.length){
+      const lastE = run[run.length - 1];
+      appendSeamJoinPoints(contour, seamRunOpenBoundaryCap(shape, lastE, 'end', seamAmountAt(shape, lastE, edgeAmounts)));
+    }
+    contour = seamNumericCleanup(contour, closesFullRing);
+    // Never silently delete a seam run — validation may demote joins earlier, but a
+    // computed contour must still be drawn.
+    if(contour.length >= 4 && polylineSelfIntersects(contour, closesFullRing)){
+      seamGeomLog('validate', {ok:false, reason:'self-intersect', kept:true, points:contour.length});
+    }
+    return contour.length > 1 ? contour : null;
+  }
+  function buildSeamRunPolylines(shape, edgeAmounts, offsetPointsForEdge){
+    stripInertFullPatternSeamMetadata(shape);
+    if(shape.fullPatternBridges && shape.fullPatternBridges.some(b=>!!b)){
+      refreshFullPatternSourcePoints(shape);
+      fillFullPatternEdgeSeamGaps(shape);
+    }
+    const sc = segCount(shape);
+    const polylines = [];
+    seamEdgeRuns(shape, edgeAmounts).forEach(run=>{
+      const closesFullRing = shape.closed && run.length === sc;
+      seamGeomLog('run', {closesFullRing, run, segCount: sc});
+      const contour = seamEngineBuildRun(shape, run, edgeAmounts, offsetPointsForEdge, closesFullRing);
+      if(contour && contour.length > 1) polylines.push(contour);
+    });
+    return polylines;
+  }
+  /** Authoritative seam offset geometry (preview + cut path share edge offset + join logic). */
+  function buildSeamGeometry(shape, edgeAmounts, opts){
+    opts = opts || {};
+    const withNotches = !!opts.withNotches;
+    const offsetFn = withNotches
+      ? (s, i, amt)=> edgeOffsetPoints(s, i, amt)
+      : (s, i, amt)=> seamOffsetPointsPure(s, i, amt);
+    return buildSeamRunPolylines(shape, edgeAmounts, offsetFn);
+  }
+  /** Adaptive t parameters along an edge — flatness tied to seam width for smooth offset curves. */
+  function flattenEdgeTsForOffset(shape, edgeIdx, seamPx){
+    const [a,b] = edgeEndpoints(shape, edgeIdx);
+    if(!shape.segCurve[edgeIdx]) return [0, 1];
+    const ctrl = shape.segControl[edgeIdx] || defaultControl(a,b);
+    const maxErr = Math.max(cmToPxAbs(0.035), Math.min(Math.abs(seamPx) * 0.1, cmToPxAbs(0.22)));
+    let ts = [0, 1];
+    for(let iter=0; iter<32; iter++){
+      let changed = false;
+      const next = [ts[0]];
+      for(let i=0;i<ts.length-1;i++){
+        const ta = ts[i], tb = ts[i+1];
+        const pa = bezierPoint(a,b,ctrl,ta), pb = bezierPoint(a,b,ctrl,tb);
+        const tm = (ta+tb)*0.5, pm = bezierPoint(a,b,ctrl,tm);
+        const mid = {x:(pa.x+pb.x)*0.5, y:(pa.y+pb.y)*0.5};
+        if(dist(pm, mid) > maxErr && (tb-ta) > 1/420){
+          next.push(tm);
+          changed = true;
+        }
+        next.push(tb);
+      }
+      ts = next;
+      if(!changed || ts.length > 520) break;
+    }
+    const minPts = 32;
+    if(ts.length < minPts){
+      const uni = [];
+      for(let k=1;k<minPts;k++) uni.push(k/minPts);
+      return Array.from(new Set(ts.concat(uni))).sort((x,y)=>x-y);
+    }
+    return ts;
+  }
+  /** Resolve corner style for seam joins — miter default; reflex uses intersection trim unless notched. */
+  function seamCornerStyleAt(shape, cornerIdx){
+    const style = (shape.cornerStyles && shape.cornerStyles[cornerIdx]) || 'miter';
+    if(isReflexCorner(shape, cornerIdx)){
+      if(style === 'notch') return 'notch';
+      return 'reflex-bevel';
+    }
+    if(style === 'round'){
+      const n = shape.points.length;
+      const sc = segCount(shape);
+      const prevEdge = shape.closed ? (cornerIdx - 1 + n) % n : cornerIdx - 1;
+      const nextEdge = cornerIdx < sc ? cornerIdx : -1;
+      const prevStraight = prevEdge >= 0 && prevEdge < sc && !shape.segCurve[prevEdge];
+      const nextStraight = nextEdge >= 0 && !shape.segCurve[nextEdge];
+      if(prevStraight && nextStraight) return 'miter';
+    }
+    return style;
+  }
+
+  function polylineSelfIntersects(pts, closed){
+    const n = pts.length;
+    if(n<4) return false;
+    const sc = closed ? n : n-1;
+    for(let i=0;i<sc;i++){
+      for(let j=i+2;j<sc;j++){
+        if(closed && i===0 && j===sc-1) continue;
+        if(segIntersect2(pts[i], pts[(i+1)%n], pts[j], pts[(j+1)%n])) return true;
+      }
+    }
+    return false;
+  }
+  function shapeHasFullSeamAllowance(shape){
+    if(!shape || !shape.closed) return false;
+    const sc = segCount(shape);
+    for(let i=0;i<sc;i++){
+      if(shape.foldEdge===i) return false;
+      const v = shape.edgeSeam[i];
+      if(v==null || Math.abs(v)<0.5) return false;
+    }
+    return true;
+  }
+
+  function buildSeamPolylines(shape){
+    return buildSeamGeometry(shape, null, {withNotches: false});
   }
 
   // ---------- path building ----------
@@ -4838,15 +8519,31 @@
 
     state.shapes.forEach(shape=>{
       const g = svgEl('g', state.tool==='marker' ? {'data-shape':shape.id, opacity:0.16, 'pointer-events':'none'} : {'data-shape':shape.id});
-      const selected = shape.id===state.selectedShapeId || state.multiSelect.includes(shape.id);
+      const shapeActive = shape.id===state.selectedShapeId || state.multiSelect.includes(shape.id);
+      const pieceHighlight = shapeActive && state.selectedPointIndex===null &&
+        !(state.selectedEdge && state.selectedEdge.shapeId===shape.id);
       const n = shape.points.length, sc = segCount(shape);
 
-      // seam allowance — continuous, mitered outline
-      buildSeamPolylines(shape).forEach(pts=>{
-        let d = 'M '+pts[0].x+' '+pts[0].y+' ';
-        for(let k=1;k<pts.length;k++) d += 'L '+pts[k].x+' '+pts[k].y+' ';
-        g.appendChild(svgEl('path',{d, fill:'none', stroke:'#f0a960','stroke-width':1.4,'stroke-dasharray':'5,4',opacity:.9, 'pointer-events':'none'}));
-      });
+      // seam allowance — hide while Seam tool is picking (no edge / incomplete 2-point range yet)
+      const seamOverlayWhilePicking = state.tool==='seam'
+        && !state.selectedEdge
+        && state.seamRange.indices.length < 2
+        && !state.selectedCorner;
+      if(!seamOverlayWhilePicking){
+        buildSeamPolylines(shape).forEach(pts=>{
+          let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+          for(let k=1;k<pts.length;k++) d += 'L '+pts[k].x+' '+pts[k].y+' ';
+          g.appendChild(svgEl('path',{d, fill:'none', stroke:'#f0a960','stroke-width':1.4,'stroke-dasharray':'5,4',opacity:.9, 'pointer-events':'none'}));
+        });
+      }
+      if(state.seamDebugEdgeOverlays && state.seamDebugEdgeOverlays.shapeId === shape.id){
+        state.seamDebugEdgeOverlays.edges.forEach(seg=>{
+          if(!seg.pts || seg.pts.length < 2) return;
+          let d = 'M '+seg.pts[0].x+' '+seg.pts[0].y+' ';
+          for(let k=1;k<seg.pts.length;k++) d += 'L '+seg.pts[k].x+' '+seg.pts[k].y+' ';
+          g.appendChild(svgEl('path',{d, fill:'none', stroke:seg.color||'#e040fb','stroke-width':1.8,opacity:.95, 'pointer-events':'none'}));
+        });
+      }
 
       // main path
       const sw = shape.strokeWidth != null ? shape.strokeWidth : 1.4;
@@ -4865,14 +8562,14 @@
           const hsw = half.strokeWidth != null ? half.strokeWidth : sw;
           const hFillHex = (half.fillColor && half.fillColor !== defaultFillColor) ? half.fillColor : half.color;
           const hFillAlpha = Math.round(Math.max(0, Math.min(1, hfo)) * 255).toString(16).padStart(2,'0');
-          const hStroke = selected ? ui.strokeSel : half.color;
-          const hSw = selected ? Math.max(hsw, 1.8) : hsw;
+          const hStroke = pieceHighlight ? ui.strokeSel : half.color;
+          const hSw = pieceHighlight ? Math.max(hsw, 1.8) : hsw;
           g.appendChild(svgEl('path',{d:dHalf, fill:hFillHex+hFillAlpha, stroke:hStroke, 'stroke-width':hSw, 'pointer-events':'none'}));
         });
       }
       const pathAttrs = {d:buildPathD(shape), fill: (shape.closed && !hasMergeHalves) ? fillHex+fillAlpha : 'none',
-        stroke: hasMergeHalves ? 'none' : (selected?ui.strokeSel:shape.color),
-        'stroke-width': hasMergeHalves ? 0 : (selected?Math.max(sw,1.8):sw), 'data-shape-body':shape.id};
+        stroke: hasMergeHalves ? 'none' : (pieceHighlight?ui.strokeSel:shape.color),
+        'stroke-width': hasMergeHalves ? 0 : (pieceHighlight?Math.max(sw,1.8):sw), 'data-shape-body':shape.id};
       if(dash) pathAttrs['stroke-dasharray'] = dash;
       const path = svgEl('path', pathAttrs);
       path.setAttribute('pointer-events', pieceBodyPointerEventsForTool(state.tool, shape));
@@ -4903,13 +8600,18 @@
       const seamRangeEdgeSet = (state.tool==='seam' && state.seamRange.shapeId===shape.id && state.seamRange.indices.length===2)
         ? new Set(seamRangeEdgeIndices(shape, state.seamRange.indices[0], state.seamRange.indices[1]))
         : null;
+      const offsetRangeEdgeSet = (state.tool==='offset' && state.offsetSel.shapeId===shape.id && state.offsetSel.rangeIndices.length===2)
+        ? new Set(seamRangeEdgeIndices(shape, state.offsetSel.rangeIndices[0], state.offsetSel.rangeIndices[1]))
+        : null;
       // Mirror axis uses the solid+dotted division overlay (not a thick edge paint) so outside dashes stay clear.
       for(let i=0;i<sc;i++){
         const isSelEdge = state.selectedEdge && state.selectedEdge.shapeId===shape.id && state.selectedEdge.index===i;
         const isAlignEdge = state.tool==='align' && state.alignSel.shapeId===shape.id && state.alignSel.edgeIndex===i && state.alignSel.cutlineIndex==null;
-        const isRangeEdge = seamRangeEdgeSet && seamRangeEdgeSet.has(i);
-        const edgeColor = isAlignEdge ? '#38bdf8' : (isSelEdge ? '#f0a960' : (isRangeEdge ? '#ffe066' : 'transparent'));
-        g.appendChild(svgEl('path',{d: segmentPathD(shape,i), fill:'none', stroke: edgeColor,'stroke-width':(isSelEdge||isRangeEdge||isAlignEdge)?4:14,
+        const isDartEdge = state.tool==='dart' && state.dartSel.mode==='create'
+          && state.dartSel.shapeId===shape.id && state.dartSel.edgeIdx===i;
+        const isRangeEdge = (seamRangeEdgeSet && seamRangeEdgeSet.has(i)) || (offsetRangeEdgeSet && offsetRangeEdgeSet.has(i));
+        const edgeColor = isDartEdge ? '#7ee6ff' : (isAlignEdge ? '#38bdf8' : (isSelEdge ? '#f0a960' : (isRangeEdge ? '#ffe066' : 'transparent')));
+        g.appendChild(svgEl('path',{d: segmentPathD(shape,i), fill:'none', stroke: edgeColor,'stroke-width':(isSelEdge||isRangeEdge||isAlignEdge||isDartEdge)?4:14,
           'data-shape-edge':shape.id,'data-edge-index':i, style:'cursor:pointer'}));
       }
 
@@ -5002,8 +8704,8 @@
           const dx=B.x-A.x, dy=B.y-A.y, len=Math.hypot(dx,dy)||1;
           const ux=dx/len, uy=dy/len;
           const ah=9, aw=4;
-          const grainStroke = selected ? ui.accent : ui.strokeSel;
-          const grainSw = selected ? 1.8 : 1.3;
+          const grainStroke = pieceHighlight ? ui.accent : ui.strokeSel;
+          const grainSw = pieceHighlight ? 1.8 : 1.3;
           g.appendChild(svgEl('line',{x1:A.x,y1:A.y,x2:B.x,y2:B.y, stroke:grainStroke,'stroke-width':grainSw,'pointer-events':'none'}));
           function arrowHead(tipX,tipY,dirx,diry){
             const perpx=-diry, perpy=dirx;
@@ -5014,7 +8716,7 @@
           }
           arrowHead(A.x,A.y,-ux,-uy);
           arrowHead(B.x,B.y,ux,uy);
-          if(selected && gi===0){
+          if(pieceHighlight && gi===0){
             const grabR = 10;
             g.appendChild(svgEl('circle',{cx:A.x,cy:A.y,r:grabR,fill:'transparent','data-shape-grain':shape.id,'data-grain-end':'a',style:'cursor:grab'}));
             g.appendChild(svgEl('circle',{cx:B.x,cy:B.y,r:grabR,fill:'transparent','data-shape-grain':shape.id,'data-grain-end':'b',style:'cursor:grab'}));
@@ -5050,17 +8752,21 @@
       shape.points.forEach((p,idx)=>{
         const isActivePoint = shape.id===state.selectedShapeId && idx===state.selectedPointIndex;
         let showDot = vtxPickAlways || (shape.closed && !shape.mirrorOf);
-        if(!showDot && (state.tool==='select' || state.tool==='move') && (selected || isActivePoint)) showDot = true;
+        if(!showDot && (state.tool==='select' || state.tool==='move') && (pieceHighlight || isActivePoint ||
+            (state.selectMultiVertices.length && state.selectedShapeId===shape.id && state.selectMultiVertices.includes(idx)))) showDot = true;
         const vtxPickable = vtxPickAlways || (showDot && (state.tool==='select' || state.tool==='move' || state.tool==='trace' || state.tool==='trace2'));
         if(!showDot && !vtxPickable) return;
         const inGradeMulti = toolIsGradeFamily() && state.selectedShapeId===shape.id && state.gradeMultiCorners.includes(idx);
+        const inSelectMulti = state.selectedShapeId===shape.id && state.selectMultiVertices.includes(idx);
         const gradePinned = toolIsGradeFamily() && state.selectedShapeId===shape.id && isCornerGradeExcluded(shape, idx);
-        const isSel = selected && (idx===state.selectedPointIndex || inGradeMulti);
+        const isSel = shapeActive && (idx===state.selectedPointIndex || inGradeMulti || inSelectMulti);
+        const vtxOnlyPiece = shapeActive && state.selectedPointIndex!==null && !state.multiSelect.length;
         let isMergePick = false;
         if(state.tool==='merge'){
           const m = state.merge;
           if(shape.id===m.aShapeId && m.aIdx.includes(idx)) isMergePick=true;
           if(shape.id===m.bShapeId && m.bIdx.includes(idx)) isMergePick=true;
+          if(m.joined && m.unmergePick && m.unmergePick.shapeId===shape.id && m.unmergePick.idx===idx) isMergePick=true;
         }
         let isFoldPick = false;
         if(state.tool==='fold' && shape.id===state.foldSelection.shapeId && state.foldSelection.indices.includes(idx)) isFoldPick=true;
@@ -5075,13 +8781,38 @@
         if(state.tool==='seam' && state.seamRange.shapeId===shape.id && state.seamRange.indices.includes(idx)) isSeamRangePt = true;
         let isOffsetRangePt = false;
         if(state.tool==='offset' && state.offsetSel.shapeId===shape.id && state.offsetSel.rangeIndices.includes(idx)) isOffsetRangePt = true;
+        let isSlashPick = false;
+        if(state.tool==='slash' && shape.id===state.slash.shapeId && state.slash.indices.includes(idx)) isSlashPick = true;
+        let isDistributePick = false;
+        if(state.tool==='distribute' && shape.id===state.distributeSel.shapeId && state.distributeSel.indices.includes(idx)) isDistributePick = true;
+        let isSplitPick = false;
+        if(state.tool==='split' && shape.id===state.split.shapeId){
+          if(idx===state.split.startIdx || idx===state.split.endIdx) isSplitPick = true;
+        }
+        let isDartPick = false;
+        if(state.tool==='dart' && shape.id===state.dartSel.shapeId){
+          const dt = state.dartSel;
+          if(dt.tipIdx===idx || dt.newIdx===idx) isDartPick = true;
+        }
         let isMirrorPick = state.tool==='mirror' && shape.id===state.mirrorTargetId && state.mirrorAxis.includes(idx);
         const isMirrorFinishedCorner = shape.mirrorAxisFinished && shape.mirrorAxisCorner && shape.mirrorAxisCorner.includes(idx);
         if(isMirrorFinishedCorner) isMirrorPick = true;
-        const visR = (isSel||isMergePick||isFoldPick||isFoldTarget||isSeamRangePt||isOffsetRangePt||isMirrorPick)?6:4;
-        const mutedCorner = shape.closed && !selected && !isSel && !inGradeMulti && !isMergePick && !isFoldPick && !isFoldTarget && !isSeamRangePt && !isOffsetRangePt && !isMirrorPick;
+        const visR = (isSel||isMergePick||isFoldPick||isFoldTarget||isSeamRangePt||isOffsetRangePt||isSlashPick||isSplitPick||isDartPick||isMirrorPick||isDistributePick)?6:4;
+        const mutedCorner = shape.closed && !isSel && !inGradeMulti && !inSelectMulti && (vtxOnlyPiece || !shapeActive) && !isMergePick && !isFoldPick && !isFoldTarget && !isSeamRangePt && !isOffsetRangePt && !isSlashPick && !isSplitPick && !isDartPick && !isMirrorPick && !isDistributePick;
         const dotR = mutedCorner ? 3.5 : visR;
-        const fillColor = isMirrorPick ? MIRROR_VIOLET : (gradePinned ? '#8fa8ff' : (inGradeMulti ? '#ffe066' : (isOffsetRangePt?'#ffe066':(isSeamRangePt?'#ffe066':(isFoldPick?'#4ecdc4':(isFoldTarget?'#ffd23f':(isMergePick?'#c9a4ff':(isSel?'#5eead4':shape.color))))))));
+        let fillColor = shape.color;
+        if(isMirrorPick) fillColor = MIRROR_VIOLET;
+        else if(gradePinned) fillColor = '#8fa8ff';
+        else if(inGradeMulti) fillColor = '#ffe066';
+        else if(isSplitPick) fillColor = '#ffd166';
+        else if(isSlashPick) fillColor = '#e8617c';
+        else if(isDartPick) fillColor = '#7ee6ff';
+        else if(isDistributePick) fillColor = '#7c3aed';
+        else if(isOffsetRangePt || isSeamRangePt) fillColor = '#ffe066';
+        else if(isFoldPick) fillColor = '#4ecdc4';
+        else if(isFoldTarget) fillColor = '#ffd23f';
+        else if(isMergePick) fillColor = '#c9a4ff';
+        else if(isSel) fillColor = '#5eead4';
         const dotFill = mutedCorner ? fillColor : fillColor;
         const dotStroke = mutedCorner ? '#243044' : '#0e0f11';
         const dotSw = mutedCorner ? 1 : 1.5;
@@ -5163,6 +8894,47 @@
         }
       });
 
+      // Seam / Notch / Offset / Dart: edge picks on top of internal lines and vertices so one edge is always selectable.
+      const dartCreatePick = state.tool==='dart' && state.dartSel.mode==='create';
+      if(state.tool==='seam' || state.tool==='notch' || state.tool==='offset' || dartCreatePick){
+        const seamRangeEdgeSetTop = (state.tool==='seam' && state.seamRange.shapeId===shape.id && state.seamRange.indices.length===2)
+          ? new Set(seamRangeEdgeIndices(shape, state.seamRange.indices[0], state.seamRange.indices[1]))
+          : null;
+        const offsetRangeEdgeSetTop = (state.tool==='offset' && state.offsetSel.shapeId===shape.id && state.offsetSel.rangeIndices.length===2)
+          ? new Set(seamRangeEdgeIndices(shape, state.offsetSel.rangeIndices[0], state.offsetSel.rangeIndices[1]))
+          : null;
+        for(let i=0;i<sc;i++){
+          const isSelEdge = state.selectedEdge && state.selectedEdge.shapeId===shape.id && state.selectedEdge.index===i;
+          const isRangeEdge = (seamRangeEdgeSetTop && seamRangeEdgeSetTop.has(i)) || (offsetRangeEdgeSetTop && offsetRangeEdgeSetTop.has(i));
+          const isDartEdgeTop = dartCreatePick && state.dartSel.shapeId===shape.id && state.dartSel.edgeIdx===i;
+          const edgeColor = isDartEdgeTop ? '#7ee6ff' : (isSelEdge ? '#f0a960' : (isRangeEdge ? '#ffe066' : 'transparent'));
+          const swPick = (isSelEdge||isRangeEdge||isDartEdgeTop) ? 5 : 18;
+          g.appendChild(svgEl('path',{d: segmentPathD(shape,i), fill:'none', stroke: edgeColor,'stroke-width':swPick,
+            'data-shape-edge':shape.id,'data-edge-index':i, style:'cursor:pointer'}));
+        }
+      }
+      // Seam / offset range needs corner picks — the thick edge layer above blocks the normal vertex targets.
+      if(state.tool==='seam' && !shape.mirrorOf){
+        shape.points.forEach((p,idx)=>{
+          g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:15,fill:'transparent',
+            'data-shape-point':shape.id,'data-point-index':idx, style:'cursor:pointer'}));
+        });
+      }
+      if(state.tool==='dart' && state.dartSel.mode==='transfer' && !shape.mirrorOf
+        && (state.dartSel.shapeId==null || state.dartSel.shapeId===shape.id)){
+        shape.points.forEach((p,idx)=>{
+          g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:15,fill:'transparent',
+            'data-shape-point':shape.id,'data-point-index':idx, style:'cursor:pointer'}));
+        });
+      }
+      if(state.tool==='offset' && !shape.mirrorOf
+        && (state.offsetSel.shapeId==null || state.offsetSel.shapeId===shape.id)){
+        shape.points.forEach((p,idx)=>{
+          g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:15,fill:'transparent',
+            'data-shape-point':shape.id,'data-point-index':idx, style:'cursor:pointer'}));
+        });
+      }
+
       svg.appendChild(g);
     });
 
@@ -5170,15 +8942,67 @@
     // where the parallel copy will land before committing to it
     if(state.tool==='offset' && state.offsetSel.shapeId!==null){
       const src = shapeById(state.offsetSel.shapeId);
-      if(src && Object.keys(state.offsetSel.edgeAmounts).length){
+      if(src){
         const sc = segCount(src);
-        const edgeAmounts = []; for(let i=0;i<sc;i++) edgeAmounts.push(state.offsetSel.edgeAmounts[i]||0);
-        buildOffsetPolylines(src, edgeAmounts).forEach(pts=>{
-          if(pts.length<2) return;
-          let d = 'M '+pts.map(p=>p.x+' '+p.y).join(' L ');
-          svg.appendChild(svgEl('path',{d, fill:'none', stroke:'#ffd23f','stroke-width':1.6,
-            'stroke-dasharray':'6,4', 'pointer-events':'none'}));
+        let edgeAmounts = []; for(let i=0;i<sc;i++) edgeAmounts.push(state.offsetSel.edgeAmounts[i]||0);
+        let anySet = edgeAmounts.some(amt=>Math.abs(amt) >= 0.5);
+        if(!anySet){
+          const cm = parseFloat(document.getElementById('offsetUniformVal')?.value);
+          if(!isNaN(cm) && Math.abs(cm) >= 0.001){
+            const px = cmToPx(cm);
+            edgeAmounts = edgeAmounts.map(()=>px);
+            anySet = true;
+          }
+        }
+        if(anySet){
+          const previewPolys = buildOffsetPreviewPath(src, edgeAmounts);
+          if(previewPolys && previewPolys.length){
+            previewPolys.forEach(pts=>{
+              if(!pts || pts.length < 2) return;
+              let d = 'M '+pts[0].x+' '+pts[0].y+' ';
+              for(let k=1;k<pts.length;k++) d += 'L '+pts[k].x+' '+pts[k].y+' ';
+              svg.appendChild(svgEl('path',{d, fill:'none', stroke:'#f0a960','stroke-width':1.4,
+                'stroke-dasharray':'5,4', opacity:.9, 'pointer-events':'none'}));
+            });
+          }
+        }
+      }
+    }
+
+    if(state.tool==='dart' && state.dartSel.mode==='create'
+      && state.dartSel.shapeId!=null && state.dartSel.edgeIdx!=null){
+      const src = shapeById(state.dartSel.shapeId);
+      const dg = src && dartGeometryOnEdge(src, state.dartSel.edgeIdx,
+        state.dartSel.distVal, state.dartSel.intakeVal, state.dartSel.lengthVal);
+      if(dg){
+        const {legA, legB, tip} = dg;
+        const d = 'M '+legA.x+' '+legA.y+' L '+tip.x+' '+tip.y+' L '+legB.x+' '+legB.y;
+        svg.appendChild(svgEl('path',{d, fill:'none', stroke:'#7ee6ff','stroke-width':1.6,
+          'stroke-dasharray':'5,4', 'pointer-events':'none'}));
+        [legA, legB, tip].forEach(p=>{
+          svg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:4,fill:'#7ee6ff',stroke:'#0e0f11','stroke-width':1.2,
+            'pointer-events':'none'}));
         });
+      }
+    }
+    if(state.tool==='dart' && state.dartSel.mode==='transfer' && state.dartSel.shapeId!=null && state.dartSel.tipIdx!=null){
+      const src = shapeById(state.dartSel.shapeId);
+      if(src && !src.mirrorOf){
+        const n = src.points.length;
+        const tipIdx = state.dartSel.tipIdx;
+        const legA = src.points[(tipIdx-1+n)%n], tip = src.points[tipIdx], legB = src.points[(tipIdx+1)%n];
+        const d = 'M '+legA.x+' '+legA.y+' L '+tip.x+' '+tip.y+' L '+legB.x+' '+legB.y;
+        svg.appendChild(svgEl('path',{d, fill:'none', stroke:'#7ee6ff','stroke-width':1.6,
+          'stroke-dasharray':'5,4', 'pointer-events':'none'}));
+        [legA, legB, tip].forEach(p=>{
+          svg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:5,fill:'#7ee6ff',stroke:'#0e0f11','stroke-width':1.2,
+            'pointer-events':'none'}));
+        });
+        if(state.dartSel.newIdx!=null){
+          const np = src.points[state.dartSel.newIdx];
+          svg.appendChild(svgEl('circle',{cx:np.x,cy:np.y,r:6,fill:'#ffe066',stroke:'#0e0f11','stroke-width':1.2,
+            'pointer-events':'none'}));
+        }
       }
     }
 
@@ -5284,14 +9108,35 @@
     if(state.tool==='split' && state.split.shapeId!==null && state.split.startIdx!==null){
       const s = shapeById(state.split.shapeId);
       if(s){
-        const pts = [s.points[state.split.startIdx], ...state.split.midPoints];
-        if(state.split.endIdx!==null) pts.push(s.points[state.split.endIdx]);
+        const sp = state.split;
+        const pts = [s.points[sp.startIdx], ...sp.midPoints];
+        if(sp.endIdx!==null) pts.push(s.points[sp.endIdx]);
         const sg = svgEl('g',{});
         let d = 'M '+pts[0].x+' '+pts[0].y+' ';
-        for(let i=1;i<pts.length;i++) d += 'L '+pts[i].x+' '+pts[i].y+' ';
-        sg.appendChild(svgEl('path',{d, fill:'none', stroke:'#ffd166', 'stroke-width':1.6,'stroke-dasharray':'3,3'}));
-        pts.forEach(p=>sg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:3.5,fill:'#ffd166'})));
+        for(let i=1;i<pts.length;i++){
+          const seg = i - 1;
+          const curved = sp.curveFlags[seg];
+          const a = pts[i-1], b = pts[i];
+          if(curved){
+            const c = defaultControl(a,b);
+            d += 'Q '+c.x+' '+c.y+' '+b.x+' '+b.y+' ';
+          } else d += 'L '+b.x+' '+b.y+' ';
+        }
+        sg.appendChild(svgEl('path',{d, fill:'none', stroke:'#ffd166', 'stroke-width':1.6,'stroke-dasharray':'3,3', 'pointer-events':'none'}));
+        pts.forEach(p=>sg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:4,fill:'#ffd166',stroke:'#0e0f11','stroke-width':1,'pointer-events':'none'})));
         svg.appendChild(sg);
+      }
+    }
+
+    // slash line between two picked vertices
+    if(state.tool==='slash' && state.slash.shapeId!==null && state.slash.indices.length>=2){
+      const s = shapeById(state.slash.shapeId);
+      if(s){
+        const [i1,i2] = state.slash.indices;
+        const a = s.points[i1], b = s.points[i2];
+        if(a && b){
+          svg.appendChild(svgEl('line',{x1:a.x,y1:a.y,x2:b.x,y2:b.y, stroke:'#e8617c','stroke-width':2,'stroke-dasharray':'5,4','pointer-events':'none'}));
+        }
       }
     }
 
@@ -5351,7 +9196,7 @@
         const mirrorPartner = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===base.id);
         state.gradeSizes.forEach((sz,si)=>{
           if(si===state.baseSizeIndex) return;
-          const pts = gradedPoints(base, si);
+          const pts = gradedOutlinePoints(base, si);
           const color = NEST_COLORS[si%NEST_COLORS.length];
           const d = buildGradedOutlinePathD(base, pts, base.closed);
           ng.appendChild(svgEl('path',{d, fill:'none', stroke:color, 'stroke-width':1, 'stroke-dasharray':'4,3', opacity:0.8}));
@@ -5468,61 +9313,46 @@
       console.error('mirror division overlay', err);
     }
 
-    // marker (fabric layout) overlay
-    if(state.tool==='marker'){
-      ensureMarkerOrigin();
-      const mg = svgEl('g',{});
-      const ox = state.marker.originPx.x, oy = state.marker.originPx.y;
-      const wPx = cmToPxAbs(state.marker.widthCm), hPx = cmToPxAbs(state.marker.lengthCm);
-      mg.appendChild(svgEl('rect',{x:ox,y:oy,width:wPx,height:hPx, fill:ui.accent, 'fill-opacity':0.04, stroke:ui.accent,'stroke-width':1.6,'stroke-dasharray':'8,5'}));
-      const wLabel = svgEl('text',{x:ox+wPx/2,y:oy-10,fill:ui.accent,'font-size':11,'text-anchor':'middle','font-weight':600});
-      wLabel.textContent = 'Marker '+cmToDisplayUnit(state.marker.widthCm).toFixed(1)+' \u00d7 '+cmToDisplayUnit(state.marker.lengthCm).toFixed(1)+' '+state.unit;
-      mg.appendChild(wLabel);
-      state.marker.placements.forEach(p=>{
-        const geo = markerPlacementGeometry(p);
-        if(!geo || !geo.cut.length) return;
-        const isSel = p.id===state.marker.selectedId;
-        let d = 'M '+geo.cut[0].x+' '+geo.cut[0].y+' ';
-        for(let k=1;k<geo.cut.length;k++) d += 'L '+geo.cut[k].x+' '+geo.cut[k].y+' ';
-        if(geo.shape.closed) d += 'Z';
-        mg.appendChild(svgEl('path',{d, fill:geo.shape.color+'33', stroke:isSel?ui.strokeSel:geo.shape.color, 'stroke-width':isSel?2:1.4, 'data-placement':p.id, style:'cursor:move'}));
-        if(geo.grain){
-          mg.appendChild(svgEl('line',{x1:geo.grain.a.x,y1:geo.grain.a.y,x2:geo.grain.b.x,y2:geo.grain.b.y,stroke:ui.strokeSel,'stroke-width':1.6,'pointer-events':'none',opacity:.8}));
-        }
-        const c = centroid(geo.cut);
-        const lbl = svgEl('text',{x:c.x,y:c.y,fill:ui.strokeSel,'font-size':9,'font-weight':600,'text-anchor':'middle','pointer-events':'none'});
-        lbl.textContent = geo.shape.label;
-        mg.appendChild(lbl);
-      });
-      if(state.marker.lengthMode==='fixed'){
-        const usedY = state.marker.placements.reduce((m,p)=>{
-          const geo = markerPlacementGeometry(p);
-          if(!geo) return m;
-          return Math.max(m, ...geo.cut.map(pt=>pxToCmAbs(pt.y-oy)));
-        }, 0);
-        if(usedY > state.marker.lengthCm){
-          const warn = svgEl('text',{x:ox+wPx/2,y:oy+hPx+20,fill:'#e8617c','font-size':10.5,'text-anchor':'middle','font-weight':600});
-          warn.textContent = '\u26a0 Layout overflows the fixed marker length \u2014 shorten pieces\u2019 spread or switch to Auto-fit.';
-          mg.appendChild(warn);
-        }
-      }
-      svg.appendChild(mg);
-    }
-
     } catch(canvasErr){
       console.error('Canvas render failed:', canvasErr);
     }
     syncMeasureFloatPopup();
+    syncMarkerFloatPopup();
     renderChrome();
   }
 
   // ---------- toolbar ----------
   const SHAPE_MENU_TOOL_IDS = ['rectangle','line','curve','arc','circle','ellipse','polygon'];
   const MARKER_MENU_TOOL_IDS = ['marker','autoArrange','markerRotate','markerMirror','fabricWidth'];
-  const PRODUCTION_EXPORT_MENU_ACTS = ['print','exportPdf','exportPdfTiled','exportHpgl','exportDxf'];
-  const FILE_EXPORT_MENU_ACTS = ['print','printPreview','exportPdf','exportPdfTiled','exportHpgl','exportDxf'];
-  const DRAW_RIBBON_IDS = new Set(['line','curve','arc','polygon','closedPiece','openLine']);
+  const PRODUCTION_EXPORT_MENU_ACTS = ['exportPdf','exportPdfTiled','exportHpgl','exportDxf','print'];
+  const FILE_EXPORT_MENU_ACTS = ['exportPdf','exportPdfTiled','exportHpgl','exportDxf','printPreview','print'];
+  const RIBBON_COMING_SOON_TITLE = 'Coming soon';
+  /** Ribbon / sidebar entries that are not implemented yet — shown disabled with a hover hint. */
+  const RIBBON_COMING_SOON_TOOLS = new Set([
+    'freehand','point','text',
+    'addPoint','removePoint',
+    'lock','unlock','visibility','group','ungroup',
+    'sizeTable','gradeRules',
+    'dimension','angle','area','calibrate','transparency',
+    'autoArrange','markerRotate','markerMirror',
+  ]);
+  const RIBBON_COMING_SOON_ACTS = new Set([
+    'print','printPreview',
+    'importDxf','importPlt',
+    'zoomWindow','zoomPrev','zoomNext','orbit',
+  ]);
+  function ribbonToolComingSoon(toolId){ return RIBBON_COMING_SOON_TOOLS.has(toolId); }
+  function ribbonActComingSoon(actId){ return RIBBON_COMING_SOON_ACTS.has(actId); }
+  function markRibbonBtnComingSoon(b){
+    b.disabled = true;
+    b.classList.add('ribbon-btn--soon');
+    b.setAttribute('aria-disabled','true');
+    b.title = RIBBON_COMING_SOON_TITLE;
+    b.dataset.comingSoon = '1';
+  }
+  const DRAW_RIBBON_IDS = new Set(['line','curve','arc','closedPiece','openLine']);
   const DRAG_SHAPE_TOOLS = new Set(['circle','ellipse']);
+  const PLACE_SHAPE_TOOLS = new Set(['rectangle','circle','ellipse','polygon']);
   function shapeMenuActiveToolId(){
     const id = ribbonActiveToolId();
     return SHAPE_MENU_TOOL_IDS.includes(id) ? id : state.shapeMenuPinnedTool;
@@ -5553,6 +9383,7 @@
       if(ribbonActiveToolId()===id) b.classList.add('active');
       b.addEventListener('click', (e)=>{
         e.stopPropagation();
+        if(b.disabled || b.dataset.comingSoon) return;
         onPick(id);
       });
       popup.appendChild(b);
@@ -5586,6 +9417,7 @@
       if(act===state.exportMenuPinnedAct) b.classList.add('active');
       b.addEventListener('click', (e)=>{
         e.stopPropagation();
+        if(b.disabled || b.dataset.comingSoon) return;
         onPick(act);
       });
       popup.appendChild(b);
@@ -5665,15 +9497,23 @@
     dimension:'measure', distance:'measure', angle:'measure', area:'measure',
     autoArrange:'marker', markerRotate:'marker', markerMirror:'marker', fabricWidth:'marker',
     insertPiece:'marker', pieceInfo:'select',
+    flip:'flipHorizontal', flipH:'flipHorizontal',
   };
   function selectTool(toolId){
-    state.ribbonToolId = toolId;
-    if(toolId==='flipH'){
+    if(ribbonToolComingSoon(toolId)) return;
+    if(toolId==='flip') toolId = 'flipHorizontal';
+    if(toolId==='flipH') toolId = 'flipHorizontal';
+    if(toolId==='flipHorizontal' || toolId==='flipVertical'){
+      state.ribbonToolId = toolId;
       ribbonTab = 'modify';
-      flipShapeAxis(shapeById(state.selectedShapeId), 'h');
+      if(flipSelectedPiece(toolId==='flipVertical' ? 'v' : 'h')){
+        state.tool = 'select';
+        state.ribbonToolId = 'select';
+      }
       render();
       return;
     }
+    state.ribbonToolId = toolId;
     if(toolId==='duplicate'){
       ribbonTab = 'modify';
       duplicateSelectedShape();
@@ -5753,7 +9593,7 @@
     const resolved = TOOL_ALIASES[toolId] || toolId;
     const stayInDraw = resolved==='draw' || DRAW_RIBBON_IDS.has(resolved) || DRAG_SHAPE_TOOLS.has(resolved);
     if(state.tool==='draw' && state.draw && state.draw.points.length>1 && !stayInDraw) finishDraw(false);
-    if(resolved==='circle' || resolved==='ellipse'){
+    if(resolved==='circle' || resolved==='ellipse' || resolved==='polygon'){
       state.tool = resolved;
       state.draw = null;
       ribbonTab = 'draw';
@@ -5817,13 +9657,14 @@
     state.tool=resolved; state.mirrorAxis=[]; state.mirrorAxisLine=null; state.selectedEdge=null; state.selectedCorner=null; state.selectedCutline=null;
     if(resolved==='mirror' && state.selectedShapeId){
       const sel = shapeById(state.selectedShapeId);
-      if(sel && !sel.mirrorOf){
-        state.mirrorTargetId = sel.id;
-        restoreMirrorAxisForTarget(sel.id);
+      if(sel){
+        const srcId = sel.mirrorOf ? sel.mirrorOf.sourceId : sel.id;
+        state.mirrorTargetId = srcId;
+        restoreMirrorAxisForTarget(srcId);
       }
     }
     resetTraceBuffer();
-    state.merge={aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,movingBId:null,bUndoSnapshot:null};
+    state.merge={aShapeId:null,aIdx:[],bShapeId:null,bIdx:[],joined:false,movingBId:null,bUndoSnapshot:null,combineTouch:[],unmergePick:null};
     state.foldSelection={shapeId:null,indices:[]};
     state.blendSelection={shapeId:null,indices:[]};
     const distributeCount = state.distributeSel?.pointCount ?? 5;
@@ -5841,7 +9682,8 @@
       }
     }
     state.split={shapeId:null,startIdx:null,endIdx:null,midPoints:[],curveFlags:[],curveMode:false};
-    state.offsetSel={shapeId:null,edgeAmounts:{},rangeIndices:[]};
+    const offsetUniformCm = state.offsetSel?.uniformCm ?? 1.5;
+    state.offsetSel={shapeId:null,edgeAmounts:{},rangeIndices:[],uniformCm:offsetUniformCm};
     if(resolved==='align'){
       state.alignSel={
         shapeId: state.selectedShapeId || state.alignSel.shapeId || null,
@@ -5870,10 +9712,11 @@
     if(resolved==='draw' && !state.draw) state.draw = freshDrawBuffer(false);
     const tabForTool = TOOL_RIBBON_TAB[toolId] || TOOL_RIBBON_TAB[resolved];
     if(tabForTool) ribbonTab = tabForTool;
-    if(resolved==='rectangle' || resolved==='draw' || DRAG_SHAPE_TOOLS.has(resolved)){
+    if(PLACE_SHAPE_TOOLS.has(resolved) || resolved==='draw' || DRAG_SHAPE_TOOLS.has(resolved)){
       activateCanvasDrawTool();
     }
-    if(svg) svg.style.cursor = resolved==='pan' ? 'grab' : (resolved==='rectangle' || resolved==='draw' || DRAG_SHAPE_TOOLS.has(resolved) ? 'crosshair' : '');
+    if(svg) svg.style.cursor = resolved==='pan' ? 'grab' : (PLACE_SHAPE_TOOLS.has(resolved) || resolved==='draw' || DRAG_SHAPE_TOOLS.has(resolved) ? 'crosshair' : '');
+    if(resolved==='marker') state.markerPopupHidden = false;
     render();
   }
   const TOOLS = [
@@ -5919,7 +9762,8 @@
     {id:'move', label:'Move', icon:'<path d="M11 3v16M3 11h16M8 8l3-3 3 3M8 14l3 3 3-3"/>'},
     {id:'rotate', label:'Rotate', icon:'<path d="M11 3a8 8 0 1 1-6 3"/><path d="M5 3v4h4"/>'},
     {id:'scale', label:'Scale', icon:'<path d="M6 16l10-10M14 6h4v4M6 16H2v-4"/>'},
-    {id:'flipH', label:'Flip H', icon:'<path d="M11 3v18M6 7l5 4-5 4M16 7l-5 4 5 4"/>'},
+    {id:'flipHorizontal', label:'Flip Horizontal', img:'flipH.svg', icon:'<path d="M11 3v18M6 7l5 4-5 4M16 7l-5 4 5 4"/>'},
+    {id:'flipVertical', label:'Flip Vertical', img:'flipHorizontal.svg', icon:'<path d="M3 11h18M7 6l4 5-4 5M7 16l4-5 5-4"/>'},
     {id:'align', label:'Align', icon:'<path d="M4 6h14M7 10h8M9 14h4"/>'},
     {id:'distribute', label:'Distribute', icon:'<path d="M4 11h3M9 11h3M15 11h3M6 6v10M12 8v6M18 6v10"/>'},
     {id:'duplicate', label:'Duplicate', icon:'<rect x="5" y="7" width="8" height="8" rx="1"/><rect x="9" y="5" width="8" height="8" rx="1"/>'},
@@ -5985,7 +9829,7 @@
     seam:'draw', notch:'draw', cutline:'draw', dart:'draw', fillet:'draw', button:'draw',
     slash:'modify', split:'modify', offset:'modify', foldunfold:'modify',
     transform:'modify', fold:'modify', mirror:'modify', merge:'modify', blend:'modify', delete:'modify',
-    move:'modify', rotate:'modify', scale:'modify', flipH:'modify', align:'modify', distribute:'modify',
+    move:'modify', rotate:'modify', scale:'modify', flipHorizontal:'modify', flipVertical:'modify', align:'modify', distribute:'modify',
     duplicate:'modify', array:'modify', parallel:'modify', extend:'modify', trim:'modify', break:'modify',
     chamfer:'modify', smooth:'modify', simplify:'modify', pivot:'modify', spread:'modify', closeDart:'modify',
     addPoint:'modify', removePoint:'modify', reverse:'modify',
@@ -6037,7 +9881,8 @@
     about:{label:'About',icon:'<circle cx="11" cy="11" r="8"/><path d="M11 10v5M11 7h.01"/>'},
     duplicatePiece:{label:'Duplicate',icon:'<rect x="5" y="7" width="8" height="8" rx="1"/><rect x="9" y="5" width="8" height="8" rx="1"/>'},
     clearSelection:{label:'Clear Sel.',icon:'<path d="M6 6l10 10M16 6L6 16"/>'},
-    flipHorizontal:{label:'Flip H',icon:'<path d="M11 3v18M6 7l5 4-5 4M16 7l-5 4 5 4"/>'},
+    flipHorizontal:{label:'Flip Horizontal',img:'flipH.svg',icon:'<path d="M11 3v18M6 7l5 4-5 4M16 7l-5 4 5 4"/>'},
+    flipVertical:{label:'Flip Vertical',img:'flipHorizontal.svg',icon:'<path d="M3 11h18M7 6l4 5-4 5M7 16l4-5 5-4"/>'},
     reverseWinding:{label:'Reverse',icon:'<path d="M6 7h10M6 15h10M16 7l-3 3 3 3M6 15l3-3-3-3"/>'},
     zoomWindow:{label:'Window',icon:'<rect x="5" y="7" width="12" height="10" rx="1"/><path d="M5 7h12"/>'},
     zoom100:{label:'100%',icon:'<circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6"/>'},
@@ -6067,8 +9912,6 @@
       groups:[
         {label:'Select',tools:['select','guide']},
         {label:'Shape Menu',kind:'shapeMenu',tools:SHAPE_MENU_TOOL_IDS},
-        {label:'Piece Tools',tools:['closedPiece','openLine']},
-        {label:'Pieces',tools:['draw','cutline']},
         {label:'Apparel Tools',tools:['seam','notch','dart','button','cutline','fillet']},
         {label:'Path Edit',tools:['slash','foldunfold','split','offset']},
         {label:'Advanced Draw',tools:['freehand','spline','point','text','imageTrace']},
@@ -6078,7 +9921,7 @@
       groups:[
         {label:'Transform', rows:[
           ['move','rotate','scale','mirror'],
-          ['flipH','align','distribute','duplicate','array'],
+          ['flipHorizontal','flipVertical','align','distribute','duplicate','array'],
         ]},
         {label:'Geometry', rows:[
           ['offset','parallel','extend','trim','merge','split'],
@@ -6136,6 +9979,7 @@
     b.dataset.act = act;
     b.title = a.label;
     b.innerHTML = uiIconMarkup(actIconFile(act, a), a.icon)+'<span class="ribbon-btn-label">'+a.label+'</span>';
+    if(ribbonActComingSoon(act)) markRibbonBtnComingSoon(b);
     return b;
   }
   function makeRibbonToolBtn(t){
@@ -6145,6 +9989,7 @@
     b.dataset.tool = t.id;
     b.title = t.label;
     b.innerHTML = uiIconMarkup(toolIconFile(t), t.icon)+'<span class="ribbon-btn-label">'+t.label+'</span>';
+    if(ribbonToolComingSoon(t.id)) markRibbonBtnComingSoon(b);
     return b;
   }
   const RIBBON_GUIDES_GLYPH =
@@ -6348,9 +10193,16 @@
     HOME_TEMPLATES.forEach((t, i)=>{
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'home-template-btn'+(i===0?' active':'');
+      const soon = t.id!=='blank' && t.id!=='custom';
+      b.className = 'home-template-btn'+(i===0 && t.id==='blank'?' active':'')+(soon?' home-template-btn--soon':'');
       b.innerHTML = uiIconMarkup(t.iconFile, '')+'<span>'+t.label+'</span>';
-      b.addEventListener('click', ()=> startProjectFromTemplate(t, b));
+      if(soon){
+        b.disabled = true;
+        b.title = RIBBON_COMING_SOON_TITLE;
+        b.setAttribute('aria-disabled','true');
+      } else {
+        b.addEventListener('click', ()=> startProjectFromTemplate(t, b));
+      }
       tpl.appendChild(b);
     });
     const q = (homeRecentFilter||'').toLowerCase();
@@ -6667,8 +10519,8 @@
   }
   const SIDE_TOOL_GROUPS = [
     {label:'Navigate', ids:['select','pan','guide']},
-    {label:'Draw', ids:['rectangle','line','curve','arc','draw','closedPiece','openLine','cutline']},
-    {label:'Modify', ids:['rotate','offset','mirror','delete']},
+    {label:'Draw', ids:['rectangle','line','curve','arc']},
+    {label:'Modify', ids:['rotate','flipHorizontal','flipVertical','offset','mirror','delete']},
     {label:'Apparel', ids:['seam','notch','dart','button','fillet']},
     {label:'Path', ids:['slash','foldunfold']},
     {label:'Tools', ids:['measure','trace','trace2']},
@@ -6688,10 +10540,17 @@
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'tool-btn'+(ribbonActiveToolId()===t.id?' active':'');
-        b.title = t.label;
         b.dataset.tool = t.id;
         b.innerHTML = uiIconMarkup(toolIconFile(t), t.icon)+'<span>'+t.label+'</span>';
-        b.onclick = ()=> selectTool(t.id);
+        if(ribbonToolComingSoon(t.id)){
+          b.disabled = true;
+          b.classList.add('tool-btn--soon');
+          b.title = RIBBON_COMING_SOON_TITLE;
+          b.setAttribute('aria-disabled','true');
+        } else {
+          b.title = t.label;
+          b.onclick = ()=> selectTool(t.id);
+        }
         grid.appendChild(b);
       });
     });
@@ -6830,6 +10689,7 @@
 
   function applyShapeSelection(shapeId, clearEdge){
     const shape = shapeById(shapeId);
+    state.selectMultiVertices = [];
     if(shape && shape.independentSelect){
       state.selectedShapeId = shapeId;
       state.selectedPointIndex = null;
@@ -6858,7 +10718,8 @@
         controls: s.segControl.map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null),
         cutlines: (s.internalLines||[]).map(l=>l.points.map(p=>({...p}))),
         cutlineControls: (s.internalLines||[]).map(l=>(l.segControl||[]).map(c=> c ? (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c}) : null)),
-        buttonPoints: (s.buttonPoints||[]).map(bp=>({x:bp.x,y:bp.y}))};
+        buttonPoints: (s.buttonPoints||[]).map(bp=>({x:bp.x,y:bp.y})),
+        fullPatternSource: cloneFullPatternDragSnapshot(s.fullPatternSource)};
     });
     state.drag = {type:'multishape', startMouse:pos, snaps};
   }
@@ -6933,7 +10794,7 @@
     if(atEndA) return {kind:'vertex', shapeId:shape.id, index: edgeIdx};
     if(atEndB) return {kind:'vertex', shapeId:shape.id, index: shape.closed ? (edgeIdx+1)%shape.points.length : edgeIdx+1};
     if(shape.segCurve[edgeIdx]){
-      const ctrl = shape.segControl[edgeIdx] || straightQuadraticControl(a,b);
+      const ctrl = edgeBezierControl(shape, edgeIdx) || straightQuadraticControl(a,b);
       const split = deCasteljauSplit(a, ctrl, b, attach.t);
       insertPointAfter(shape, edgeIdx, split.point, split);
       return {kind:'vertex', shapeId:shape.id, index: edgeIdx+1};
@@ -6959,7 +10820,8 @@
     const A = shape.points[i0], B = shape.points[i1];
     if(!A || !B || i0 === i1) return 0;
     const edgeIdx = edgeIndexIfVerticesAdjacent(shape, i0, i1);
-    const tol = cmToPx(0.75);
+    const spanPx = dist(A, B);
+    const tol = Math.max(cmToPx(1.25), spanPx * 0.08);
     const inserts = [];
     if(edgeIdx !== null){
       const en = shape.points.length;
@@ -6968,7 +10830,7 @@
       for(let k=1;k<=n;k++){
         const t = k/(n+1);
         if(shape.segCurve[edgeIdx]){
-          const ctrl = shape.segControl[edgeIdx] || straightQuadraticControl(ea, eb);
+          const ctrl = edgeBezierControl(shape, edgeIdx) || straightQuadraticControl(ea, eb);
           const curveSplit = deCasteljauSplit(ea, ctrl, eb, t);
           inserts.push({edgeIdx, t, point:curveSplit.point, curveSplit});
         } else {
@@ -7417,10 +11279,6 @@
           '<div class="btn-row"><button class="btn" id="toFront">Bring to front</button><button class="btn" id="toBack">Send to back</button></div>'+
           '<div class="empty-hint">This is a live mirror of '+(src?src.label:'another piece')+'. It updates automatically — edit '+(src?src.label:'the source')+' instead. Use the Mirror tool to open it into one full pattern.</div>';
       } else if(shape){
-        if(state.selectedEdge && state.selectedEdge.shapeId===shape.id){
-          html += edgeLengthResultBoxHTML(shape, state.selectedEdge.index);
-          html += '<div class="empty-hint" style="margin-bottom:10px">Grading is edited on <b>corners</b>, not on the edge itself. Open the <b>Grading</b> tab (or Grade tool), click this edge, then set Step X/Y at its start and end corners.</div>';
-        }
         const pieceLevel = state.selectedPointIndex===null && !(state.selectedEdge && state.selectedEdge.shapeId===shape.id);
         html += '<div class="panel-piece-title">'+shape.label+'</div>';
         if(shape.closed){
@@ -7429,6 +11287,7 @@
         }
         if(pieceLevel){
           html += shapeInspectorHTML(shape);
+          if(hasLiveMirror(shape.id)) html += liveMirrorPanelHTML(shape);
           html += '<details class="panel-more"><summary>More options</summary><div class="panel-more-body">';
         }
         html += '<div class="field"><label>Name</label><input type="text" id="pieceLabel" value="'+shape.label+'"></div>';
@@ -7472,9 +11331,10 @@
           const i = state.selectedEdge.index;
           const isCurve = shape.segCurve[i];
           const [ea,eb] = edgeEndpoints(shape,i);
-          html += '<div class="divider"></div><h2>Edge '+(i+1)+'</h2>'+
-            '<div class="empty-hint">Length along this edge is shown at the top of the panel. This edge is currently '+(isCurve?'a smooth curve':'a straight line')+'.</div>'+
-            '<button class="btn primary" id="toggleCurve">'+(isCurve?'Convert to straight line':'Convert to curve')+'</button>';
+          html += '<div class="divider"></div><div class="panel-section"><div class="panel-section-head">Edge '+(i+1)+'</div><div class="panel-section-body">';
+          html += edgeLengthResultBoxHTML(shape, i, {compact:true});
+          html += '<p class="edge-stats-note" style="margin:0 0 10px">'+(isCurve?'Curved edge — drag handles on canvas or use fields below.':'Straight edge.')+'</p>';
+          html += '<button class="btn primary" id="toggleCurve">'+(isCurve?'Convert to straight line':'Convert to curve')+'</button>';
           if(isCurve){
             let ctrl = shape.segControl[i];
             if(!Array.isArray(ctrl)){
@@ -7513,6 +11373,7 @@
                 '<div class="empty-hint">Handle 1 shapes the curve near the start point, Handle 2 near the end point. Both are also draggable on canvas.</div>';
             }
           }
+          html += '</div></div>';
         }
         if(pieceLevel) html += '</div></details>';
       } else {
@@ -7545,12 +11406,22 @@
     }
 
     else if(state.tool==='circle'){
-      html += panelH2('Circle Tool', 'Click the center, drag outward, and release to set the radius. Hold Shift for a perfect circle from a square drag (same as default).')+
+      html += panelH2('Circle Tool', 'Click the canvas to place a circle — top-left corner of its bounding box, same as Rectangle.')+
+        '<div class="field"><label>Radius ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="circleRad" value="'+state.circleForm.radius+'"></div>'+
         '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
     }
 
     else if(state.tool==='ellipse'){
-      html += panelH2('Ellipse Tool', 'Click one corner of the bounding box, drag to the opposite corner, and release.')+
+      html += panelH2('Ellipse Tool', 'Click the canvas to place an ellipse — top-left corner of its bounding box.')+
+        '<div class="field-row"><div class="field"><label>Radius X ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="ellipseRx" value="'+state.ellipseForm.rx+'"></div>'+
+        '<div class="field"><label>Radius Y ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="ellipseRy" value="'+state.ellipseForm.ry+'"></div></div>'+
+        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
+    }
+
+    else if(state.tool==='polygon'){
+      html += panelH2('Polygon Tool', 'Click the canvas to place a regular polygon — top-left corner of its bounding box.')+
+        '<div class="field-row"><div class="field"><label>Sides</label><input type="number" step="1" min="3" max="64" id="polySides" value="'+state.polygonForm.sides+'"></div>'+
+        '<div class="field"><label>Radius ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="polyRad" value="'+state.polygonForm.radius+'"></div></div>'+
         '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
     }
 
@@ -7594,14 +11465,23 @@
 
     else if(state.tool==='seam'){
       html += panelH2('Seam Allowance', 'Click an edge to set just that edge\'s allowance, or click a first point then a second point along the same piece to set the allowance across every edge between them, going clockwise from the first point to the second — straight and curved edges are each kept exactly as they are.');
+      html += '<div class="field"><label>Miter limit (× seam width)</label><input type="number" step="1" min="2" max="40" id="seamMiterLimit" value="'+(state.seamMiterLimit!=null?state.seamMiterLimit:15)+'"></div>'+
+        '<div class="field"><label>Acute clamp: min turn (°)</label><input type="number" step="1" min="12" max="60" id="seamAcuteMiterDeg" value="'+(state.seamAcuteMiterDeg!=null?state.seamAcuteMiterDeg:28)+'"></div>'+
+        '<div class="field"><label>Acute clamp: max spike (× seam)</label><input type="number" step="0.1" min="1.25" max="3" id="seamAcuteMaxSpike" value="'+(state.seamAcuteMaxSpike!=null?state.seamAcuteMaxSpike:1.75)+'">'+
+        '<div class="empty-hint" style="margin-top:4px">Turns ≥ min angle → full miter (up to miter limit). Sharper joins clamp the apex to max spike × allowance.</div></div>';
       if(state.selectedEdge){
         const s = shapeById(state.selectedEdge.shapeId);
         const i = state.selectedEdge.index;
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' — edge '+(i+1)+'</div></div>'+
-          '<div class="field"><label>Seam allowance ('+state.unit+')</label><input type="number" step="0.1" min="0" id="seamVal" value="'+(pxToCm(s.edgeSeam[i]||cmToPx(1))).toFixed(2)+'"></div>'+
-          '<button class="btn primary" id="applySeam">Apply to this edge</button>'+
-          (s.edgeSeam[i]?'<button class="btn danger" id="removeSeam">Remove from this edge</button>':'')+
-          '<button class="btn" id="applySeamAll">Apply this value to all edges</button>';
+        const onFold = s.foldEdge === i;
+        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' — edge '+(i+1)+'</div></div>';
+        if(onFold){
+          html += '<div class="empty-hint" style="color:var(--warn)">This edge is marked <b>place on fold</b> — seam allowance is not used here. Use <b>Unfold</b> first if you need seam on this edge.</div>';
+        } else {
+          html += '<div class="field"><label>Seam allowance ('+state.unit+')</label><input type="number" step="0.1" min="0" id="seamVal" value="'+(pxToCm(s.edgeSeam[i]||cmToPx(1))).toFixed(2)+'"></div>'+
+            '<button class="btn primary" id="applySeam">Apply to this edge</button>'+
+            (s.edgeSeam[i]?'<button class="btn danger" id="removeSeam">Remove from this edge</button>':'')+
+            '<button class="btn" id="applySeamAll">Apply this value to all edges</button>';
+        }
       }
       if(state.seamRange.shapeId!==null){
         const sr = state.seamRange;
@@ -7620,9 +11500,13 @@
       if(state.selectedCorner){
         const s = shapeById(state.selectedCorner.shapeId);
         const pi = state.selectedCorner.pointIndex;
-        const cur = (s.cornerStyles && s.cornerStyles[pi]) || 'round';
+        const cur = (s.cornerStyles && s.cornerStyles[pi]) || 'miter';
         const miterCount = (s.cornerStyles||[]).filter(c=>c==='miter').length;
+        const acuteHint = isAcuteSeamCorner(s, pi)
+          ? '<div class="empty-hint" style="margin-top:6px;color:#ffd23f">Very acute angle at this corner — seam is clamped so it won&apos;t spike. Adjust the curve handle for a wider turn if you need a longer miter.</div>'
+          : '';
         html += '<div class="divider"></div>'+panelH2('Corner Style — vertex '+(pi+1), 'How the seam allowance corner is drawn at just this point — other corners on this piece are unaffected.')+
+          acuteHint+
           '<div class="toggle2"><button id="cornerMiter" class="'+(cur==='miter'?'active':'')+'">Miter / Symmetry</button>'+
           '<button id="cornerBevel" class="'+(cur==='bevel'?'active':'')+'">Bevel</button>'+
           '<button id="cornerRound" class="'+(cur==='round'?'active':'')+'">Rounded</button></div>'+
@@ -7800,9 +11684,11 @@
 
     else if(state.tool==='mirror'){
       html += panelH2('Mirror Pattern', '1. Click a piece, then click <b>two corners</b> on the fold/mirror axis (violet points).<br>2. Or drag on empty canvas to draw the axis.<br>3. Click <b>Finish axis line</b>, then mirror live or open the full pattern.');
-      if(state.mirrorTargetId){
-        const s = shapeById(state.mirrorTargetId);
+      const mirrorSource = mirrorToolSourceShape();
+      if(mirrorSource){
+        const s = mirrorSource;
         html += '<div class="divider"></div><div class="field"><label>Piece to mirror</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>';
+        if(hasLiveMirror(s.id)) html += liveMirrorPanelHTML(s);
         const axisLine = activeMirrorAxisLine();
         const finished = s && s.mirrorAxisFinished;
         const axisMode = finished ? 'Finished — shown on piece' : (axisLine ? 'Drawn line (not finished)' : (state.mirrorAxis.length ? 'Corner points ('+state.mirrorAxis.length+'/2)' : '—'));
@@ -7823,29 +11709,25 @@
         const linkedHint = state.mirrorAxisLine
           ? 'To open the full pattern later, draw the axis along the fold edge (parallel to that edge). Linked mirrors update when you edit the original.'
           : 'For a linked mirror, axis points must be adjacent (one edge). Editing the original with the Select tool keeps the mirror in sync.';
-        html += '<button class="btn primary" id="doMirrorLinked" '+(ready?'':'disabled')+'>Mirror (linked — updates live)</button>'+
+        const canLink = ready && !hasLiveMirror(s.id);
+        html += '<button class="btn primary" id="doMirrorLinked" '+(canLink?'':'disabled')+'>Mirror (linked — updates live)</button>'+
           panelHintIcon(linkedHint)+
           '<button class="btn" id="doMirrorCopy" '+(ready?'':'disabled')+'>Mirror (one-off copy)</button>'+
           '<button class="btn" id="resetMirror">Reset axis</button>';
-        const linked = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===state.mirrorTargetId);
-        if(linked){
-          html += '<div class="divider"></div><div class="empty-hint">This piece has a live mirror: <b>'+linked.label+'</b>. Edit '+(s?s.label:'the original')+' with the Select tool and the mirror updates automatically.</div>'+
-            '<button class="btn primary" id="openFullPattern">Open full pattern (merge into one piece)</button>';
-        }
       }
       html += '<div class="divider"></div>'+shapeListHTML();
     }
 
     else if(state.tool==='merge'){
       const m = state.merge;
-      html += panelH2('Merge Pieces', 'Pick the shared edge on A then B (1st→2nd corner each). <b>Merge</b> aligns/flips B to A but keeps <b>two pieces</b>. <b>Combine</b> welds them into <b>one</b> outline (optionally after Merge). Criss-cross: reverse order on B — B flips across the seam.');
+      html += panelH2('Merge Pieces', 'On each piece, click the shared seam <b>1st corner</b> then <b>2nd</b>. <b>Merge</b> sticks B’s 1st pick to A’s 1st pick (and 2nd→2nd). <b>Combine</b> welds one outline.');
       html += '<div class="divider"></div>';
       const aName = m.aShapeId ? (shapeById(m.aShapeId)?shapeById(m.aShapeId).label:'—') : '—';
       const bName = m.bShapeId ? (shapeById(m.bShapeId)?shapeById(m.bShapeId).label:'—') : '—';
       html += '<div class="field"><label>Piece A</label><div style="font-size:12px;color:var(--accent)">'+aName+' — point '+(m.aIdx.length?m.aIdx.map(i=>i+1).join(' → ')+' (1st→2nd click)':'(click 2 corners)')+'</div></div>';
       html += '<div class="field"><label>Piece B</label><div style="font-size:12px;color:var(--accent)">'+bName+' — point '+(m.bIdx.length?m.bIdx.map(i=>i+1).join(' → ')+' (1st→2nd click)':'(click 2 corners)')+'</div></div>';
       if(m.mergeError) html += '<div class="empty-hint" style="color:var(--warn)">'+m.mergeError+'</div>';
-      const mergeReady = mergePanelReady(m);
+      const combineReady = mergeCombineReady(m);
       const joinReady = m.aIdx.length===2 && m.bIdx.length===2 && !m.joined;
       const joinedPair = findJoinedMergePair(m.aShapeId || state.selectedShapeId);
       const isJoinedAlign = !!(m.joined || (joinedPair && joinedPair.A.mergePartnerId === joinedPair.B.id));
@@ -7854,16 +11736,24 @@
       if(isCombinedPiece){
         html += '<div class="empty-hint" style="color:var(--accent)">Combined outline — click <b>Uncombine</b> to restore the two original pieces (aligned).</div>';
       } else if(isJoinedAlign){
-        html += '<div class="empty-hint" style="color:var(--accent)">Pieces are aligned — click <b>Combine</b> to weld into one outline, or <b>Unmerge</b> to move B back.</div>';
+        html += '<div class="empty-hint" style="color:var(--accent)">Stuck — <b>Combine</b> welds this layout (A 1st↔B 1st, A 2nd↔B 2nd).</div>';
+        if(mergeUnmergeReady(m)){
+          html += '<div class="empty-hint">Unmerge — corner '+(m.unmergePick.idx+1)+' on '+(shapeById(m.unmergePick.shapeId)?shapeById(m.unmergePick.shapeId).label:'piece')+' selected.</div>';
+        } else {
+          html += '<div class="empty-hint">To <b>Unmerge</b>, click a corner on either aligned piece first.</div>';
+        }
       }
       if(isCombinedPiece){
         html += '<button type="button" class="btn primary" id="doUncombine">Uncombine (back to 2 pieces)</button>';
       } else if(isJoinedAlign){
-        html += '<button type="button" class="btn primary" id="doMergeCombine" '+(mergeReady?'':'disabled')+'>Combine (single piece)</button>';
-        html += '<button type="button" class="btn" id="doUnmerge">Unmerge (split alignment)</button>';
+        const unmergeReady = mergeUnmergeReady(m);
+        html += '<button type="button" class="btn primary" id="doMergeCombine" '+(combineReady?'':'disabled')+'>Combine (weld one outline)</button>';
+        html += '<button type="button" class="btn" id="doUnmerge" '+(unmergeReady?'':'disabled')+'>Unmerge (split alignment)</button>';
       } else {
-        html += '<button type="button" class="btn primary" id="doMergeJoin" '+(joinReady?'':'disabled')+'>Merge (keep 2 pieces)</button>';
-        html += '<button type="button" class="btn" id="doMergeCombine" '+(mergeReady?'':'disabled')+'>Combine (single piece)</button>';
+        html += '<button type="button" class="btn primary" id="doMergeJoin" '+(joinReady?'':'disabled')+'>Merge (stick pieces)</button>';
+        if(m.aIdx.length === 2 && m.bIdx.length === 2 && !m.joined){
+          html += '<div class="empty-hint">Merge moves B to the seam only. Use <b>Combine</b> after that for one piece.</div>';
+        }
       }
       html += '<button type="button" class="btn" id="resetMerge">Reset selection</button>';
       html += '<div class="divider"></div>'+shapeListHTML();
@@ -7980,6 +11870,8 @@
         const s = shapeById(of.shapeId);
         const setCount = Object.keys(of.edgeAmounts).length;
         html += '<div class="divider"></div><div class="field"><label>Set so far</label><div style="font-size:12px">'+setCount+' / '+(s?segCount(s):0)+' edges (edges left unset get 0 \u2014 no offset there)</div></div>'+
+          '<div class="field"><label>Offset all edges ('+state.unit+')</label><input type="number" step="0.1" id="offsetUniformVal" value="'+(state.offsetSel.uniformCm ?? 1.5)+'"></div>'+
+          '<button class="btn" id="applyOffsetAll">Apply this amount to every edge</button>'+
           '<button class="btn primary" id="doOffset">Create offset copy</button>'+
           (setCount ? '<button class="btn" id="clearOffsetAmounts">Clear all amounts</button>' : '');
       }
@@ -8089,16 +11981,14 @@
     else if(state.tool==='dart'){
       const dt = state.dartSel;
       if(!dt.mode) dt.mode='transfer';
-      const dartHint = dt.mode==='transfer'
-        ? 'Click a piece, click the existing dart\'s tip point (its apex), then click a point elsewhere on the boundary where the new dart should open. The piece rotates around that apex — the standard pattern-drafting \'slash and rotate\' method — so the old dart closes exactly and a new dart with the same angle and leg length opens at the new spot.'
-        : 'Click an edge on a piece to place a new dart on it, then type its exact position, intake (width) and length.';
-      html += panelH2('Dart', dartHint)+
+      const dartPanelTitle = state.ribbonToolId==='closeDart' ? 'Close / transfer dart' : 'Dart';
+      html += panelH2(dartPanelTitle)+
         '<div class="sw-row" style="border-top:none;gap:6px">'+
           '<button class="btn'+(dt.mode==='transfer'?' primary':'')+'" data-dart-mode="transfer" style="flex:1">Transfer existing</button>'+
           '<button class="btn'+(dt.mode==='create'?' primary':'')+'" data-dart-mode="create" style="flex:1">Add new</button>'+
         '</div>';
       if(dt.mode==='transfer'){
-        html += '';
+        html += panelHintIcon('Click a piece, click the existing dart\'s tip point (its apex), then click a point elsewhere on the boundary where the new dart should open. The piece rotates around that apex — the standard pattern-drafting \'slash and rotate\' method — so the old dart closes exactly and a new dart with the same angle and leg length opens at the new spot.');
         const name = dt.shapeId ? (shapeById(dt.shapeId)?shapeById(dt.shapeId).label:'—') : '—';
         if(dt.shapeId){
           html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
@@ -8109,7 +11999,7 @@
             panelHintIcon('Closes exactly when the dart\'s two legs are equal length (the normal case). If they\'re noticeably uneven, there may be a small gap or overlap at the fold — true it up with Select if needed.');
         }
       } else {
-        html += '';
+        html += panelHintIcon('Click an edge on a piece to place a new dart on it, then type its exact position, intake (width) and length.');
         if(dt.shapeId!==null && dt.edgeIdx!==null){
           const s = shapeById(dt.shapeId);
           const edgeLenCm = s ? +pxToCm(edgeArcLengthPx(s,dt.edgeIdx)).toFixed(2) : 0;
@@ -8228,7 +12118,11 @@
 
     else if(state.tool==='marker'){
       const util = markerUtilization();
-      html += panelH2('Marker / Fabric Layout', 'Lay pieces out on a fabric marker for cutting. Set the fabric width, add pieces below, then drag each one into place — rotate or mirror it with the controls that appear once it\u2019s selected. Plot exports the whole layout.');
+      html += panelH2('Marker / Fabric Layout', 'Set fabric width, then add each piece with <b>+</b> in the list or <b>click the piece on the canvas</b> (one copy per click). Nest pieces in the <b>fabric marker popup</b> on the canvas (dashed rectangle). Export only includes <b>Placed on marker</b>.');
+      if(state.markerPopupHidden){
+        html += '<div class="empty-hint">Marker popup is hidden — switch to the Marker tool again or use <b>Show marker layout</b> below.</div>'+
+          '<button type="button" class="btn" id="showMarkerPopupBtn">Show marker layout</button>';
+      }
       html += '<div class="field-row">'+
         '<div class="field"><label>Fabric width ('+state.unit+')</label><input type="number" step="0.1" min="1" id="markerWidth" value="'+cmToDisplayUnit(state.marker.widthCm).toFixed(2)+'"></div>'+
         '<div class="field"><label>Length ('+state.unit+')</label><input type="number" step="0.1" min="1" id="markerLength" value="'+cmToDisplayUnit(state.marker.lengthCm).toFixed(2)+'" '+(state.marker.lengthMode==='auto'?'disabled':'')+'></div>'+
@@ -8243,10 +12137,10 @@
       if(!realPieces.length){
         html += '<div class="empty-hint">No closed pattern pieces yet \u2014 create one first with the Rectangle or Line/Curve tool.</div>';
       } else {
-        html += '<div class="shape-list" style="max-height:170px">'+realPieces.map(s=>
-          '<div class="shape-row" style="cursor:default"><span class="swatch" style="background:'+s.color+'"></span>'+
+        html += '<div class="shape-list marker-add-list" style="max-height:170px">'+realPieces.map(s=>
+          '<div class="shape-row" style="cursor:pointer" data-add-to-marker="'+s.id+'" title="Add to marker"><span class="swatch" style="background:'+s.color+'"></span>'+
           '<span class="name">'+s.label+'</span>'+
-          '<button class="del" data-add-to-marker="'+s.id+'" style="color:var(--accent);font-size:15px">+</button></div>'
+          '<span class="del" style="color:var(--accent);font-size:15px;pointer-events:none">+</span></div>'
         ).join('')+'</div>';
       }
       html += '<div class="divider"></div><h2>Placed on marker ('+state.marker.placements.length+')</h2>';
@@ -8336,6 +12230,12 @@
       });
     }
     wirePanelInfoTooltips(panel);
+    const openGradingFromEdge = document.getElementById('openGradingFromEdge');
+    if(openGradingFromEdge) openGradingFromEdge.addEventListener('click', ()=>{
+      ribbonTab = 'production';
+      rightPanelTab = 'grading';
+      selectTool('grade');
+    });
     panel.querySelectorAll('[data-pick-shape]').forEach(el=>el.addEventListener('click', ()=>{
       const id = +el.getAttribute('data-pick-shape');
       if(state.tool==='transform'){
@@ -8751,8 +12651,17 @@
       const ds = state.distributeSel;
       const s = shapeById(ds.shapeId);
       if(!s || ds.indices.length!==2) return;
-      let [i0,i1] = ds.indices;
-      applyDistributePointsAlongLine(s, i0, i1, ds.pointCount);
+      const [i0,i1] = ds.indices;
+      const added = applyDistributePointsAlongLine(s, i0, i1, ds.pointCount);
+      if(!added){
+        alert('Could not add points between those corners. Pick two corners on the same edge, or two corners whose connecting line crosses the outline.');
+        render();
+        return;
+      }
+      dropMergeHalvesAfterBoundaryEdit(s);
+      if(s.fullPatternSource) refreshFullPatternSourcePoints(s);
+      clearFullPatternSeamCache(s);
+      syncMirroredShapes();
       ds.indices = [];
       render();
     });
@@ -8791,6 +12700,16 @@
     const rectLen=document.getElementById('rectLen'), rectWid=document.getElementById('rectWid');
     if(rectLen) rectLen.addEventListener('change', ()=>{ state.rectForm.length=parseFloat(rectLen.value)||1; });
     if(rectWid) rectWid.addEventListener('change', ()=>{ state.rectForm.width=parseFloat(rectWid.value)||1; });
+    const circleRad = document.getElementById('circleRad');
+    if(circleRad) circleRad.addEventListener('change', ()=>{ state.circleForm.radius=parseFloat(circleRad.value)||1; });
+    const ellipseRx = document.getElementById('ellipseRx');
+    const ellipseRy = document.getElementById('ellipseRy');
+    if(ellipseRx) ellipseRx.addEventListener('change', ()=>{ state.ellipseForm.rx=parseFloat(ellipseRx.value)||1; });
+    if(ellipseRy) ellipseRy.addEventListener('change', ()=>{ state.ellipseForm.ry=parseFloat(ellipseRy.value)||1; });
+    const polySides = document.getElementById('polySides');
+    const polyRad = document.getElementById('polyRad');
+    if(polySides) polySides.addEventListener('change', ()=>{ state.polygonForm.sides=Math.max(3, Math.min(64, parseInt(polySides.value,10)||3)); });
+    if(polyRad) polyRad.addEventListener('change', ()=>{ state.polygonForm.radius=parseFloat(polyRad.value)||1; });
 
     const segStraight=document.getElementById('segStraight'), segCurveBtn=document.getElementById('segCurve');
     if(segStraight) segStraight.addEventListener('click', ()=>{ if(!state.draw) state.draw=freshDrawBuffer(false); state.draw.curveMode=false; render(); });
@@ -9001,13 +12920,21 @@
 
       const pieceAPoints = arcA.concat(mid.slice().reverse());
       const pieceA = newShape(pieceAPoints, true);
+      pieceA.independentSelect = true;
       pieceA.segCurve = arcAData.curves.concat(cf.slice().reverse());
       pieceA.segControl = arcAData.controls.concat(cf.slice().reverse().map(()=>null));
 
       const pieceBPoints = arcB.concat(mid);
       const pieceB = newShape(pieceBPoints, true);
+      pieceB.independentSelect = true;
       pieceB.segCurve = arcBData.curves.concat(cf.slice());
       pieceB.segControl = arcBData.controls.concat(cf.map(()=>null));
+
+      const splitEps = cmToPxAbs(0.04);
+      dedupeClosedMergeRing(pieceA.points, pieceA.segCurve, pieceA.segControl, pieceA.edgeSeam, pieceA.pointGrades, pieceA.cornerStyles, splitEps);
+      dedupeClosedMergeRing(pieceB.points, pieceB.segCurve, pieceB.segControl, pieceB.edgeSeam, pieceB.pointGrades, pieceB.cornerStyles, splitEps);
+      padClosedShapeSegments(pieceA);
+      padClosedShapeSegments(pieceB);
 
       pieceA.label = shape.label+' A'; pieceB.label = shape.label+' B';
       pieceA.color = shape.color; pieceB.color = shape.color;
@@ -9051,24 +12978,52 @@
     if(resetOffsetRange) resetOffsetRange.addEventListener('click', ()=>{ state.offsetSel.rangeIndices=[]; render(); });
     const clearOffsetAmounts = document.getElementById('clearOffsetAmounts');
     if(clearOffsetAmounts) clearOffsetAmounts.addEventListener('click', ()=>{ state.offsetSel.edgeAmounts={}; render(); });
+    const offsetUniformVal = document.getElementById('offsetUniformVal');
+    if(offsetUniformVal) offsetUniformVal.addEventListener('change', ()=>{
+      const cm = parseFloat(offsetUniformVal.value);
+      if(!isNaN(cm)) state.offsetSel.uniformCm = cm;
+      render();
+    });
+    const applyOffsetAll = document.getElementById('applyOffsetAll');
+    if(applyOffsetAll) applyOffsetAll.addEventListener('click', ()=>{
+      const of = state.offsetSel;
+      const s = shapeById(of.shapeId);
+      const cm = parseFloat(document.getElementById('offsetUniformVal')?.value);
+      if(!s || isNaN(cm)) return;
+      const px = cmToPx(cm);
+      const sc = segCount(s);
+      of.edgeAmounts = {};
+      for(let i=0;i<sc;i++) of.edgeAmounts[i] = px;
+      render();
+    });
     const doOffset = document.getElementById('doOffset');
     if(doOffset) doOffset.addEventListener('click', ()=>{
       const of = state.offsetSel;
       const shape = shapeById(of.shapeId);
       if(!shape) return;
       const sc = segCount(shape);
-      const edgeAmounts = []; for(let i=0;i<sc;i++) edgeAmounts.push(of.edgeAmounts[i]||0);
-      const built = buildOffsetShapePreserveTopology(shape, edgeAmounts);
-      if(built.points.length < 2){
+      let edgeAmounts = []; for(let i=0;i<sc;i++) edgeAmounts.push(of.edgeAmounts[i]||0);
+      const anySet = edgeAmounts.some(amt=>Math.abs(amt) >= 0.5);
+      if(!anySet){
+        const cm = parseFloat(document.getElementById('offsetUniformVal')?.value);
+        if(isNaN(cm) || Math.abs(cm) < 0.001){
+          alert('Set an offset on at least one edge, or enter a non-zero amount under “Offset all edges”.');
+          return;
+        }
+        const px = cmToPx(cm);
+        edgeAmounts = edgeAmounts.map(()=>px);
+      }
+      padClosedShapeSegments(shape);
+      const built = buildOffsetShapeData(shape, edgeAmounts);
+      if(!built || !built.points || built.points.length < 2){
         alert('Offset did not produce a valid outline — set at least one edge amount and try again.');
         return;
       }
       const ns = newShape(built.points, shape.closed);
-      ns.segCurve = built.segCurve.slice(0, segCount(ns));
-      ns.segControl = built.segControl.slice(0, segCount(ns));
-      while(ns.segCurve.length < segCount(ns)) ns.segCurve.push(false);
-      while(ns.segControl.length < segCount(ns)) ns.segControl.push(null);
+      ns.segCurve = built.segCurve;
+      ns.segControl = built.segControl;
       ns.cornerStyles = built.cornerStyles;
+      padClosedShapeSegments(ns);
       if(shape.grainline){
         const c = centroid(shape.points);
         const c2 = centroid(built.points);
@@ -9136,6 +13091,16 @@
       state.dartSel.shapeId=null; state.dartSel.tipIdx=null; state.dartSel.newIdx=null; state.dartSel.edgeIdx=null;
       render();
     }));
+    ['dartDist','dartIntake','dartLength'].forEach(id=>{
+      const el = document.getElementById(id);
+      if(el) el.addEventListener('input', ()=>{
+        const dt = state.dartSel;
+        if(id==='dartDist') dt.distVal = parseFloat(el.value) || dt.distVal;
+        else if(id==='dartIntake') dt.intakeVal = parseFloat(el.value) || dt.intakeVal;
+        else if(id==='dartLength') dt.lengthVal = parseFloat(el.value) || dt.lengthVal;
+        render();
+      });
+    });
     const resetDart = document.getElementById('resetDart');
     if(resetDart) resetDart.addEventListener('click', ()=>{ state.dartSel={shapeId:state.dartSel.shapeId,tipIdx:null,newIdx:null,mode:'transfer',edgeIdx:null,distVal:2,intakeVal:2,lengthVal:8}; render(); });
     const resetDartCreate = document.getElementById('resetDartCreate');
@@ -9144,28 +13109,19 @@
     if(addDart) addDart.addEventListener('click', ()=>{
       const dt = state.dartSel;
       const s = shapeById(dt.shapeId);
-      if(!s || dt.edgeIdx===null) return;
+      if(!s || s.mirrorOf || dt.edgeIdx===null) return;
       const i = dt.edgeIdx;
       const edgeLenCm = pxToCm(edgeArcLengthPx(s,i));
       const distCm = Math.max(0, Math.min(edgeLenCm, parseFloat(document.getElementById('dartDist').value)||edgeLenCm/2));
       const intakeCm = Math.max(0.1, parseFloat(document.getElementById('dartIntake').value)||2);
       const lengthCm = Math.max(0.1, parseFloat(document.getElementById('dartLength').value)||8);
       dt.distVal=distCm; dt.intakeVal=intakeCm; dt.lengthVal=lengthCm;
-
-      const distPx = cmToPx(distCm), halfIntakePx = cmToPx(intakeCm)/2, lengthPx = cmToPx(lengthCm);
-      const edgePx = edgeArcLengthPx(s,i);
-      const tA = tFromArcLengthPx(s, i, Math.max(0, distPx-halfIntakePx));
-      const tB = tFromArcLengthPx(s, i, Math.min(edgePx, distPx+halfIntakePx));
-      const tCenter = tFromArcLengthPx(s, i, distPx);
-      if(tA<=0 || tB>=1 || tA>=tB){
+      const geom = dartGeometryOnEdge(s, i, distCm, intakeCm, lengthCm);
+      if(!geom){
         alert('The dart doesn\u2019t fit on this edge at that position/width \u2014 try a smaller intake or move it away from the edge\u2019s corners.');
         return;
       }
-      const legA = edgePointAndNormal(s,i,tA).point;
-      const legB = edgePointAndNormal(s,i,tB).point;
-      const centerData = edgePointAndNormal(s,i,tCenter);
-      // dart tip points INTO the piece — the opposite of the edge's outward normal
-      const tip = {x: centerData.point.x - centerData.nx*lengthPx, y: centerData.point.y - centerData.ny*lengthPx};
+      const {legA, legB, tip} = geom;
       const [origA, origB] = edgeEndpoints(s, i);
       const wasCurved = !!s.segCurve[i];
 
@@ -9175,9 +13131,6 @@
       for(let k=0;k<n;k++){
         newPoints.push(s.points[k]);
         if(k===i){
-          // splits edge k->k+1 into four: [k->legA], [legA->tip], [tip->legB], [legB->k+1] — the
-          // two dart legs are straight (like any dart); the two outer pieces keep this edge's
-          // original curve or straightness, freshly bowed to their new (shorter) endpoints if curved
           newSegCurve.push(wasCurved); newSegControl.push(wasCurved ? defaultControl(origA, legA) : null);
           newPoints.push(legA);
           newSegCurve.push(false); newSegControl.push(null);
@@ -9189,21 +13142,32 @@
           newSegCurve.push(!!s.segCurve[k]); newSegControl.push(cloneControl(s.segControl[k]));
         }
       }
-      const ns = newShape(newPoints, s.closed);
-      ns.segCurve = newSegCurve;
-      ns.segControl = newSegControl;
-      ns.label = s.label; ns.color = s.color; ns.pieceInfo = {...s.pieceInfo};
-      state.shapes = state.shapes.filter(sh=>sh.id!==s.id);
-      state.shapes.push(ns);
+      if(newPoints.some(p=>!p || !isFinite(p.x) || !isFinite(p.y))){
+        alert('Dart geometry was invalid — try different position, intake, or length.');
+        return;
+      }
+      if(segCount({closed:s.closed, points:newPoints}) !== newSegCurve.length){
+        alert('Dart could not be built — edge segment count mismatch.');
+        return;
+      }
+      const patch = {points: newPoints, segCurve: newSegCurve, segControl: newSegControl};
+      applyDartInsertArraysFromSource(s, patch, i);
+      dropMergeHalvesAfterBoundaryEdit(s);
+      mergeDartPatchOntoShape(s, patch);
       state.dartSel = {shapeId:null, tipIdx:null, newIdx:null, mode:'create', edgeIdx:null, distVal:2, intakeVal:intakeCm, lengthVal:lengthCm};
-      state.selectedShapeId = ns.id;
+      state.selectedShapeId = s.id;
       render();
     });
     const doDart = document.getElementById('doDart');
     if(doDart) doDart.addEventListener('click', ()=>{
       const dt = state.dartSel;
       const shape = shapeById(dt.shapeId);
-      if(!shape || dt.tipIdx===null || dt.newIdx===null) return;
+      if(!shape || shape.mirrorOf || dt.tipIdx===null || dt.newIdx===null) return;
+      if(!shape.closed || shape.points.length < 4){
+        alert('Transfer dart needs a closed piece that already has a dart (apex plus two leg corners).');
+        return;
+      }
+      dropMergeHalvesAfterBoundaryEdit(shape);
       const n = shape.points.length;
       const tipIdx = dt.tipIdx;
       const legAIdx = (tipIdx-1+n)%n, legBIdx = (tipIdx+1)%n;
@@ -9231,8 +13195,12 @@
 
       // walk the boundary the long way around (through every point except the dart tip), split
       // into two flaps at the new dart location: B-side stays put, A-side gets rotated
-      const arrayA=[]; for(let k=dt.newIdx;;k=(k+1)%n){ arrayA.push(k); if(k===legAIdx) break; }
-      const arrayB=[]; for(let k=legBIdx;;k=(k+1)%n){ arrayB.push(k); if(k===dt.newIdx) break; }
+      const arrayA = dartRingWalkIndices(dt.newIdx, legAIdx, n);
+      const arrayB = dartRingWalkIndices(legBIdx, dt.newIdx, n);
+      if(!arrayA || !arrayB){
+        alert('Could not walk the outline between the dart and the new location — check that the tip is a real dart apex (two straight leg edges).');
+        return;
+      }
       const cloneControl = c => c==null ? null : (Array.isArray(c) ? [{...c[0]},{...c[1]}] : {...c});
 
       const newPoints=[], newSegCurve=[], newSegControl=[];
@@ -9255,14 +13223,20 @@
         newSegControl.push(c==null?null:(Array.isArray(c)?[rotate(c[0]),rotate(c[1])]:rotate(c)));
       });
 
-      const ns = newShape(newPoints, shape.closed);
-      ns.segCurve = newSegCurve;
-      ns.segControl = newSegControl;
-      ns.label = shape.label; ns.color = shape.color; ns.pieceInfo = {...shape.pieceInfo};
-      state.shapes = state.shapes.filter(s=>s.id!==shape.id);
-      state.shapes.push(ns);
-      state.dartSel = {shapeId:null, tipIdx:null, newIdx:null};
-      state.selectedShapeId = ns.id;
+      if(newPoints.some(p=>!p || !isFinite(p.x) || !isFinite(p.y))){
+        alert('Transfer dart produced invalid geometry — check tip and new location picks.');
+        return;
+      }
+      if(segCount({closed:shape.closed, points:newPoints}) !== newSegCurve.length){
+        alert('Transfer dart could not be built — boundary segment mismatch.');
+        return;
+      }
+      const patch = {points: newPoints, segCurve: newSegCurve, segControl: newSegControl};
+      applyDartTransferArraysFromSource(shape, patch, arrayA, arrayB, tipIdx);
+      dropMergeHalvesAfterBoundaryEdit(shape);
+      mergeDartPatchOntoShape(shape, patch);
+      state.dartSel = {shapeId:null, tipIdx:null, newIdx:null, mode:'transfer', edgeIdx:null, distVal:2, intakeVal:2, lengthVal:8};
+      state.selectedShapeId = shape.id;
       render();
     });
 
@@ -9329,20 +13303,43 @@
 
     const applySeam=document.getElementById('applySeam');
     if(applySeam) applySeam.addEventListener('click', ()=>{
-      const s = shapeById(state.selectedEdge.shapeId); const i = state.selectedEdge.index;
+      if(!state.selectedEdge) return;
+      const s = shapeById(state.selectedEdge.shapeId);
+      if(!s) return;
+      const i = state.selectedEdge.index;
+      if(s.foldEdge === i) return;
+      stripInertFullPatternSeamMetadata(s);
+      padClosedShapeSegments(s);
+      if(i < 0 || i >= s.edgeSeam.length) return;
       s.edgeSeam[i] = cmToPx(parseFloat(document.getElementById('seamVal').value)||0);
+      clearFullPatternSeamCache(s);
       render();
     });
     const removeSeam=document.getElementById('removeSeam');
     if(removeSeam) removeSeam.addEventListener('click', ()=>{
-      const s = shapeById(state.selectedEdge.shapeId); const i = state.selectedEdge.index;
-      s.edgeSeam[i] = null; render();
+      if(!state.selectedEdge) return;
+      const s = shapeById(state.selectedEdge.shapeId);
+      if(!s) return;
+      const i = state.selectedEdge.index;
+      padClosedShapeSegments(s);
+      if(i >= 0 && i < s.edgeSeam.length) s.edgeSeam[i] = null;
+      clearFullPatternSeamCache(s);
+      render();
     });
     const applySeamAll=document.getElementById('applySeamAll');
     if(applySeamAll) applySeamAll.addEventListener('click', ()=>{
+      if(!state.selectedEdge) return;
       const s = shapeById(state.selectedEdge.shapeId);
+      if(!s) return;
+      padClosedShapeSegments(s);
       const val = cmToPx(parseFloat(document.getElementById('seamVal').value)||0);
-      s.edgeSeam = s.edgeSeam.map(()=>val); render();
+      const sc = segCount(s);
+      for(let i=0;i<sc;i++){
+        if(s.foldEdge === i) continue;
+        s.edgeSeam[i] = val;
+      }
+      clearFullPatternSeamCache(s);
+      render();
     });
     const applySeamRange = document.getElementById('applySeamRange');
     if(applySeamRange) applySeamRange.addEventListener('click', ()=>{
@@ -9356,6 +13353,24 @@
     });
     const resetSeamRange = document.getElementById('resetSeamRange');
     if(resetSeamRange) resetSeamRange.addEventListener('click', ()=>{ state.seamRange={shapeId:null,indices:[]}; render(); });
+    const seamMiterLimitIn = document.getElementById('seamMiterLimit');
+    if(seamMiterLimitIn) seamMiterLimitIn.addEventListener('change', ()=>{
+      const v = parseFloat(seamMiterLimitIn.value);
+      state.seamMiterLimit = Number.isFinite(v) ? Math.max(2, Math.min(40, v)) : 15;
+      render();
+    });
+    const seamAcuteMiterDegIn = document.getElementById('seamAcuteMiterDeg');
+    if(seamAcuteMiterDegIn) seamAcuteMiterDegIn.addEventListener('change', ()=>{
+      const v = parseFloat(seamAcuteMiterDegIn.value);
+      state.seamAcuteMiterDeg = Number.isFinite(v) ? Math.max(12, Math.min(60, v)) : 28;
+      render();
+    });
+    const seamAcuteMaxSpikeIn = document.getElementById('seamAcuteMaxSpike');
+    if(seamAcuteMaxSpikeIn) seamAcuteMaxSpikeIn.addEventListener('change', ()=>{
+      const v = parseFloat(seamAcuteMaxSpikeIn.value);
+      state.seamAcuteMaxSpike = Number.isFinite(v) ? Math.max(1.25, Math.min(3, v)) : 1.75;
+      render();
+    });
     function setCornerStyle(val){
       const s = shapeById(state.selectedCorner.shapeId);
       if(!s.cornerStyles) s.cornerStyles = s.points.map(()=>'miter');
@@ -9494,13 +13509,14 @@
         if(!shape) return;
         ensureGradePointExcluded(shape);
         const multi = gradeCornerEditIndices(shape);
-        const pIdx = +el.getAttribute('data-grade-exclude-corner');
+        const attrIdx = el.getAttribute('data-grade-exclude-corner');
+        const pIdx = attrIdx != null ? +attrIdx : state.selectedPointIndex;
+        if(pIdx == null || Number.isNaN(pIdx)) return;
         const targets = multi.length > 1 && multi.includes(pIdx) ? multi : [pIdx];
+        ensurePointGradeSamples(shape);
         targets.forEach(i=>{
-          shape.pointGradeExcluded[i] = el.checked;
-          if(el.checked && shape.pointGrades[i]){
-            shape.pointGrades[i] = shape.pointGrades[i].map((_,gsi)=>({dx:0,dy:0}));
-          }
+          shape.pointGradeExcluded[i] = !!el.checked;
+          if(el.checked) shape.pointGradeSamples[i] = {x:shape.points[i].x, y:shape.points[i].y};
         });
         render();
       });
@@ -9604,8 +13620,18 @@
       const si = +el.getAttribute('data-base-pick');
       if(si !== state.baseSizeIndex){
         state.shapes.forEach(s=>{
-          const shifts = s.points.map((p,pi)=>cumulativeGrade(s.pointGrades[pi], si, state.baseSizeIndex)); // new base's offset from the old base, already in internal px
-          s.points.forEach((p,pi)=>{ p.x += shifts[pi].dx; p.y += shifts[pi].dy; });
+          ensureGradePointExcluded(s);
+          const shifts = s.points.map((p,pi)=> isCornerGradeExcluded(s, pi)
+            ? {dx:0, dy:0}
+            : cumulativeGrade(s.pointGrades[pi], si, state.baseSizeIndex)); // new base's offset from the old base, already in internal px
+          ensurePointGradeSamples(s);
+          s.points.forEach((p,pi)=>{
+            p.x += shifts[pi].dx; p.y += shifts[pi].dy;
+            if(!isCornerGradeExcluded(s, pi)){
+              s.pointGradeSamples[pi].x += shifts[pi].dx;
+              s.pointGradeSamples[pi].y += shifts[pi].dy;
+            }
+          });
           // curve handles and grainline are anchored to specific points — approximate their shift using
           // the average of the two points that define them, so they move along with the size swap instead
           // of staying put and warping the curve / misaligning the grainline
@@ -9671,7 +13697,7 @@
       const bbox = getBBox(base.points);
       let offsetX = pxToCm(bbox.x+bbox.w) + 8;
       state.gradeSizes.forEach((sz,si)=>{
-        const gradedPts = gradedPoints(base, si);
+        const gradedPts = gradedOutlinePoints(base, si);
         const s = newShape(gradedPts.map(p=>({...p})), base.closed);
         s.color = base.color;
         s.segCurve=[...base.segCurve]; s.segControl=base.segControl.map(()=>null); s.edgeSeam=[...base.edgeSeam];
@@ -9773,8 +13799,10 @@
 
     const doMirrorLinked=document.getElementById('doMirrorLinked');
     if(doMirrorLinked) doMirrorLinked.addEventListener('click', ()=>{
-      const s = shapeById(state.mirrorTargetId);
+      const s = mirrorToolSourceShape();
       if(!s){ alert('Select a piece to mirror first.'); return; }
+      if(hasLiveMirror(s.id)){ alert('This piece already has a live mirror. Use Open full pattern to merge, or delete the mirror piece first.'); return; }
+      state.mirrorTargetId = s.id;
       const ends = currentMirrorToolAxisEndpoints(s);
       if(!ends){ alert('Draw a mirror line or pick two corner points on the axis.'); return; }
       const A = ends[0], B = ends[1];
@@ -9786,6 +13814,11 @@
         }
       }
       const mirrored = newShape(s.points.map(p=>reflectPoint(p,A,B)), s.closed);
+      mirrored.segCurve = [...s.segCurve];
+      mirrored.edgeSeam = [...s.edgeSeam];
+      mirrored.segControl = s.segControl.map(c=> c ? (Array.isArray(c) ? [reflectPoint(c[0],A,B), reflectPoint(c[1],A,B)] : reflectPoint(c,A,B)) : null);
+      mirrored.cornerStyles = [...s.cornerStyles];
+      mirrored.pointGrades = s.pointGrades.map(pg=>pg.map(g=>({...g})));
       mirrored.mirrorOf = state.mirrorAxisLine
         ? {sourceId: s.id, axisLine: {A:{...A}, B:{...B}}}
         : {sourceId: s.id, axisA: state.mirrorAxis[0], axisB: state.mirrorAxis[1]};
@@ -9818,136 +13851,8 @@
       state.selectedShapeId=mirrored.id;
       render();
     });
-  // Builds the single merged "full pattern" shape from a source half and its mirror image (real,
-  // linked-mirror shape from the Mirror tool, or a synthetic one-off reflection like the Fold Line
-  // tool uses). Carries seam allowance, curves, corner styles, grading, and notches across from
-  // both halves. Returns the new shape — does not touch state.shapes itself.
-  function buildMergedOpenPattern(source, mirror, axisA, axisB){
-    const n = source.points.length;
-    const iSrc = adjacentEdgeIndex(source, axisA, axisB);
-    if(iSrc===null) return null;
-
-    const aIdx = []; for(let p=0;p<n;p++) aIdx.push((iSrc+1+p)%n);
-    const rotatedA = aIdx.map(i=>source.points[i]);
-    const bIdx = [];
-    let k = iSrc;
-    for(let step=0; step<n-2; step++){ k=(k-1+n)%n; bIdx.push(k); }
-    const contMirror = bIdx.map(i=>mirror.points[i]);
-    const mergedPoints = rotatedA.concat(contMirror);
-    const tags = aIdx.map(idx=>({side:'A', idx})).concat(bIdx.map(idx=>({side:'B', idx})));
-    const total = tags.length;
-
-    const baseA = source.points[axisA], baseB = source.points[axisB];
-    function cloneControl(c, reverse){
-      if(!c) return null;
-      if(Array.isArray(c)) return reverse ? [{...c[1]},{...c[0]}] : [{...c[0]},{...c[1]}];
-      return {...c};
-    }
-    function reflectedGradeSteps(oi){
-      const abs = state.gradeSizes.map((sz,si)=>{
-        if(si===state.baseSizeIndex) return {x:0,y:0};
-        const gp = gradedPoints(source, si);
-        const refl = reflectPoint(gp[oi], gp[axisA], gp[axisB]);
-        const basePos = reflectPoint(source.points[oi], baseA, baseB);
-        return {x: refl.x-basePos.x, y: refl.y-basePos.y};
-      });
-      const steps = state.gradeSizes.map(()=>({dx:0,dy:0}));
-      for(let si=state.baseSizeIndex+1; si<state.gradeSizes.length; si++) steps[si] = {dx: abs[si].x-abs[si-1].x, dy: abs[si].y-abs[si-1].y};
-      for(let si=state.baseSizeIndex-1; si>=0; si--) steps[si] = {dx: abs[si+1].x-abs[si].x, dy: abs[si+1].y-abs[si].y};
-      return steps;
-    }
-
-    const segCurve=[], segControl=[], edgeSeam=[], cornerStyles=[], pointGrades=[], edgeMeta=[];
-    for(let p=0;p<total;p++){
-      const cur = tags[p], nxt = tags[(p+1)%total];
-      cornerStyles.push(source.cornerStyles[cur.idx]);
-      pointGrades.push(cur.side==='A' ? source.pointGrades[cur.idx].map(g=>({...g})) : reflectedGradeSteps(cur.idx));
-      if(nxt.idx===(cur.idx+1)%n){
-        segCurve.push(source.segCurve[cur.idx]);
-        segControl.push(cloneControl(source.segControl[cur.idx], false));
-        edgeSeam.push(source.edgeSeam[cur.idx]);
-        edgeMeta.push({arr:'source', idx:cur.idx});
-      } else {
-        const ei = nxt.idx;
-        segCurve.push(mirror.segCurve[ei]);
-        segControl.push(cloneControl(mirror.segControl[ei], true));
-        edgeSeam.push(mirror.edgeSeam[ei]);
-        edgeMeta.push({arr:'mirror', idx:ei});
-      }
-    }
-
-    const merged = newShape(mergedPoints, true);
-    merged.segCurve = segCurve;
-    merged.segControl = segControl;
-    merged.edgeSeam = edgeSeam;
-    merged.cornerStyles = cornerStyles;
-    merged.pointGrades = pointGrades;
-    merged.pieceInfo = {...source.pieceInfo};
-    merged.label = 'Full pattern '+merged.id;
-    merged.color = source.color;
-
-    merged.notches = [];
-    source.notches.forEach(nt=>{
-      edgeMeta.forEach((em,pos)=>{
-        const dg = (nt.distGrade||emptyNotchDistGrade()).map(g=>({...g}));
-        if(em.arr==='source' && em.idx===nt.edgeIndex) merged.notches.push({edgeIndex:pos, t:nt.t, depth:nt.depth, width:nt.width, type:nt.type, distGrade:dg});
-        else if(em.arr==='mirror' && em.idx===nt.edgeIndex) merged.notches.push({edgeIndex:pos, t:1-nt.t, depth:nt.depth, width:nt.width, type:nt.type, distGrade:dg});
-      });
-    });
-
-    const cloneLine = (l,reflect)=>({
-      points: l.points.map(p=> reflect ? reflectPoint(p,baseA,baseB) : {...p}),
-      segCurve: [...l.segCurve],
-      segControl: l.segControl.map(c=> c ? (reflect ? reflectPoint(c,baseA,baseB) : {...c}) : null)
-    });
-    merged.internalLines = (source.internalLines||[]).map(l=>cloneLine(l,false))
-      .concat((source.internalLines||[]).map(l=>cloneLine(l,true)));
-
-    if(source.grainline) merged.grainline = {a:{...source.grainline.a}, b:{...source.grainline.b}};
-    else if(mirror.grainline) merged.grainline = {a:{...mirror.grainline.a}, b:{...mirror.grainline.b}};
-    else merged.grainline = defaultGrainline(mergedPoints);
-
-    if(source.mirrorAxisFinished && source.mirrorDraftAxis){
-      merged.mirrorAxisFinished = true;
-      merged.mirrorDraftAxis = {A:{...source.mirrorDraftAxis.A}, B:{...source.mirrorDraftAxis.B}};
-      if(source.mirrorAxisCorner) merged.mirrorAxisCorner = source.mirrorAxisCorner.slice();
-    }
-
-    return merged;
-  }
-
-  // A synthetic one-off mirror image of a shape across the line through points[axisA]/[axisB] —
-  // same reflection syncMirroredShapes does for a real linked mirror piece, but built on the fly
-  // and never added to state.shapes, so buildMergedOpenPattern can treat a Fold Line edge exactly
-  // like a real Mirror-tool axis without the user ever having to create a second piece.
-  function buildSyntheticMirror(shape, axisA, axisB){
-    const A = shape.points[axisA], B = shape.points[axisB];
-    return {
-      points: shape.points.map(p=>reflectPoint(p,A,B)),
-      segCurve: [...shape.segCurve],
-      segControl: shape.segControl.map(c=> c ? (Array.isArray(c) ? [reflectPoint(c[0],A,B),reflectPoint(c[1],A,B)] : reflectPoint(c,A,B)) : null),
-      edgeSeam: [...shape.edgeSeam]
-    };
-  }
     const openFullPattern=document.getElementById('openFullPattern');
-    if(openFullPattern) openFullPattern.addEventListener('click', ()=>{
-      const source = shapeById(state.mirrorTargetId);
-      const mirror = state.shapes.find(sh=>sh.mirrorOf && sh.mirrorOf.sourceId===source.id);
-      if(!source || !mirror) return;
-      const axisPair = resolveOpenPatternAxisVertices(source, mirror);
-      if(!axisPair){
-        alert('Could not match the mirror axis to a fold edge. Draw the line along the centre/fold edge, or pick two adjacent corner points.');
-        return;
-      }
-      const [axisA, axisB] = axisPair;
-      const merged = buildMergedOpenPattern(source, mirror, axisA, axisB);
-      if(!merged){ alert('Could not determine the shared fold edge.'); return; }
-      state.shapes = state.shapes.filter(sh=>sh.id!==source.id && sh.id!==mirror.id);
-      state.shapes.push(merged);
-      state.mirrorTargetId=null; state.mirrorAxis=[]; state.mirrorAxisLine=null;
-      state.selectedShapeId = merged.id;
-      render();
-    });
+    if(openFullPattern) openFullPattern.addEventListener('click', ()=>{ runOpenFullPattern(); });
     const finishMirrorAxis=document.getElementById('finishMirrorAxis');
     if(finishMirrorAxis) finishMirrorAxis.addEventListener('click', (e)=>{ e.preventDefault(); runFinishMirrorAxis(); });
     const editMirrorAxis=document.getElementById('editMirrorAxis');
@@ -9961,7 +13866,7 @@
     });
 
     // ---------- marker panel ----------
-    panel.querySelectorAll('[data-add-to-marker]').forEach(el=>el.addEventListener('click', ()=>{
+    panel.querySelectorAll('.marker-add-list [data-add-to-marker]').forEach(el=>el.addEventListener('click', ()=>{
       addPieceToMarker(+el.getAttribute('data-add-to-marker'), 1); render();
     }));
     panel.querySelectorAll('[data-pick-placement]').forEach(el=>el.addEventListener('click', ()=>{
@@ -9970,6 +13875,11 @@
     panel.querySelectorAll('[data-del-placement]').forEach(el=>el.addEventListener('click', (e)=>{
       e.stopPropagation(); deleteMarkerPlacement(+el.getAttribute('data-del-placement')); render();
     }));
+    const showMarkerPopupBtn = document.getElementById('showMarkerPopupBtn');
+    if(showMarkerPopupBtn) showMarkerPopupBtn.addEventListener('click', ()=>{
+      state.markerPopupHidden = false;
+      render();
+    });
     const markerWidth = document.getElementById('markerWidth');
     if(markerWidth) markerWidth.addEventListener('change', ()=>{
       const v = parseFloat(markerWidth.value);
@@ -10138,17 +14048,68 @@
   }
 
   // ---------- marker (fabric layout) ----------
-  // The marker is a separate rectangle of fabric, placed below the working canvas the first time
-  // it's used, so it never overlaps pieces being drafted. Placements reference a piece by id and
-  // store where its centroid sits on the marker (in real cm) plus rotation/mirror — the piece's
-  // own geometry (including seam allowance and notches) is transformed on the fly at render/export
-  // time, never copied, so edits to a piece automatically show up wherever it's placed.
+  // Marker geometry lives in its own cm-based space (originPx padding). The dashed fabric rectangle
+  // is drawn in a draggable popup over the draft canvas — not below the pattern pieces.
   function ensureMarkerOrigin(){
     if(state.marker.originSet) return;
-    let maxY = 0, anyPts = false;
-    state.shapes.forEach(s=>s.points.forEach(p=>{ maxY = Math.max(maxY, p.y); anyPts = true; }));
-    state.marker.originPx = {x:0, y: anyPts ? maxY + cmToPxAbs(15) : 0};
+    const pad = cmToPxAbs(0.6);
+    state.marker.originPx = {x:pad, y:pad};
     state.marker.originSet = true;
+  }
+  function markerLayoutFramePx(){
+    ensureMarkerOrigin();
+    const pad = state.marker.originPx.x;
+    const wPx = cmToPxAbs(state.marker.widthCm);
+    const hPx = cmToPxAbs(state.marker.lengthCm);
+    return {ox:state.marker.originPx.x, oy:state.marker.originPx.y, wPx, hPx, pad, vbW:wPx+pad*2, vbH:hPx+pad*2};
+  }
+  function buildMarkerLayoutSvgContent(ui){
+    const frame = markerLayoutFramePx();
+    const {ox, oy, wPx, hPx, vbW, vbH} = frame;
+    const g = svgEl('g', {});
+    g.appendChild(svgEl('rect',{x:0,y:0,width:vbW,height:vbH, fill:'#f8fafc', stroke:'none'}));
+    g.appendChild(svgEl('rect',{x:ox,y:oy,width:wPx,height:hPx, fill:ui.accent, 'fill-opacity':0.06, stroke:ui.accent,'stroke-width':1.4,'stroke-dasharray':'8,5'}));
+    state.marker.placements.forEach(p=>{
+      const geo = markerPlacementGeometry(p);
+      if(!geo || !geo.cut.length) return;
+      const isSel = p.id===state.marker.selectedId;
+      let d = 'M '+geo.cut[0].x+' '+geo.cut[0].y+' ';
+      for(let k=1;k<geo.cut.length;k++) d += 'L '+geo.cut[k].x+' '+geo.cut[k].y+' ';
+      if(geo.shape.closed) d += 'Z';
+      g.appendChild(svgEl('path',{d, fill:geo.shape.color+'44', stroke:isSel?ui.strokeSel:geo.shape.color, 'stroke-width':isSel?2:1.2, 'data-placement':p.id, style:'cursor:move'}));
+      if(geo.grain){
+        g.appendChild(svgEl('line',{x1:geo.grain.a.x,y1:geo.grain.a.y,x2:geo.grain.b.x,y2:geo.grain.b.y,stroke:ui.strokeSel,'stroke-width':1.4,'pointer-events':'none',opacity:.85}));
+      }
+      const c = centroid(geo.cut);
+      const lbl = svgEl('text',{x:c.x,y:c.y,fill:ui.strokeSel,'font-size':10,'font-weight':600,'text-anchor':'middle','pointer-events':'none'});
+      lbl.textContent = geo.shape.label;
+      g.appendChild(lbl);
+    });
+    if(state.marker.lengthMode==='fixed'){
+      const usedY = state.marker.placements.reduce((m,p)=>{
+        const geo = markerPlacementGeometry(p);
+        if(!geo) return m;
+        return Math.max(m, ...geo.cut.map(pt=>pxToCmAbs(pt.y-oy)));
+      }, 0);
+      if(usedY > state.marker.lengthCm){
+        const warn = svgEl('text',{x:ox+wPx/2,y:Math.min(vbH-6, oy+hPx+16),fill:'#e8617c','font-size':10,'text-anchor':'middle','font-weight':600});
+        warn.textContent = '\u26a0 Overflow \u2014 shorten layout or Auto-fit length';
+        g.appendChild(warn);
+      }
+    }
+    return {g, frame};
+  }
+  function markerFloatStageEl(){ return document.getElementById('markerFloatStage'); }
+  function markerSvgPointFromClient(clientX, clientY){
+    const stage = markerFloatStageEl();
+    if(!stage) return null;
+    const pt = stage.createSVGPoint();
+    pt.x = clientX;
+    pt.y = clientY;
+    const m = stage.getScreenCTM();
+    if(!m) return null;
+    const p = pt.matrixTransform(m.inverse());
+    return {x:p.x, y:p.y};
   }
   function markerPlacementById(id){ return state.marker.placements.find(p=>p.id===id); }
   function shapeFootprint(shape){
@@ -10250,9 +14211,26 @@
   // Draws every placement's cut path (seam allowance + notches already baked in), net line, grain
   // axis and label onto a jsPDF doc sized exactly to the marker, in true cm — same physical-accuracy
   // approach as the regular pattern PDF export.
+  function ensureMarkerHasPlacementsForExport(){
+    if(state.marker.placements.length) return true;
+    const sid = state.selectedShapeId;
+    const sh = sid ? shapeById(sid) : null;
+    if(sh && sh.closed && !sh.mirrorOf){
+      addPieceToMarker(sh.id, 1);
+      return true;
+    }
+    const first = state.shapes.find(s=>s.closed && !s.mirrorOf);
+    if(first){
+      addPieceToMarker(first.id, 1);
+      return true;
+    }
+    alert('Add at least one piece to the marker first — click + in the list or click a piece on the canvas.');
+    return false;
+  }
   function exportMarkerPdf(){
     if(!window.jspdf){ alert('PDF library did not load — check your internet connection and try again.'); return; }
-    if(!state.marker.placements.length){ alert('No pieces placed on the marker yet.'); return; }
+    if(!ensureMarkerHasPlacementsForExport()) return;
+    render();
     const { jsPDF } = window.jspdf;
     const wCm = state.marker.widthCm, hCm = state.marker.lengthCm;
     const doc = new jsPDF({unit:'cm', format:[wCm,hCm]});
@@ -10290,7 +14268,8 @@
     doc.save('marker-layout.pdf');
   }
   function exportMarkerHpgl(){
-    if(!state.marker.placements.length){ alert('No pieces placed on the marker yet.'); return; }
+    if(!ensureMarkerHasPlacementsForExport()) return;
+    render();
     const HU_PER_MM = 40; // standard HPGL plotter unit: 1/40 mm
     const ox = state.marker.originPx.x, oy = state.marker.originPx.y;
     // HPGL Y increases upward, so flip relative to the marker's own origin (same convention the
@@ -10368,7 +14347,8 @@
     else if(shape){
       const pts = shape.points.length;
       selText = 'Selected: '+shape.label+(shape.closed?' ('+pts+' points)':'');
-      if(state.selectedPointIndex!==null) selText += ' · vertex '+(state.selectedPointIndex+1);
+      if(state.selectMultiVertices.length>1) selText += ' · vertices '+state.selectMultiVertices.map(i=>i+1).join(', ')+' ('+state.selectMultiVertices.length+')';
+      else if(state.selectedPointIndex!==null) selText += ' · vertex '+(state.selectedPointIndex+1);
     }
     document.getElementById('statSel').textContent = selText;
     const snapEl = document.getElementById('statSnap');
@@ -10495,9 +14475,141 @@
     el.style.left = left + 'px';
     el.style.top = top + 'px';
   }
+  let markerPopupDrag = null;
+  let markerPopupHooksBound = false;
+  function ensureMarkerFloatPopup(){
+    const vp = document.getElementById('canvas-viewport');
+    if(!vp) return null;
+    let el = document.getElementById('markerFloatPopup');
+    if(!el){
+      el = document.createElement('div');
+      el.id = 'markerFloatPopup';
+      el.className = 'marker-float-popup measure-float-popup';
+      el.hidden = true;
+      el.innerHTML =
+        '<div class="measure-float-head">'+
+        '<div class="measure-float-head-text"><span class="measure-float-title">Fabric marker</span>'+
+        '<span class="measure-float-sub">Drag pieces inside the dashed area</span></div>'+
+        '<button type="button" class="measure-float-close" title="Hide marker layout" aria-label="Hide marker layout">&times;</button></div>'+
+        '<div class="marker-float-body"><svg id="markerFloatStage" class="marker-float-stage" xmlns="http://www.w3.org/2000/svg"></svg></div>';
+      vp.appendChild(el);
+    }
+    if(!markerPopupHooksBound){
+      markerPopupHooksBound = true;
+      const head = el.querySelector('.measure-float-head');
+      const stage = markerFloatStageEl();
+      head.addEventListener('mousedown', (e)=>{
+        if(e.button!==0 || e.target.closest('.measure-float-close')) return;
+        e.preventDefault();
+        const box = el.getBoundingClientRect();
+        const vpR = vp.getBoundingClientRect();
+        markerPopupDrag = {
+          startX: e.clientX, startY: e.clientY,
+          origLeft: box.left - vpR.left, origTop: box.top - vpR.top,
+        };
+      });
+      document.addEventListener('mousemove', (e)=>{
+        if(!markerPopupDrag) return;
+        const vpEl = document.getElementById('canvas-viewport');
+        if(!vpEl) return;
+        const dx = e.clientX - markerPopupDrag.startX;
+        const dy = e.clientY - markerPopupDrag.startY;
+        state.markerPopupPos = {
+          x: Math.max(0, markerPopupDrag.origLeft + dx),
+          y: Math.max(0, markerPopupDrag.origTop + dy),
+        };
+        const pop = document.getElementById('markerFloatPopup');
+        if(pop){
+          pop.style.left = state.markerPopupPos.x + 'px';
+          pop.style.top = state.markerPopupPos.y + 'px';
+        }
+      });
+      document.addEventListener('mouseup', ()=>{ markerPopupDrag = null; });
+      document.addEventListener('mousemove', (e)=>{
+        if(!state.drag || state.drag.type!=='placement' || !state.drag.useMarkerSvg) return;
+        const pos = markerSvgPointFromClient(e.clientX, e.clientY);
+        if(!pos) return;
+        const p = markerPlacementById(state.drag.placementId);
+        if(p){
+          const dxm = pos.x - state.drag.startMouse.x;
+          const dym = pos.y - state.drag.startMouse.y;
+          p.x = state.drag.startX + pxToCmAbs(dxm);
+          p.y = state.drag.startY + pxToCmAbs(dym);
+          if(state.marker.lengthMode==='auto') fitMarkerLength();
+        }
+        scheduleRender();
+      });
+      el.querySelector('.measure-float-close').addEventListener('click', (e)=>{
+        e.stopPropagation();
+        state.markerPopupHidden = true;
+        render();
+      });
+      if(stage){
+        stage.addEventListener('mousedown', (e)=>{
+          if(state.tool!=='marker' || e.button!==0) return;
+          const placementAttr = e.target.getAttribute && e.target.getAttribute('data-placement');
+          if(placementAttr===null) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const p = markerPlacementById(+placementAttr);
+          if(!p) return;
+          const pos = markerSvgPointFromClient(e.clientX, e.clientY);
+          if(!pos) return;
+          state.marker.selectedId = p.id;
+          state.drag = {type:'placement', placementId:p.id, startMouse:pos, startX:p.x, startY:p.y, useMarkerSvg:true};
+          render();
+        });
+      }
+    }
+    return el;
+  }
+  function syncMarkerFloatPopup(){
+    const el = ensureMarkerFloatPopup();
+    if(!el) return;
+    const show = state.tool==='marker' && !state.markerPopupHidden;
+    el.hidden = !show;
+    if(!show) return;
+    const ui = uiColors();
+    const stage = markerFloatStageEl();
+    if(!stage) return;
+    const {g, frame} = buildMarkerLayoutSvgContent(ui);
+    stage.setAttribute('viewBox', '0 0 '+frame.vbW+' '+frame.vbH);
+    stage.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    stage.innerHTML = '';
+    stage.appendChild(g);
+    const sizeLine = cmToDisplayUnit(state.marker.widthCm).toFixed(1)+' \u00d7 '+cmToDisplayUnit(state.marker.lengthCm).toFixed(1)+' '+state.unit;
+    const sub = el.querySelector('.measure-float-sub');
+    if(sub) sub.textContent = sizeLine+' \u2014 drag pieces inside the dashed fabric';
+    const vp = document.getElementById('canvas-viewport');
+    if(!vp) return;
+    const vpR = vp.getBoundingClientRect();
+    if(state.markerPopupPos){
+      el.style.left = state.markerPopupPos.x + 'px';
+      el.style.top = state.markerPopupPos.y + 'px';
+      return;
+    }
+    const w = Math.min(frame.vbW + 28, vpR.width - 24);
+    let left = Math.max(12, vpR.width - w - 16);
+    let top = Math.max(12, vpR.height * 0.38);
+    left = Math.max(8, Math.min(vpR.width - w - 8, left));
+    top = Math.max(8, Math.min(vpR.height - 120, top));
+    state.markerPopupPos = {x:left, y:top};
+    el.style.left = left + 'px';
+    el.style.top = top + 'px';
+    el.style.width = w + 'px';
+  }
   function findNearestVertex(pos){
     let best=null,bestD=SNAP;
     state.shapes.forEach(s=>s.points.forEach((p,idx)=>{ const d=dist(p,pos); if(d<bestD){ bestD=d; best={shapeId:s.id,index:idx,point:p}; } }));
+    return best;
+  }
+  function findNearestVertexOnShape(shape, pos, maxPx){
+    if(!shape || !shape.points) return null;
+    let best=null, bestD=maxPx!=null?maxPx:SNAP;
+    shape.points.forEach((p,idx)=>{
+      const d = dist(p,pos);
+      if(d<=bestD){ bestD=d; best={shapeId:shape.id, index:idx, point:{...p}}; }
+    });
     return best;
   }
   function measurePointFromVertex(shape, idx){
@@ -10750,16 +14862,19 @@
     if(tryBeginPanFromPointer(e, pos, target)) return;
 
     if(state.tool==='marker'){
-      const placementAttr = target.getAttribute('data-placement');
-      if(placementAttr!==null){
-        const p = markerPlacementById(+placementAttr);
-        if(p){
-          state.marker.selectedId = p.id;
-          state.drag = {type:'placement', placementId:p.id, startMouse:pos, startX:p.x, startY:p.y};
+      const bodyId = target.getAttribute('data-shape-body');
+      const edgeId = target.getAttribute('data-shape-edge');
+      const pickId = bodyId ? +bodyId : (edgeId ? +edgeId : resolvePieceInteriorShapeId(pos, target));
+      if(pickId != null){
+        const sh = shapeById(pickId);
+        if(sh && sh.closed && !sh.mirrorOf){
+          addPieceToMarker(sh.id, 1);
+          state.selectedShapeId = sh.id;
+          render();
+          return;
         }
-      } else {
-        state.marker.selectedId = null;
       }
+      state.marker.selectedId = null;
       render();
       return;
     }
@@ -10789,10 +14904,24 @@
       }
     }
 
-    if(state.tool==='rectangle'){ addRectangle(pxToCm(pos.x), pxToCm(pos.y), state.rectForm.length, state.rectForm.width); render(); return; }
-
-    if(state.tool==='circle' || state.tool==='ellipse'){
-      state.drag = {type: state.tool, start: {x:pos.x,y:pos.y}, current: {x:pos.x,y:pos.y}};
+    if(state.tool==='rectangle'){
+      addRectangle(pxToCm(pos.x), pxToCm(pos.y), state.rectForm.length, state.rectForm.width);
+      render();
+      return;
+    }
+    if(state.tool==='circle'){
+      addCircleAtPlacement(pxToCm(pos.x), pxToCm(pos.y), state.circleForm.radius);
+      render();
+      return;
+    }
+    if(state.tool==='ellipse'){
+      addEllipseAtPlacement(pxToCm(pos.x), pxToCm(pos.y), state.ellipseForm.rx, state.ellipseForm.ry);
+      render();
+      return;
+    }
+    if(state.tool==='polygon'){
+      addRegularPolygonAtPlacement(pxToCm(pos.x), pxToCm(pos.y), state.polygonForm.sides, state.polygonForm.radius);
+      render();
       return;
     }
 
@@ -10857,8 +14986,12 @@
       if(ptShapeId!==null && target.hasAttribute('data-point-index')){
         const idx = +target.getAttribute('data-point-index');
         const sid = +ptShapeId;
+        const sh = shapeById(sid);
+        if(sh && sh.mirrorOf){ render(); return; }
         state.selectedCorner = {shapeId:sid, pointIndex:idx};
         state.selectedShapeId = sid;
+        state.selectedPointIndex = idx;
+        state.selectedEdge = null;
         const sr = state.seamRange;
         if(sr.shapeId!==sid || sr.indices.length>=2){
           state.seamRange = {shapeId:sid, indices:[idx]};
@@ -10870,9 +15003,44 @@
       }
       const edgeId = target.getAttribute('data-shape-edge');
       if(edgeId!==null && target.hasAttribute('data-edge-index')){
+        const sh = shapeById(+edgeId);
+        if(sh && sh.mirrorOf){ render(); return; }
         state.selectedEdge = {shapeId:+edgeId, index:+target.getAttribute('data-edge-index')};
         state.selectedShapeId = +edgeId;
+        state.selectedPointIndex = null;
+        state.selectedCorner = null;
         render();
+        return;
+      }
+      const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
+      if(bodyId){
+        const s = shapeById(+bodyId);
+        if(s && !s.mirrorOf){
+          const snapV = findNearestVertexOnShape(s, pos, cmToPx(1.45));
+          if(snapV){
+            const idx = snapV.index;
+            state.selectedCorner = {shapeId:s.id, pointIndex:idx};
+            state.selectedShapeId = s.id;
+            state.selectedPointIndex = idx;
+            state.selectedEdge = null;
+            const sr = state.seamRange;
+            if(sr.shapeId!==s.id || sr.indices.length>=2){
+              state.seamRange = {shapeId:s.id, indices:[idx]};
+            } else if(!sr.indices.includes(idx)){
+              sr.indices.push(idx);
+            }
+            render();
+            return;
+          }
+          const pick = pickEdgeForNotchTool(s, pos);
+          if(pick){
+            state.selectedEdge = {shapeId:s.id, index:pick.edgeIndex};
+            state.selectedShapeId = s.id;
+            state.selectedPointIndex = null;
+            state.selectedCorner = null;
+          }
+          render();
+        }
       }
       return;
     }
@@ -11062,8 +15230,12 @@
         }
       } else if(bodyId){
         const shapeId = +bodyId;
-        if(shapeById(shapeId).mirrorOf){ /* ignore clicks on a linked mirror piece itself as a target */ }
-        else if(state.mirrorTargetId !== shapeId){
+        const hit = shapeById(shapeId);
+        if(hit && hit.mirrorOf){
+          const srcId = hit.mirrorOf.sourceId;
+          state.mirrorTargetId = srcId;
+          restoreMirrorAxisForTarget(srcId);
+        } else if(state.mirrorTargetId !== shapeId){
           state.mirrorTargetId = shapeId;
           restoreMirrorAxisForTarget(shapeId);
         }
@@ -11077,12 +15249,28 @@
         const shapeId=+ptShapeId, idx=+target.getAttribute('data-point-index');
         const m = state.merge;
         m.mergeError = null;
-        if(m.aShapeId===null){ m.joined=false; m.aShapeId=shapeId; m.aIdx=[idx]; m.bShapeId=null; m.bIdx=[]; }
+        const alignPair = findJoinedMergePair(shapeId);
+        const alignedHere = !!(m.joined || (alignPair && alignPair.A.mergePartnerId === alignPair.B.id));
+        if(alignedHere){
+          const pair = alignPair;
+          if(!pair || (shapeId !== pair.A.id && shapeId !== pair.B.id)) { render(); return; }
+          m.unmergePick = {shapeId, idx};
+          state.selectedShapeId = shapeId;
+          state.selectedPointIndex = idx;
+          if(!m.joined) m.joined = true;
+          if(!m.combineTouch) m.combineTouch = [];
+          if(m.combineTouch.length >= 2) m.combineTouch = [];
+          const side = shapeId === pair.A.id ? 'A' : 'B';
+          if(m.combineTouch.some(t=>t.side === side)) { render(); return; }
+          m.combineTouch.push({side, idx, shapeId});
+          render(); return;
+        }
+        if(m.aShapeId===null){ m.joined=false; m.aShapeId=shapeId; m.aIdx=[idx]; m.bShapeId=null; m.bIdx=[]; m.combineTouch=[]; m.unmergePick=null; }
         else if(shapeId===m.aShapeId){
-          if(m.aIdx.length>=2){ m.joined=false; m.aIdx=[idx]; m.bShapeId=null; m.bIdx=[]; }
+          if(m.aIdx.length>=2){ m.joined=false; m.aIdx=[idx]; m.bShapeId=null; m.bIdx=[]; m.combineTouch=[]; m.unmergePick=null; }
           else if(!m.aIdx.includes(idx)) m.aIdx.push(idx);
         } else if(m.aIdx.length===2 && m.bShapeId===null && shapeId!==m.aShapeId){
-          m.bShapeId=shapeId; m.bIdx=[idx];
+          m.bShapeId=shapeId; m.bIdx=[idx]; m.combineTouch=[]; m.unmergePick=null;
         } else if(shapeId===m.bShapeId){
           if(m.bIdx.length>=2) m.bIdx=[idx];
           else if(!m.bIdx.includes(idx)) m.bIdx.push(idx);
@@ -11107,17 +15295,30 @@
       const ptShapeId = target.getAttribute('data-shape-point');
       const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
       const ds = state.distributeSel;
-      const s = ds.shapeId !== null ? shapeById(ds.shapeId) : null;
-      if(s && s.mirrorOf) { render(); return; }
-      if(ptShapeId!==null && ds.shapeId!==null && +ptShapeId===ds.shapeId){
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const sid = +ptShapeId;
+        const sh = shapeById(sid);
+        if(sh && sh.mirrorOf){ render(); return; }
+        if(ds.shapeId===null || ds.shapeId!==sid){
+          ds.shapeId = sid;
+          ds.indices = [];
+        }
         const idx = +target.getAttribute('data-point-index');
         if(ds.indices.length>=2) ds.indices=[];
         if(!ds.indices.includes(idx)) ds.indices.push(idx);
+        state.selectedShapeId = sid;
+        state.selectedPointIndex = idx;
       } else if(bodyId){
         const sh = shapeById(+bodyId);
-        if(sh && !sh.mirrorOf) ds.shapeId = +bodyId;
-        else ds.shapeId = null;
-        ds.indices = [];
+        if(sh && !sh.mirrorOf){
+          ds.shapeId = +bodyId;
+          ds.indices = [];
+          state.selectedShapeId = sh.id;
+          state.selectedPointIndex = null;
+        } else {
+          ds.shapeId = null;
+          ds.indices = [];
+        }
       }
       render();
       return;
@@ -11127,11 +15328,29 @@
       const ptShapeId = target.getAttribute('data-shape-point');
       const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
       const sl = state.slash;
-      if(ptShapeId!==null && +ptShapeId===sl.shapeId){
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const sid = +ptShapeId;
+        const sh = shapeById(sid);
+        if(sh && sh.mirrorOf){ render(); return; }
         const idx = +target.getAttribute('data-point-index');
+        if(sl.shapeId===null || sl.shapeId!==sid){
+          sl.shapeId = sid;
+          sl.indices = [];
+        }
         if(sl.indices.length>=2) sl.indices=[];
         if(!sl.indices.includes(idx)) sl.indices.push(idx);
-      } else if(bodyId){ sl.shapeId=+bodyId; sl.indices=[]; }
+        state.selectedShapeId = sid;
+        state.selectedPointIndex = idx;
+      } else if(bodyId){
+        const sid = +bodyId;
+        const sh = shapeById(sid);
+        if(sh && !sh.mirrorOf){
+          sl.shapeId = sid;
+          sl.indices = [];
+          state.selectedShapeId = sid;
+          state.selectedPointIndex = null;
+        }
+      }
       render(); return;
     }
 
@@ -11177,20 +15396,55 @@
       const ptShapeId = target.getAttribute('data-shape-point');
       const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
       const sp = state.split;
-      if(sp.shapeId===null){
-        if(bodyId){ sp.shapeId=+bodyId; sp.startIdx=null; sp.endIdx=null; sp.midPoints=[]; sp.curveFlags=[]; }
-        render(); return;
-      }
-      if(sp.endIdx!==null){ render(); return; } // already finished picking, waiting on Split/Reset button
-      if(ptShapeId!==null && +ptShapeId===sp.shapeId){
+      if(sp.endIdx!==null){ render(); return; }
+      if(ptShapeId!==null && target.hasAttribute('data-point-index')){
+        const sid = +ptShapeId;
+        const sh = shapeById(sid);
+        if(sh && sh.mirrorOf){ render(); return; }
         const idx = +target.getAttribute('data-point-index');
-        if(sp.startIdx===null){ sp.startIdx = idx; }
-        else if(idx!==sp.startIdx){ sp.curveFlags.push(sp.curveMode); sp.endIdx = idx; }
-        render(); return;
+        if(sp.shapeId===null || sp.shapeId!==sid){
+          sp.shapeId = sid;
+          sp.startIdx = null;
+          sp.endIdx = null;
+          sp.midPoints = [];
+          sp.curveFlags = [];
+        }
+        if(sp.startIdx===null){
+          sp.startIdx = idx;
+          state.selectedShapeId = sid;
+          state.selectedPointIndex = idx;
+        } else if(idx!==sp.startIdx){
+          sp.curveFlags.push(sp.curveMode);
+          sp.endIdx = idx;
+          state.selectedPointIndex = idx;
+        }
+        render();
+        return;
+      }
+      if(sp.shapeId===null){
+        if(bodyId){
+          const sh = shapeById(+bodyId);
+          if(sh && !sh.mirrorOf){
+            sp.shapeId = +bodyId;
+            sp.startIdx = null;
+            sp.endIdx = null;
+            sp.midPoints = [];
+            sp.curveFlags = [];
+            state.selectedShapeId = sp.shapeId;
+            state.selectedPointIndex = null;
+          }
+        }
+        render();
+        return;
       }
       if(sp.startIdx!==null){
-        const near = findNearestVertex(pos);
-        const pt = near ? {x:near.point.x, y:near.point.y} : pos;
+        const sh = shapeById(sp.shapeId);
+        let pt = {x:pos.x, y:pos.y};
+        if(sh){
+          const snapV = findNearestVertexOnShape(sh, pos, cmToPx(1.25));
+          if(snapV && snapV.index !== sp.startIdx) pt = {x:snapV.point.x, y:snapV.point.y};
+          else pt = snapDrawClickPoint(pos, target);
+        }
         sp.curveFlags.push(sp.curveMode);
         sp.midPoints.push(pt);
       }
@@ -11343,25 +15597,72 @@
 
     if(state.tool==='dart'){
       const dt = state.dartSel;
+      const dartShapeId = id=>{
+        const sh = shapeById(id);
+        return sh && !sh.mirrorOf ? sh.id : null;
+      };
       if(dt.mode==='create'){
         const edgeId = target.getAttribute('data-shape-edge');
         if(edgeId!==null && target.hasAttribute('data-edge-index')){
-          const s = shapeById(+edgeId);
-          const i = +target.getAttribute('data-edge-index');
-          dt.shapeId = +edgeId; dt.edgeIdx = i;
-          dt.distVal = +(pxToCm(edgeArcLengthPx(s,i))/2).toFixed(2); // default to the edge's midpoint
-          render();
+          const sid = dartShapeId(+edgeId);
+          if(sid != null){
+            const s = shapeById(sid);
+            const i = +target.getAttribute('data-edge-index');
+            dt.shapeId = sid;
+            dt.edgeIdx = i;
+            dt.distVal = +(pxToCm(edgeArcLengthPx(s, i)) / 2).toFixed(2);
+            state.selectedShapeId = sid;
+          }
         }
+        render();
         return;
       }
       const ptShapeId = target.getAttribute('data-shape-point');
       const bodyId = target.getAttribute('data-shape-body') || target.getAttribute('data-shape-edge');
-      if(ptShapeId!==null && +ptShapeId===dt.shapeId){
+      if(ptShapeId!==null){
+        const sid = dartShapeId(+ptShapeId);
+        if(sid == null){ render(); return; }
+        const sh = shapeById(sid);
         const idx = +target.getAttribute('data-point-index');
-        if(dt.tipIdx===null) dt.tipIdx = idx;
-        else if(dt.newIdx===null && idx!==dt.tipIdx) dt.newIdx = idx;
-      } else if(bodyId){ dt.shapeId=+bodyId; dt.tipIdx=null; dt.newIdx=null; }
-      render(); return;
+        const nn = sh ? sh.points.length : 0;
+        const legA = sh && nn ? (dt.tipIdx != null ? (dt.tipIdx - 1 + nn) % nn : -1) : -1;
+        const legB = sh && nn ? (dt.tipIdx != null ? (dt.tipIdx + 1) % nn : -1) : -1;
+        if(dt.shapeId == null || dt.shapeId !== sid){
+          dt.shapeId = sid;
+          dt.tipIdx = idx;
+          dt.newIdx = null;
+        } else if(dt.tipIdx === null){
+          dt.tipIdx = idx;
+        } else if(dt.newIdx === null && idx !== dt.tipIdx && idx !== legA && idx !== legB){
+          dt.newIdx = idx;
+        }
+        state.selectedShapeId = sid;
+        state.selectedPointIndex = idx;
+      } else if(bodyId){
+        const sid = dartShapeId(+bodyId);
+        if(sid == null){ render(); return; }
+        const sh = shapeById(sid);
+        if(dt.shapeId === sid && dt.tipIdx != null && dt.newIdx == null && sh){
+          const snapV = findNearestVertexOnShape(sh, pos, cmToPx(1.65));
+          if(snapV){
+            const nn = sh.points.length;
+            const legA = (dt.tipIdx - 1 + nn) % nn;
+            const legB = (dt.tipIdx + 1) % nn;
+            if(snapV.index !== dt.tipIdx && snapV.index !== legA && snapV.index !== legB){
+              dt.newIdx = snapV.index;
+              state.selectedPointIndex = snapV.index;
+            }
+          }
+        } else if(dt.shapeId !== sid || dt.tipIdx == null){
+          dt.shapeId = sid;
+          dt.tipIdx = null;
+          dt.newIdx = null;
+          state.selectedPointIndex = null;
+        }
+        state.selectedShapeId = sid;
+      }
+      render();
+      return;
     }
 
     if(state.tool==='button'){
@@ -11633,6 +15934,7 @@
       }
       state.selectedShapeId=null; state.selectedPointIndex=null; state.selectedEdge=null; state.selectedCutline=null;
       state.multiSelect = [];
+      state.selectMultiVertices = [];
       state.drag = {type:'marquee', startMouse:pos, current:pos};
       render();
       return;
@@ -11704,6 +16006,7 @@
       return;
     }
     if(state.drag.type==='placement'){
+      if(state.drag.useMarkerSvg) return;
       const p = markerPlacementById(state.drag.placementId);
       if(p){
         p.x = state.drag.startX + pxToCmAbs(dx);
@@ -11761,6 +16064,13 @@
             if(start){ bp.x = start.x+dx; bp.y = start.y+dy; }
           });
         }
+        ensurePointGradeSamples(s);
+        ensureGradePointExcluded(s);
+        s.points.forEach((p,pi)=>{
+          if(isCornerGradeExcluded(s, pi)) s.pointGradeSamples[pi] = {x:p.x, y:p.y};
+        });
+        invalidatePointGradeBridge(s);
+        applyFullPatternSourceFromDrag(s, snap.fullPatternSource, dx, dy);
       });
       scheduleRender(); return;
     }
@@ -11789,6 +16099,10 @@
       const actualDx = np.x - shape.points[state.drag.index].x, actualDy = np.y - shape.points[state.drag.index].y;
       const oldVtx = {x:shape.points[state.drag.index].x, y:shape.points[state.drag.index].y};
       shape.points[state.drag.index] = np;
+      ensurePointGradeSamples(shape);
+      if(isCornerGradeExcluded(shape, state.drag.index))
+        shape.pointGradeSamples[state.drag.index] = {x:np.x, y:np.y};
+      invalidatePointGradeBridge(shape);
       moveGluedCutlinePoints(shape, oldVtx, np, cmToPxAbs(0.2));
       // Carry this point's curve handles along with it on both adjacent edges — otherwise a handle
       // stays behind at its old absolute position while the point it's supposed to shape moves away,
@@ -11826,6 +16140,13 @@
         }
       }
       shape.points = state.drag.startPoints.map(p=>({x:p.x+sdx,y:p.y+sdy}));
+      ensurePointGradeSamples(shape);
+      ensureGradePointExcluded(shape);
+      shape.points.forEach((p,pi)=>{
+        if(isCornerGradeExcluded(shape, pi))
+          shape.pointGradeSamples[pi] = {x:p.x, y:p.y};
+      });
+      invalidatePointGradeBridge(shape);
       shape.grainline = state.drag.startGrainline ? {
         a: {x:state.drag.startGrainline.a.x+sdx, y:state.drag.startGrainline.a.y+sdy},
         b: {x:state.drag.startGrainline.b.x+sdx, y:state.drag.startGrainline.b.y+sdy}
@@ -11856,11 +16177,13 @@
         shiftMergeHalvesFromSnapshot(shape.mergeHalves, state.drag.startMergeHalves, sdx, sdy);
       }
       applyMirrorDraftDrag(shape, sdx, sdy, state.drag.startMirrorAxis);
+      applyFullPatternSourceFromDrag(shape, state.drag.startFullPatternSource, sdx, sdy);
     }
     else if(state.drag.type==='control'){
       const np = {x:state.drag.start.x+dx, y:state.drag.start.y+dy};
       if(state.drag.sub!==null) shape.segControl[state.drag.index][state.drag.sub] = np;
       else shape.segControl[state.drag.index] = np;
+      invalidatePointGradeBridge(shape);
     }
     else if(state.drag.type==='grain'){
       shape.grainline[state.drag.end] = {x:state.drag.start.x+dx, y:state.drag.start.y+dy};
@@ -11896,12 +16219,21 @@
       const dragDist = Math.hypot(b.x-a.x, b.y-a.y);
       if(dragDist>8){
         const minX=Math.min(a.x,b.x), maxX=Math.max(a.x,b.x), minY=Math.min(a.y,b.y), maxY=Math.max(a.y,b.y);
-        const hit = state.shapes.filter(s=>{
-          const bb = getBBox(s.points);
-          return bb.x < maxX && bb.x+bb.w > minX && bb.y < maxY && bb.y+bb.h > minY;
-        }).map(s=>s.id);
-        state.multiSelect = hit;
-        state.selectedShapeId = hit.length===1 ? hit[0] : null;
+        const vtxSel = (state.tool==='select' || state.tool==='move') && applyVertexMarqueeSelection(minX, maxX, minY, maxY);
+        if(vtxSel){
+          rightPanelTab = 'properties';
+        } else {
+          state.selectMultiVertices = [];
+          const hit = state.shapes.filter(s=>{
+            const bb = getBBox(s.points);
+            return bb.x < maxX && bb.x+bb.w > minX && bb.y < maxY && bb.y+bb.h > minY;
+          }).map(s=>s.id);
+          state.multiSelect = hit;
+          state.selectedShapeId = hit.length===1 ? hit[0] : null;
+          state.selectedPointIndex = null;
+          state.selectedEdge = null;
+          state.selectedCutline = null;
+        }
       }
       state.drag = null;
       commitDragHistory();
@@ -12160,9 +16492,11 @@
   // has to physically dip in and back out as part of one continuous stroke to cut a notch.
   function edgeOffsetPoints(shape, i, seamPx){
     const notches = shape.notches.filter(nt=>nt.edgeIndex===i).slice().sort((a,b)=>a.t-b.t);
-    const curved = !!shape.segCurve[i];
-    const baseSteps = curved ? 20 : 1;
-    const baseTs = []; for(let k=0;k<=baseSteps;k++) baseTs.push(k/baseSteps);
+    if(!notches.length){
+      const bridge = seamOffsetFullPatternBridge(shape, i, seamPx);
+      if(bridge) return bridge;
+    }
+    const baseTs = flattenEdgeTsForOffset(shape, i, seamPx);
     const allTs = Array.from(new Set([...baseTs, ...notches.map(nt=>nt.t)])).sort((a,b)=>a-b);
     const pts = [];
     allTs.forEach(t=>{
@@ -12184,7 +16518,7 @@
         pts.push({x:cx-tx*halfW,y:cy-ty*halfW}, {x:cx-nx*eff,y:cy-ny*eff}, {x:cx+tx*halfW,y:cy+ty*halfW});
       }
     });
-    return pts;
+    return seamNumericCleanup(pts, false);
   }
   function edgeCutPoints(shape, i){ return edgeOffsetPoints(shape, i, shape.edgeSeam[i]||0); }
   // The net/sew line (no seam allowance) — follows curves properly instead of just connecting the
@@ -12243,226 +16577,246 @@
     }
     return path;
   }
-  // Curve-preserving offset: for the actual "Create offset copy" result (not the fast preview/
-  // export paths), this keeps real 2-handle curves instead of flattening everything into hundreds
-  // of straight micro-segments. A curved edge's two anchor points are pushed out along the curve's
-  // own normal at each end, and its two bezier handles are pushed the same way — this isn't a
-  // mathematically exact offset curve (true bezier offsets aren't bezier curves in general), but
-  // it's the same practical approximation most simpler CAD tools use, and keeps the result fully
-  // editable afterward. An edge with a notch on it still gets flattened for that edge only, since
-  // a V-nick can't be represented as a smooth curve.
+  /**
+   * ============================================================
+   * OFFSET COPY — PRESERVE ORIGINAL POINT STRUCTURE
+   * ============================================================
+   *
+   * Offset samples are temporary; final copy keeps original topology.
+   */
   function buildOffsetShapeData(shape, edgeAmounts){
-    const sc = segCount(shape);
-    const edgeOut = []; // per edge: {a,b,curved,control} using this edge's own offset anchors, or {flat:[...]} fallback when it has a notch
-    for(let i=0;i<sc;i++){
-      const amt = edgeAmounts[i]||0;
-      const hasNotch = shape.notches.some(nt=>nt.edgeIndex===i);
-      if(hasNotch){ edgeOut.push({flat: edgeOffsetPoints(shape,i,amt)}); continue; }
-      const p0 = edgePointAndNormalOutward(shape,i,0), p1 = edgePointAndNormalOutward(shape,i,1);
-      const a = {x:p0.point.x+p0.nx*amt, y:p0.point.y+p0.ny*amt};
-      const b = {x:p1.point.x+p1.nx*amt, y:p1.point.y+p1.ny*amt};
-      if(shape.segCurve[i]){
-        ensureEdgeCubicControl(shape, i);
-        const c = shape.segControl[i];
-        const c0 = {x:c[0].x+p0.nx*amt, y:c[0].y+p0.ny*amt};
-        const c1 = {x:c[1].x+p1.nx*amt, y:c[1].y+p1.ny*amt};
-        edgeOut.push({a, b, curved:true, control:[c0,c1]});
-      } else {
-        edgeOut.push({a, b, curved:false});
-      }
-    }
-    const points=[], segCurve=[], segControl=[];
-    for(let i=0;i<sc;i++){
-      const e = edgeOut[i];
-      if(e.flat){
-        for(let k=0;k<e.flat.length-1;k++){ points.push(e.flat[k]); segCurve.push(false); segControl.push(null); }
-      } else {
-        points.push(e.a);
-        segCurve.push(!!e.curved);
-        segControl.push(e.curved ? e.control : null);
-      }
-      // adjacent edges' offset endpoints won't generally land on the same point once amounts
-      // differ, so bridge any gap with a simple straight connector rather than leaving it open
-      const next = edgeOut[(i+1)%sc];
-      const bPt = e.flat ? e.flat[e.flat.length-1] : e.b;
-      const nextA = next.flat ? next.flat[0] : next.a;
-      if(Math.abs(bPt.x-nextA.x)>0.01 || Math.abs(bPt.y-nextA.y)>0.01){
-        points.push(bPt); segCurve.push(false); segControl.push(null);
-      }
-    }
-    return {points, segCurve, segControl, cornerStyles: points.map(()=>'round')};
-  }
+    if(!shape) return null;
 
-  function offsetEdgeLineEndpoints(shape, edgeIdx, amt){
-    const p0 = edgePointAndNormalOutward(shape, edgeIdx, 0);
-    const p1 = edgePointAndNormalOutward(shape, edgeIdx, 1);
+    padClosedShapeSegments(shape);
+
+    const sc = segCount(shape);
+    const n = shape.points.length;
+
+    if(sc <= 0 || n <= 0) return null;
+
+    const amounts = [];
+    for(let i=0; i<sc; i++){
+      const value = edgeAmounts && edgeAmounts[i] != null ? Number(edgeAmounts[i]) : 0;
+      amounts.push(Number.isFinite(value) ? value : 0);
+    }
+
+    const offsetCorners = new Array(n);
+
+    for(let cornerIdx = 0; cornerIdx < n; cornerIdx++){
+      const prevE = shape.closed ? (cornerIdx - 1 + sc) % sc : cornerIdx - 1;
+      const nextE = cornerIdx;
+
+      if(prevE < 0 || prevE >= sc || nextE < 0 || nextE >= sc){
+        const g = edgePointAndNormalOutward(shape, Math.max(0, Math.min(sc - 1, nextE)), 0);
+        const amtEdge = amounts[Math.max(0, nextE)] || 0;
+        offsetCorners[cornerIdx] = {x: g.point.x + g.nx * amtEdge, y: g.point.y + g.ny * amtEdge};
+        continue;
+      }
+
+      const seamA = amounts[prevE] || 0;
+      const seamB = amounts[nextE] || 0;
+
+      const prevEnd = offsetSampleAt(shape, prevE, 1, seamA);
+      const prevBefore = offsetSampleAt(shape, prevE, 0.993, seamA);
+      const nextStart = offsetSampleAt(shape, nextE, 0, seamB);
+      const nextAfter = offsetSampleAt(shape, nextE, 0.007, seamB);
+
+      let corner = offsetTangentLineIntersect(shape, prevE, nextE, seamA, seamB);
+
+      if(corner && !seamMiterApexValid(
+        corner, shape.points[cornerIdx], seamA, seamB, shape, cornerIdx, 'miter',
+        prevEnd.onOffset, nextStart.onOffset
+      )){
+        corner = null;
+      }
+
+      if(!corner){
+        let style = seamCornerStyleAt(shape, cornerIdx);
+        if(!style) style = 'miter';
+
+        let join = seamCornerPoints(
+          style,
+          prevBefore.onOffset, prevEnd.onOffset,
+          nextStart.onOffset, nextAfter.onOffset,
+          shape.points[cornerIdx],
+          seamA, seamB,
+          shape, cornerIdx
+        );
+
+        if(join && join.length){
+          if(join.length === 1){
+            corner = {x: join[0].x, y: join[0].y};
+          } else {
+            let best = join[0];
+            let bestD = dist(best, shape.points[cornerIdx]);
+            for(let j=1; j<join.length; j++){
+              const d = dist(join[j], shape.points[cornerIdx]);
+              if(d < bestD){ best = join[j]; bestD = d; }
+            }
+            corner = {x: best.x, y: best.y};
+          }
+        }
+      }
+
+      if(!corner){
+        corner = {x: prevEnd.onOffset.x, y: prevEnd.onOffset.y};
+      }
+
+      offsetCorners[cornerIdx] = corner;
+    }
+
+    const points = [];
+    const segCurve = [];
+    const segControl = [];
+
+    function addPoint(p){
+      if(!p) return;
+      points.push({x: p.x, y: p.y});
+    }
+
+    function fitOffsetCubic(edgeIdx, startPoint, endPoint, amount){
+      const s1 = offsetSampleAt(shape, edgeIdx, 1/3, amount).onOffset;
+      const s2 = offsetSampleAt(shape, edgeIdx, 2/3, amount).onOffset;
+      const p0 = startPoint;
+      const p3 = endPoint;
+      const q1x = 27 * s1.x - 8 * p0.x - p3.x;
+      const q1y = 27 * s1.y - 8 * p0.y - p3.y;
+      const q2x = 27 * s2.x - p0.x - 8 * p3.x;
+      const q2y = 27 * s2.y - p0.y - 8 * p3.y;
+      const c1 = {x: (2*q1x - q2x) / 18, y: (2*q1y - q2y) / 18};
+      const c2 = {x: (2*q2x - q1x) / 18, y: (2*q2y - q1y) / 18};
+      return [c1, c2];
+    }
+
+    for(let i=0; i<sc; i++){
+      const startIdx = i;
+      const endIdx = shape.closed ? (i + 1) % n : i + 1;
+      if(endIdx >= n) break;
+
+      const start = offsetCorners[startIdx];
+      const end = offsetCorners[endIdx];
+
+      if(shape.segCurve && shape.segCurve[i]){
+        const controls = fitOffsetCubic(i, start, end, amounts[i] || 0);
+        addPoint(start);
+        segCurve.push(true);
+        segControl.push([controls[0], controls[1]]);
+      } else {
+        addPoint(start);
+        segCurve.push(false);
+        segControl.push(null);
+      }
+    }
+
+    while(points.length > n) points.pop();
+    while(points.length < n){
+      const idx = points.length;
+      points.push({x: offsetCorners[idx].x, y: offsetCorners[idx].y});
+    }
+
+    const expectedSegCount = shape.closed ? n : Math.max(0, n - 1);
+
+    while(segCurve.length > expectedSegCount) segCurve.pop();
+    while(segControl.length > expectedSegCount) segControl.pop();
+    while(segCurve.length < expectedSegCount) segCurve.push(false);
+    while(segControl.length < expectedSegCount) segControl.push(null);
+
     return {
-      a: {x:p0.point.x+p0.nx*amt, y:p0.point.y+p0.ny*amt},
-      b: {x:p1.point.x+p1.nx*amt, y:p1.point.y+p1.ny*amt},
+      points,
+      segCurve,
+      segControl,
+      cornerStyles: shape.cornerStyles
+        ? shape.cornerStyles.slice(0, n)
+        : points.map(()=>'miter')
     };
   }
 
-  /** Miter corner where two offset edges meet — one point per original vertex. */
-  function offsetVertexPoint(shape, edgeAmounts, vertexIdx){
-    const n = shape.points.length;
-    const ePrev = (vertexIdx - 1 + n) % n;
-    const eNext = vertexIdx;
-    const Lp = offsetEdgeLineEndpoints(shape, ePrev, edgeAmounts[ePrev]||0);
-    const Ln = offsetEdgeLineEndpoints(shape, eNext, edgeAmounts[eNext]||0);
-    const hit = lineIntersect(Lp.a, Lp.b, Ln.a, Ln.b);
-    if(hit) return hit;
-    return {x:(Lp.b.x+Ln.a.x)/2, y:(Lp.b.y+Ln.a.y)/2};
+  /** Live offset preview — same geometry engine as seam allowance (not offset copy). */
+  function buildOffsetPreviewPath(shape, edgeAmounts){
+    return buildOffsetPolylines(shape, edgeAmounts);
   }
 
-  function offsetOpenVertexPoint(shape, edgeAmounts, vertexIdx){
-    const sc = segCount(shape);
-    const n = shape.points.length;
-    if(vertexIdx <= 0){
-      const p0 = edgePointAndNormalOutward(shape, 0, 0);
-      const amt = edgeAmounts[0]||0;
-      return {x:p0.point.x+p0.nx*amt, y:p0.point.y+p0.ny*amt};
-    }
-    if(vertexIdx >= n-1){
-      const p1 = edgePointAndNormalOutward(shape, sc-1, 1);
-      const amt = edgeAmounts[sc-1]||0;
-      return {x:p1.point.x+p1.nx*amt, y:p1.point.y+p1.ny*amt};
-    }
-    const Lp = offsetEdgeLineEndpoints(shape, vertexIdx-1, edgeAmounts[vertexIdx-1]||0);
-    const Ln = offsetEdgeLineEndpoints(shape, vertexIdx, edgeAmounts[vertexIdx]||0);
-    const hit = lineIntersect(Lp.a, Lp.b, Ln.a, Ln.b);
-    return hit || {x:shape.points[vertexIdx].x, y:shape.points[vertexIdx].y};
-  }
-
-  /** Offset copy with the same point/edge count as the source (reference-style), not a dense polyline. */
-  function buildOffsetShapePreserveTopology(shape, edgeAmounts){
-    const sc = segCount(shape);
-    const n = shape.points.length;
-    const points = [];
-    if(shape.closed){
-      for(let v=0; v<n; v++) points.push(offsetVertexPoint(shape, edgeAmounts, v));
-    } else {
-      for(let v=0; v<n; v++) points.push(offsetOpenVertexPoint(shape, edgeAmounts, v));
-    }
-    const segCurve = [], segControl = [];
-    for(let i=0;i<sc;i++){
-      const amt = edgeAmounts[i]||0;
-      if(shape.notches.some(nt=>nt.edgeIndex===i)){
-        segCurve.push(false);
-        segControl.push(null);
-        continue;
-      }
-      if(shape.segCurve[i]){
-        ensureEdgeCubicControl(shape, i);
-        const p0 = edgePointAndNormalOutward(shape,i,0), p1 = edgePointAndNormalOutward(shape,i,1);
-        const c = shape.segControl[i];
-        segCurve.push(true);
-        segControl.push([
-          {x:c[0].x+p0.nx*amt, y:c[0].y+p0.ny*amt},
-          {x:c[1].x+p1.nx*amt, y:c[1].y+p1.ny*amt},
-        ]);
-      } else {
-        segCurve.push(false);
-        segControl.push(null);
-      }
-    }
-    const cornerStyles = shape.cornerStyles ? shape.cornerStyles.slice() : points.map(()=>'round');
-    return {points, segCurve, segControl, cornerStyles};
-  }
 
   function buildOffsetPolylines(shape, edgeAmounts){
+    return buildSeamGeometry(shape, edgeAmounts, {withNotches: false});
+  }
+
+  /** Closed or open cut perimeter — same offset + join engine as dashed seam preview (with notches). */
+  function seamEngineBuildCutPerimeter(shape, edgeAmounts){
     const sc = segCount(shape);
     const n = shape.points.length;
-    const offsets = new Array(sc).fill(null);
-    const eps = 0.5;
+    let path = [];
     for(let i=0;i<sc;i++){
       const amt = edgeAmounts[i]||0;
-      if(Math.abs(amt) > eps) offsets[i] = edgeOffsetPoints(shape, i, amt);
-    }
-    const polylines = [];
-    let current = null;
-    for(let i=0;i<sc;i++){
-      if(!offsets[i]){ if(current && current.length>1) polylines.push(current); current=null; continue; }
-      const oa = offsets[i][0], ob = offsets[i][offsets[i].length-1];
-      const obTangentFrom = offsets[i].length>2 ? offsets[i][offsets[i].length-2] : oa;
-      const prevIdx = i>0 ? i-1 : (shape.closed ? sc-1 : -1);
-      if(!current){
-        const prevSeamed = prevIdx>=0 && offsets[prevIdx];
-        if(prevSeamed){
-          const prevOffsets = offsets[prevIdx];
-          const prevOb = prevOffsets[prevOffsets.length-1];
-          const prevObTangentFrom = prevOffsets.length>2 ? prevOffsets[prevOffsets.length-2] : prevOffsets[0];
-          const ob2 = offsets[i].length>1 ? offsets[i][1] : oa;
-          const cornerStyle0 = seamCornerStyleAt(shape, i);
-          current = seamCornerPoints(cornerStyle0, prevObTangentFrom, prevOb, oa, ob2, shape.points[i], edgeAmounts[prevIdx]||0, edgeAmounts[i]||0);
-        } else {
-          current = [oa];
-          polylines.push(endCapTick(shape.points[i], oa));
-        }
-      }
-      for(let k=1;k<offsets[i].length-1;k++) current.push(offsets[i][k]);
-      const nextIdx = i+1<sc ? i+1 : (shape.closed ? 0 : -1);
-      const cornerStyle = seamCornerStyleAt(shape, (i+1)%n);
-      if(nextIdx>=0 && offsets[nextIdx]){
-        const oa2 = offsets[nextIdx][0], ob2 = offsets[nextIdx].length>1 ? offsets[nextIdx][1] : offsets[nextIdx][0];
-        const cornerPt = shape.points[(i+1)%n];
-        seamCornerPoints(cornerStyle, obTangentFrom, ob, oa2, ob2, cornerPt, edgeAmounts[i]||0, edgeAmounts[nextIdx]||0).forEach(p=>current.push(p));
+      const cur = edgeOffsetPoints(shape, i, amt);
+      if(!cur.length) continue;
+      const oa = cur[0], ob = cur[cur.length-1];
+      const obTangentFrom = cur.length>2 ? cur[cur.length-2] : oa;
+      if(path.length === 0) appendSeamJoinPoints(path, [oa]);
+      for(let k=1;k<cur.length-1;k++) appendSeamJoinPoints(path, [cur[k]]);
+      if(!shape.closed && i>=sc-1) continue;
+      const nextIdx = shape.closed ? (i+1)%sc : i+1;
+      if(nextIdx >= sc) continue;
+      const nxt = edgeOffsetPoints(shape, nextIdx, edgeAmounts[nextIdx]||0);
+      const oa2 = nxt[0], ob2 = nxt.length>1 ? nxt[1] : nxt[0];
+      const cornerIdx = shape.closed ? (i+1)%n : i+1;
+      const cornerPt = shape.points[cornerIdx];
+      const seamA = amt, seamB = edgeAmounts[nextIdx]||0;
+      const cornerStyle = seamCornerStyleAt(shape, cornerIdx);
+      const bothSeamed = Math.abs(seamA) >= 0.5 && Math.abs(seamB) >= 0.5;
+      if(seamCornerNearlyTangent(obTangentFrom, ob, oa2, ob2)){
+        appendSeamJoinPoints(path, [oa2]);
+      } else if(bothSeamed){
+        seamEngineAppendCornerJoin(path, cornerStyle, obTangentFrom, ob, oa2, ob2, cornerPt, seamA, seamB, shape, cornerIdx);
       } else {
-        current.push(ob);
-        polylines.push(endCapTick(shape.points[(i+1)%n], ob));
-        polylines.push(current);
-        current = null;
+        appendSeamJoinPoints(path, seamBevelJoin(ob, oa2));
       }
     }
-    if(current && current.length>1) polylines.push(current);
-    return polylines.map(pl => removeSelfLoops(pl, false));
+    return seamNumericCleanup(path, !!shape.closed);
   }
 
   function buildOffsetPath(shape, edgeAmounts){
+    const amounts = edgeAmounts || shape.edgeSeam.map(v=>v||0);
+    padClosedShapeSegments(shape);
     const sc = segCount(shape);
     const n = shape.points.length;
-    const allSet = shape.closed && (()=>{
-      for(let i=0;i<sc;i++) if(Math.abs(edgeAmounts[i]||0) < 0.5) return false;
-      return true;
-    })();
-  if(allSet){
-      const pls = buildOffsetPolylines(shape, edgeAmounts);
-      if(pls.length===1) return removeSelfLoops(pls[0], true);
-    }
-    const offsets = []; for(let i=0;i<sc;i++) offsets.push(edgeOffsetPoints(shape,i,edgeAmounts[i]||0));
+    const offsets = [];
+    for(let i=0;i<sc;i++) offsets.push(edgeOffsetPoints(shape, i, amounts[i]||0));
     if(!shape.closed){
-      // open path: no wraparound corner to worry about, just join consecutive edges directly
       let path = [];
       for(let i=0;i<sc;i++){
         const ep = offsets[i];
+        if(!ep || !ep.length) continue;
         if(i===0){ path = path.concat(ep); continue; }
         const prevLast = path[path.length-1], curFirst = ep[0];
-        const same = Math.abs(prevLast.x-curFirst.x)<0.01 && Math.abs(prevLast.y-curFirst.y)<0.01;
+        const same = prevLast && curFirst && Math.abs(prevLast.x-curFirst.x)<0.01 && Math.abs(prevLast.y-curFirst.y)<0.01;
         path = path.concat(same ? ep.slice(1) : ep);
       }
       return removeSelfLoops(path, false);
     }
-    // closed path: proper per-corner joins (miter/round/bevel/perp, honoring each corner's own
-    // style) — the same treatment buildSeamPolylines already uses for the on-screen dashed seam
-    // line and the PDF export, so the HPGL/DXF cut line actually matches what you see in the app
-    // instead of a cruder raw join that looked rough at corners and broken where a curve meets a
-    // straight edge.
     let path = [];
     for(let i=0;i<sc;i++){
       const cur = offsets[i];
+      if(!cur || !cur.length) continue;
       const oa = cur[0], ob = cur[cur.length-1];
       const obTangentFrom = cur.length>2 ? cur[cur.length-2] : oa;
-      if(i===0) path.push(oa);
+      if(!path.length) path.push(oa);
+      else if(dist(path[path.length-1], oa) > 0.01) path.push(oa);
       for(let k=1;k<cur.length-1;k++) path.push(cur[k]);
       const nextIdx = (i+1)%sc;
       const nxt = offsets[nextIdx];
+      if(!nxt || !nxt.length) continue;
       const oa2 = nxt[0], ob2 = nxt.length>1 ? nxt[1] : nxt[0];
-      const cornerPt = shape.points[(i+1)%n];
-      const cornerStyle = seamCornerStyleAt(shape, (i+1)%n);
-      seamCornerPoints(cornerStyle, obTangentFrom, ob, oa2, ob2, cornerPt, edgeAmounts[i]||0, edgeAmounts[nextIdx]||0).forEach(p=>path.push(p));
+      const cornerIdx = (i+1)%n;
+      const cornerPt = shape.points[cornerIdx];
+      const cornerStyle = (shape.cornerStyles && shape.cornerStyles[cornerIdx]) || 'round';
+      const join = seamCornerPoints(cornerStyle, obTangentFrom, ob, oa2, ob2, cornerPt,
+        amounts[i]||0, amounts[nextIdx]||0, shape, cornerIdx);
+      if(join) join.forEach(p=>path.push(p));
     }
     if(path.length){
       const first=path[0], last=path[path.length-1];
-      if(Math.abs(first.x-last.x)<0.01 && Math.abs(first.y-last.y)<0.01) path.pop(); // last point duplicates the first
+      if(Math.abs(first.x-last.x)<0.01 && Math.abs(first.y-last.y)<0.01) path.pop();
     }
     return removeSelfLoops(path, true);
   }
@@ -13028,7 +17382,8 @@
     about: ()=> openSettingsPopup(),
     duplicatePiece: ()=> duplicateSelectedShape(),
     clearSelection: ()=> clearCanvasSelection(),
-    flipHorizontal: ()=>{ flipShapeAxis(shapeById(state.selectedShapeId),'h'); render(); },
+    flipHorizontal: ()=>{ if(flipSelectedPiece('h')) render(); },
+    flipVertical: ()=>{ if(flipSelectedPiece('v')) render(); },
     reverseWinding: ()=> reverseSelectedPieceWinding(),
     print: ()=> modifyRibbonStub('Print'),
     printPreview: ()=> modifyRibbonStub('Print preview'),
@@ -13172,9 +17527,13 @@
         return;
       }
       const actBtn = e.target.closest('[data-act]');
-      if(actBtn && MENU_ACTIONS[actBtn.dataset.act]){ MENU_ACTIONS[actBtn.dataset.act](); return; }
+      if(actBtn){
+        if(actBtn.disabled || actBtn.dataset.comingSoon) return;
+        if(MENU_ACTIONS[actBtn.dataset.act]){ MENU_ACTIONS[actBtn.dataset.act](); return; }
+      }
       const toolBtn = e.target.closest('[data-tool]');
       if(toolBtn){
+        if(toolBtn.disabled || toolBtn.dataset.comingSoon) return;
         const keepDrawTab = ribbonTab==='draw';
         const tid = toolBtn.dataset.tool;
         selectTool(tid);
@@ -13790,6 +18149,104 @@
     });
     window.chrome.webview.postMessage({type:'appReady'});
   }
+
+  function applyUniformSeam(shape, seamCm){
+    const sc = segCount(shape);
+    const px = cmToPx(seamCm);
+    for(let i=0;i<sc;i++) shape.edgeSeam[i] = px;
+  }
+  function runSeamAllowanceShapeTests(){
+    const seam = 1.2;
+    const cx = cmToPx(40), cy = cmToPx(40), u = cmToPx(1);
+    const cases = [];
+    const addCase = (name, build)=>{
+      const shape = build();
+      applyUniformSeam(shape, seam);
+      const pls = buildSeamPolylines(shape);
+      const bad = !pls || !pls.length || pls.some(pts=>!pts || pts.length<4 || polylineSelfIntersects(pts, true));
+      const ptCount = pls && pls[0] ? pls[0].length : 0;
+      cases.push({name, ok:!bad, points: ptCount, ringCount: pls ? pls.length : 0});
+    };
+    addCase('rectangle', ()=> newShape([{x:cx,y:cy},{x:cx+20*u,y:cy},{x:cx+20*u,y:cy+12*u},{x:cx,y:cy+12*u}], true));
+    addCase('triangle', ()=> newShape([{x:cx,y:cy+14*u},{x:cx+18*u,y:cy+14*u},{x:cx+9*u,y:cy}], true));
+    addCase('circle', ()=>{ const s=newShape(pointsFromCircle(cx+10*u,cy+10*u,10*u,48),true); return s; });
+    addCase('star', ()=>{
+      const pts=[];
+      for(let i=0;i<10;i++){
+        const r = i%2 ? 4*u : 11*u;
+        const a = -Math.PI/2 + i*Math.PI/5;
+        pts.push({x:cx+10*u+Math.cos(a)*r, y:cy+10*u+Math.sin(a)*r});
+      }
+      return newShape(pts, true);
+    });
+    addCase('L-shape', ()=> newShape([{x:cx,y:cy},{x:cx+16*u,y:cy},{x:cx+16*u,y:cy+6*u},{x:cx+8*u,y:cy+6*u},{x:cx+8*u,y:cy+16*u},{x:cx,y:cy+16*u}], true));
+    addCase('U-notch', ()=> newShape([{x:cx,y:cy},{x:cx+16*u,y:cy},{x:cx+16*u,y:cy+14*u},{x:cx+12*u,y:cy+14*u},{x:cx+12*u,y:cy+6*u},{x:cx+4*u,y:cy+6*u},{x:cx+4*u,y:cy+14*u},{x:cx,y:cy+14*u}], true));
+    addCase('scalloped', ()=>{
+      const pts=[{x:cx,y:cy}];
+      for(let i=0;i<=8;i++){
+        const t=i/8;
+        pts.push({x:cx+t*20*u, y:cy + Math.sin(t*Math.PI*4)*2*u});
+      }
+      pts.push({x:cx+20*u,y:cy+14*u},{x:cx,y:cy+14*u});
+      const s = newShape(pts, true);
+      for(let i=0;i<pts.length-1;i++) if(i%2===1) toggleShapeEdgeCurve(s, i);
+      return s;
+    });
+    addCase('hook-curve', ()=>{
+      const s = newShape([{x:cx,y:cy+10*u},{x:cx+4*u,y:cy},{x:cx+16*u,y:cy+2*u},{x:cx+18*u,y:cy+12*u},{x:cx+2*u,y:cy+16*u}], true);
+      toggleShapeEdgeCurve(s, 1);
+      s.segControl[1] = straightCubicControls(s.points[1], s.points[2]);
+      s.segControl[1][0].x -= 8*u; s.segControl[1][0].y -= 6*u;
+      return s;
+    });
+    addCase('acute-point', ()=> newShape([{x:cx,y:cy+14*u},{x:cx+18*u,y:cy+14*u},{x:cx+9*u,y:cy+0.3*u}], true));
+    addCase('with-hole', ()=>{
+      const s = newShape([{x:cx,y:cy},{x:cx+22*u,y:cy},{x:cx+22*u,y:cy+18*u},{x:cx,y:cy+18*u}], true);
+      const holePts = pointsFromCircle(cx+11*u, cy+9*u, 4*u, 32);
+      s.holes = [{points: holePts, segCurve: new Array(holePts.length).fill(false), segControl: new Array(holePts.length).fill(null), seamPx: cmToPx(seam)}];
+      return s;
+    });
+  addCase('per-edge-hem', ()=>{
+      const s = newShape([{x:cx,y:cy},{x:cx+20*u,y:cy},{x:cx+20*u,y:cy+12*u},{x:cx,y:cy+12*u}], true);
+      const sc = segCount(s);
+      const base = cmToPx(seam);
+      for(let i=0;i<sc;i++) s.edgeSeam[i]=base;
+      s.edgeSeam[2] = base*2.2;
+      return s;
+    });
+    const failed = cases.filter(c=>!c.ok);
+    const summary = {ok: failed.length===0, passed: cases.filter(c=>c.ok).length, total: cases.length, cases};
+    console.log('[wcs seam tests]', summary);
+    return summary;
+  }
+  window.wcsRunSeamAllowanceTests = runSeamAllowanceShapeTests;
+  /** Enable `window.wcsSeamDebug = true` then redraw — logs builder path + per-edge/corner data in console. */
+  window.wcsSeamDebugDrawEdgeOffsets = function(shapeId){
+    const shape = state.shapes.find(s=>s.id === (shapeId != null ? shapeId : state.selectedShapeId));
+    if(!shape){ console.warn('[SEAM debug] no shape'); return; }
+    const sc = segCount(shape);
+    const edges = [];
+    for(let i=0;i<sc;i++){
+      if(!edgeHasSeamAllowance(shape, i, null)) continue;
+      const seamPx = shape.edgeSeam[i]||0;
+      const pts = edgeOffsetPoints(shape, i, seamPx);
+      edges.push({edgeIndex:i, color:'#e040fb', pts});
+      if(window.wcsSeamDebug){
+        console.log('[SEAM edgeOffsetPoints]', {
+          edgeIndex:i, seamPx, isCurve: !!shape.segCurve[i],
+          pointCount: pts && pts.length, firstPoint: pts && pts[0], lastPoint: pts && pts[pts.length-1]
+        });
+      }
+    }
+    state.seamDebugEdgeOverlays = {shapeId: shape.id, edges};
+    if(typeof render === 'function') render();
+    else if(typeof syncCanvas === 'function') syncCanvas();
+  };
+  window.wcsSeamDebugClearOverlays = function(){
+    state.seamDebugEdgeOverlays = null;
+    if(typeof render === 'function') render();
+    else if(typeof syncCanvas === 'function') syncCanvas();
+  };
 
   if(SKIP_LOGIN) showApp();
   else decideInitialView();

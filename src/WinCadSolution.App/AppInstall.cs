@@ -17,4 +17,13 @@ internal static class AppInstall
     }
 
     public static string WwwRootDirectory() => Path.Combine(ExeDirectory(), "wwwroot");
+
+#if DEBUG
+    /** Project wwwroot (sibling of bin) — UI edits apply without rebuilding while the app is closed. */
+    public static string? DebugSourceWwwRootDirectory()
+    {
+        var candidate = Path.GetFullPath(Path.Combine(ExeDirectory(), "..", "..", "..", "wwwroot"));
+        return File.Exists(Path.Combine(candidate, "index.html")) ? candidate : null;
+    }
+#endif
 }

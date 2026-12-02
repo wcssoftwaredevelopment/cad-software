@@ -105,7 +105,12 @@ public partial class MainWindow : Window
             await WebView.EnsureCoreWebView2Async(
                 await CoreWebView2Environment.CreateAsync(null, userData));
 
+#if DEBUG
+            var wwwroot = AppInstall.DebugSourceWwwRootDirectory()
+                ?? EmbeddedWwwRoot.ResolveRuntimeDirectory(AppInstall.WwwRootDirectory());
+#else
             var wwwroot = EmbeddedWwwRoot.ResolveRuntimeDirectory(AppInstall.WwwRootDirectory());
+#endif
             if (!File.Exists(Path.Combine(wwwroot, "index.html")))
             {
                 MessageBox.Show($"Application UI is missing:\n{wwwroot}", "Win CAD Solution",
