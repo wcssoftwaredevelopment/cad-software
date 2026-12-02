@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Win CAD Solution — Apparel CAD</title>
+<script>if(window.chrome&&window.chrome.webview)document.documentElement.classList.add("host-desktop");</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/app.css?v=20261202gridfill">
+</head>
+<body>
+<div id="loginOverlay">
+  <div id="loginWindow">
+    <div class="login-hero">
+      <div class="login-hero-top">
+        <div class="login-mark" aria-hidden="true"><span class="dot"></span></div>
+        <div>
+          <h2>Sign in to Win CAD Solution</h2>
+          <p>Create an account with your work email. Confirm your email, then wait for an administrator to approve access before you can open the workspace.</p>
+        </div>
+      </div>
+    </div>
+    <div class="login-scroll">
+      <div id="loginConfigError"></div>
+      <div id="loginAuthView">
+        <div class="auth-tabs">
+          <button type="button" id="authTabSignIn" class="active">Sign in</button>
+          <button type="button" id="authTabRegister">Register</button>
+        </div>
+        <div id="authSignInPanel">
+          <p class="auth-hint">Use the email and password you registered with. You must confirm your email and be approved by an admin.</p>
+          <div class="login-card">
+            <div class="field"><label>Email</label><input type="email" id="signInEmail" autocomplete="email" placeholder="you@company.com"></div>
+            <div class="field"><label>Password</label><input type="password" id="signInPassword" autocomplete="current-password" placeholder="••••••••"></div>
+            <button class="btn primary" type="button" id="signInBtn">Sign in</button>
+            <div id="loginError"></div>
+          </div>
+        </div>
+        <div id="authRegisterPanel" style="display:none">
+          <p class="auth-hint" id="registerIntro">We will send a confirmation link to your email. An administrator must approve your account before you can sign in.</p>
+          <p class="auth-hint" id="registrationClosedNote" style="display:none;color:var(--warn);">New registrations are closed. Ask your software provider for an account.</p>
+          <div class="login-card">
+            <div class="field"><label>Company name</label><input type="text" id="regCompany" autocomplete="organization" placeholder="Acme Apparel Co."></div>
+            <div class="field"><label>Email</label><input type="email" id="regEmail" autocomplete="email" placeholder="you@company.com"></div>
+            <div class="field"><label>Contact number</label><input type="text" id="regContact" autocomplete="tel" placeholder="+1 555 0100"></div>
+            <div class="field" id="regInviteField"><label>Invitation code</label><input type="text" id="regInviteCode" autocomplete="off" placeholder="From your software provider"></div>
+            <div class="field"><label>Password</label><input type="password" id="regPassword" autocomplete="new-password" placeholder="At least 8 characters"></div>
+            <button class="btn primary" type="button" id="registerBtn">Create account</button>
+            <div id="registerMessage" class="auth-hint" style="margin-top:10px"></div>
+          </div>
+        </div>
+        <div id="loginAdminPanel" class="login-card" style="display:none">
+          <h3><span class="step-num">A</span> Pending approvals</h3>
+          <p class="auth-hint">New registrations appear here. Approve users to allow them to sign in; they receive an email when approved.</p>
+          <div id="pendingUsersList" class="pending-list"></div>
+          <button class="btn" type="button" id="refreshPendingBtn">Refresh list</button>
+        </div>
+      </div>
+      <div id="loginPendingView" style="display:none">
+        <div class="login-card">
+          <h3>Waiting for approval</h3>
+          <p class="auth-hint" id="pendingStatusText">Your account is pending administrator approval. You will receive an email when you are approved, then sign in again.</p>
+        </div>
+        <button class="btn" type="button" id="pendingSignOutBtn">Sign out</button>
+      </div>
+      <div id="loginWelcomeView" style="display:none">
+        <div class="welcome-badge">Signed in</div>
+        <div class="login-card">
+          <h3>Welcome</h3>
+          <div class="sw-row" style="border-top:none;padding:6px 0">
+            <div><label>Company</label></div>
+            <div id="welcomeCompany"></div>
+          </div>
+          <div class="sw-row">
+            <div><label>Email</label></div>
+            <div id="welcomeEmail"></div>
+          </div>
+          <div class="sw-row">
+            <div><label>Contact</label></div>
+            <div id="welcomeContact"></div>
+          </div>
+        </div>
+        <button class="btn primary" id="welcomeLoginBtn">Open workspace</button>
+        <button class="btn" id="welcomeLogoutBtn">Sign out</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="app">
+  <div id="appChrome">
+  <header id="appHeader">
+    <div class="app-header-row">
+      <div class="app-header-side app-header-side--left">
+        <div class="app-brand">
+          <span class="app-logo" aria-hidden="true">W</span>
+          <div class="app-brand-text">
+            <span class="app-name">Win CAD Solution</span>
+            <span class="app-tag">Apparel Pattern CAD</span>
+          </div>
+        </div>
+      </div>
+      <div class="app-doc-title" id="appDocTitle">Untitled.wcs</div>
+      <div class="app-header-side app-header-side--right">
+        <div class="app-header-actions">
+          <label class="hdr-search" title="Quick search (Ctrl+Q)">
+            <span class="hdr-search-icon" aria-hidden="true">⌕</span>
+            <input type="search" id="hdrSearchInput" placeholder="Search…" autocomplete="off">
+            <kbd class="hdr-search-kbd">Ctrl+Q</kbd>
+          </label>
+          <button type="button" class="hdr-btn" id="hdrHelpBtn" title="Help" data-act="about">?</button>
+          <button type="button" class="hdr-btn hdr-bell" title="Notifications" aria-label="Notifications">◌</button>
+          <div class="hdr-user" title="Signed in user"><span class="hdr-avatar">D</span><span class="hdr-user-name">Designer</span></div>
+        </div>
+        <div class="win-controls" id="titlebar">
+          <button id="winMinBtn" title="Minimize">─</button>
+          <button id="winMaxBtn" title="Maximize">▢</button>
+          <button id="winCloseBtn" class="close-btn" title="Close">✕</button>
+        </div>
+      </div>
+    </div>
+  </header>
+  <div id="ribbon">
+    <div id="ribbonTabs" role="tablist">
+      <button type="button" class="ribbon-tab active" data-ribbon="file" role="tab">File</button>
+      <button type="button" class="ribbon-tab" data-ribbon="home" role="tab">Home</button>
+      <button type="button" class="ribbon-tab" data-ribbon="draw" role="tab">Draw</button>
+      <button type="button" class="ribbon-tab" data-ribbon="modify" role="tab">Modify</button>
+      <button type="button" class="ribbon-tab" data-ribbon="production" role="tab">Production</button>
+      <button type="button" class="ribbon-tab" data-ribbon="view" role="tab">View</button>
+    </div>
+    <div id="ribbonPanel" role="tabpanel">
+      <div id="toolbar"></div>
+    </div>
+  </div>
+  </div>
+  <div style="display:none">
+    <button type="button" id="settingsBtn"></button>
+    <button id="undoBtn"></button>
+    <button id="redoBtn"></button>
+    <button id="saveWcsBtn">Save As (.wcs)</button>
+    <button id="openWcsBtn">Open (.wcs)</button>
+    <input type="file" id="openWcsInput" accept=".wcs,application/json" style="display:none">
+    <button id="clearBgBtn">Clear Background Image</button>
+    <button id="exportPdfBtn">Export PDF (to scale)</button>
+    <button id="exportPdfTiledBtn">Export PDF (tiled A4)</button>
+    <button id="exportHpglBtn">Export Cut Path (.plt / HPGL)</button>
+    <button id="exportDxfBtn">Export DXF (for Auto Marker)</button>
+  </div>
+  <div id="settingsOverlay">
+    <div id="settingsWindow">
+      <div class="sw-titlebar">
+        <h2>⚙ Settings</h2>
+        <button class="sw-close" id="settingsCloseBtn">✕</button>
+      </div>
+      <div class="sw-body">
+        <div class="sw-section">
+          <h3>Workspace</h3>
+          <div class="sw-row">
+            <div><label>Measurement unit</label><div class="sw-hint">Applies to every field in the tool</div></div>
+            <div class="unit-toggle" id="settingsUnitToggle">
+              <button data-u="cm" class="active">cm</button>
+              <button data-u="in">in</button>
+            </div>
+          </div>
+          <div class="sw-row">
+            <div><label>Snap to grid/points</label><div class="sw-hint">Toggle while drawing or editing</div></div>
+            <div class="unit-toggle" id="settingsSnapToggle"><button id="settingsSnapBtn" class="active">On</button></div>
+          </div>
+        </div>
+        <div class="sw-section">
+          <h3>New notch defaults</h3>
+          <div class="sw-row">
+            <div><label>Default shape</label><div class="sw-hint">Used when you open the Notch tool</div></div>
+            <div class="unit-toggle" id="settingsNotchTypeToggle">
+              <button data-nt="v" class="active">V</button>
+              <button data-nt="i">I</button>
+            </div>
+          </div>
+          <div class="sw-row">
+            <div><label>Default depth</label><div class="sw-hint" id="settingsNotchDepthUnit">cm</div></div>
+            <input type="number" step="0.01" min="0.01" id="settingsNotchDepth">
+          </div>
+        </div>
+        <div class="sw-section">
+          <h3>About</h3>
+          <div class="sw-row" style="border-top:none">
+            <div class="sw-hint">DRAFT — pattern geometry workspace. A local, in-browser pattern drafting tool: pieces, grading, seams, notches, mirroring, and PDF/DXF/HPGL export.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="workspaceShell">
+    <nav id="fileNav" class="file-nav" aria-label="File menu">
+      <button type="button" class="file-nav-item active" data-fnav="home"><span class="file-nav-icon" aria-hidden="true">⌂</span><span>Home</span></button>
+      <button type="button" class="file-nav-item" data-fnav="blankProject"><span class="file-nav-icon" aria-hidden="true">▤</span><span>Blank Project</span></button>
+      <button type="button" class="file-nav-item" data-fnav="open"><span class="file-nav-icon" aria-hidden="true">▣</span><span>Open</span></button>
+      <button type="button" class="file-nav-item" data-fnav="save"><span class="file-nav-icon" aria-hidden="true">▥</span><span>Save</span></button>
+      <button type="button" class="file-nav-item" data-fnav="saveAs"><span class="file-nav-icon" aria-hidden="true">▥</span><span>Save As</span></button>
+      <div class="file-nav-divider" role="presentation"></div>
+      <button type="button" class="file-nav-item" data-fnav="import"><span class="file-nav-icon" aria-hidden="true">⇣</span><span>Import</span></button>
+      <button type="button" class="file-nav-item" data-fnav="export"><span class="file-nav-icon" aria-hidden="true">⇡</span><span>Export</span></button>
+      <div class="file-nav-divider" role="presentation"></div>
+      <button type="button" class="file-nav-item" data-fnav="print"><span class="file-nav-icon" aria-hidden="true">⎙</span><span>Print</span></button>
+    </nav>
+    <div id="workspaceBody" class="workspace-body workspace-body--hub">
+      <div id="homeHub" class="home-hub">
+        <div class="home-hub-main">
+          <h1 class="home-hub-title" id="homeHubTitle">Home</h1>
+          <section class="home-hub-section">
+            <h2 class="home-hub-section-title">New Project</h2>
+            <div id="homeTemplates" class="home-templates"></div>
+          </section>
+          <section class="home-hub-section home-hub-section--grow" id="homeRecentSection">
+            <div class="home-hub-section-head">
+              <h2 class="home-hub-section-title">Recent Files</h2>
+              <label class="home-recent-search">
+                <span class="hdr-search-icon" aria-hidden="true">⌕</span>
+                <input type="search" id="homeRecentSearch" placeholder="Search recent files…" autocomplete="off">
+              </label>
+            </div>
+            <div class="home-recent-table-wrap">
+              <table class="home-recent-table" id="homeRecentTable">
+                <thead><tr><th>Name</th><th>Path</th><th>Last Modified</th><th>Size</th></tr></thead>
+                <tbody id="homeRecentBody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+        <aside class="home-hub-side" id="homeFileInfo" aria-label="File information"></aside>
+      </div>
+      <div id="workspaceRoot">
+  <div id="main">
+    <div id="sideToolbar" aria-label="Tools">
+      <div id="sideToolbarGrid"></div>
+    </div>
+    <div class="resizer" id="toolbarResizer" title="Drag to resize tool column"></div>
+    <button type="button" id="toolbarHandle" class="side-handle" title="Hide/show tools">‹</button>
+    <div id="canvas-area">
+      <div id="rulerCorner" aria-hidden="true"></div>
+      <div id="rulerTop" class="canvas-ruler canvas-ruler--top" aria-hidden="true"></div>
+      <div id="rulerLeft" class="canvas-ruler canvas-ruler--left" aria-hidden="true"></div>
+      <div id="canvas-wrap">
+        <div id="canvas-viewport">
+          <svg id="stage" preserveAspectRatio="xMinYMin meet"></svg>
+        </div>
+      </div>
+    </div>
+    <button id="panelHandle" class="side-handle" title="Hide/show properties">›</button>
+    <div class="resizer" id="panelResizer" title="Drag to resize"></div>
+    <div id="panel">
+      <div class="right-panel-tabs" role="tablist">
+        <button type="button" class="rpanel-tab active" data-rpanel="properties" role="tab">Properties</button>
+        <button type="button" class="rpanel-tab" data-rpanel="grading" role="tab">Grading</button>
+        <button type="button" class="rpanel-tab" data-rpanel="pieces" role="tab">Piece List</button>
+      </div>
+      <div id="panelBody"></div>
+    </div>
+  </div>
+  <div id="status">
+    <div class="status-zone status-coords">
+      <span class="lbl">X:</span><span class="coord" id="statX">0.0</span>
+      <span class="status-coord-unit" id="statCoordUnit">cm</span>
+      <span class="lbl">Y:</span><span class="coord" id="statY">0.0</span>
+      <span class="status-coord-unit status-coord-unit--y" id="statCoordUnit2">cm</span>
+    </div>
+    <div class="status-zone status-tool">
+      <span class="lbl">Tool</span>
+      <span class="tool-name" id="statTool">select</span>
+    </div>
+    <div class="status-zone status-sel" id="statSel">No selection</div>
+    <div class="status-zone status-meta" id="statSnap">Snap: ON</div>
+    <div class="status-zone status-meta" id="statGrid">Grid: 0.5 cm</div>
+    <div class="status-zone status-meta" id="statUnits">Units: cm</div>
+    <div class="status-zone status-zoom">
+      <button type="button" class="status-zoom-btn" data-act="zoomOut" title="Zoom out">−</button>
+      <input type="range" id="statusZoomSlider" min="25" max="200" value="100" title="Zoom level">
+      <span class="status-zoom-pct" data-zoom-pct>100%</span>
+      <button type="button" class="status-zoom-btn" data-act="zoomIn" title="Zoom in">+</button>
+    </div>
+  </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="lib/jspdf.umd.min.js" onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js'"></script>
+<script src="supabase-config.js"></script>
+<script src="js/clipper.js"></script>
+<script src="js/draft-app.js?v=20261202gridfill"></script>
+<script async src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</body>
+</html>

@@ -1,0 +1,120 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>WinCadSolution</AssemblyName>
+    <RootNamespace>WinCadSolution.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Version>1.0.0</Version>
+    <Company>Win CAD Solution</Company>
+    <Product>WCS CAD — Apparel CAD</Product>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <WwwEmbedRoot>$(MSBuildProjectDirectory)\obj\$(Configuration)\$(TargetFramework)\wwwroot-release</WwwEmbedRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>
+
+  <!-- Debug: readable wwwroot beside the .exe. Release: embedded production wwwroot only (no loose UI, no draft-app.js). -->
+  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+  </ItemGroup>
+
+  <!-- Debug: embed + copy loose wwwroot. Release: embed only after BuildFrontendRelease (see EmbedReleaseWwwRoot). -->
+  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
+    <_WwwFileDev Include="wwwroot\**\*" />
+    <EmbeddedResource Include="@(_WwwFileDev)">
+      <LogicalName>wwwroot/$([System.String]::Copy('%(RecursiveDir)').Replace('\','/'))%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <Content Include="@(_WwwFileDev)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
+  <Target Name="BuildFrontendRelease" BeforeTargets="BeforeBuild"
+          Condition="'$(Configuration)' == 'Release'"
+          DependsOnTargets="GenerateToolIcons">
+    <PropertyGroup>
+      <_RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..'))</_RepoRoot>
+      <_WwwEmbedRootFull>$([System.IO.Path]::GetFullPath('$(WwwEmbedRoot)'))</_WwwEmbedRootFull>
+      <_NpmBuild>npm run build:frontend --prefix &quot;$(_RepoRoot)&quot; -- --out &quot;$(_WwwEmbedRootFull)&quot;</_NpmBuild>
+    </PropertyGroup>
+    <MakeDir Directories="$(_WwwEmbedRootFull)" />
+    <Error Condition="!Exists('$(_RepoRoot)\package.json')"
+           Text="Release build requires WinCadSolution/package.json. Run: npm install in WinCadSolution." />
+    <Exec Condition="!Exists('$(_RepoRoot)\node_modules\terser')"
+          Command="npm install --prefix &quot;$(_RepoRoot)&quot; --no-audit --no-fund"
+          IgnoreExitCode="false" />
+    <Exec Command="$(_NpmBuild)" IgnoreExitCode="false" />
+    <Error Condition="!Exists('$(_WwwEmbedRootFull)\index.html')"
+           Text="Frontend release build did not produce $(_WwwEmbedRootFull)\index.html" />
+    <Error Condition="Exists('$(_WwwEmbedRootFull)\js\draft-app.js')"
+           Text="Release wwwroot must not contain readable draft-app.js" />
+  </Target>
+
+  <!-- Embed production wwwroot after npm staging (evaluation-time globs miss files created in BuildFrontendRelease). -->
+  <Target Name="EmbedReleaseWwwRoot" AfterTargets="BuildFrontendRelease" BeforeTargets="CoreCompile"
+          Condition="'$(Configuration)' == 'Release'">
+    <PropertyGroup>
+      <_WwwEmbedRootFull>$([System.IO.Path]::GetFullPath('$(WwwEmbedRoot)'))</_WwwEmbedRootFull>
+    </PropertyGroup>
+    <ItemGroup>
+      <_WwwRel Include="$(WwwEmbedRoot)\**\*"
+                Exclude="$(WwwEmbedRoot)\js\draft-app.js;$(WwwEmbedRoot)\**\.tool-icons.stamp;$(WwwEmbedRoot)\README.md" />
+      <EmbeddedResource Include="@(_WwwRel)">
+        <LogicalName>wwwroot/$([System.String]::Copy('%(RecursiveDir)').Replace('\','/'))%(Filename)%(Extension)</LogicalName>
+      </EmbeddedResource>
+    </ItemGroup>
+    <Error Condition="!Exists('$(_WwwEmbedRootFull)\js\wcs-app.js')"
+           Text="Release wwwroot missing js\wcs-app.js (must include bundled clipper + CAD app)." />
+  </Target>
+
+  <Target Name="SyncUiIcons" BeforeTargets="BeforeBuild">
+    <PropertyGroup>
+      <UiIconScript>$(MSBuildProjectDirectory)\..\..\scripts\convert-ui-icons.py</UiIconScript>
+    </PropertyGroup>
+    <Exec Command="python &quot;$(UiIconScript)&quot;" Condition="Exists('$(UiIconScript)')" IgnoreExitCode="true" />
+  </Target>
+
+  <PropertyGroup>
+    <UiToolIconScript>$(MSBuildProjectDirectory)\..\..\scripts\generate-tool-icons.mjs</UiToolIconScript>
+    <ToolIconStamp>$(MSBuildProjectDirectory)\wwwroot\images\.tool-icons.stamp</ToolIconStamp>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ToolIconInputs Include="$(UiToolIconScript)" />
+    <ToolIconInputs Include="$(MSBuildProjectDirectory)\wwwroot\js\draft-app.js" />
+    <ToolIconInputs Include="$(MSBuildProjectDirectory)\wwwroot\css\app.css" />
+    <ToolIconInputs Include="$(MSBuildProjectDirectory)\..\..\scripts\handcrafted-icons\**\*"
+                     Condition="Exists('$(MSBuildProjectDirectory)\..\..\scripts\handcrafted-icons')" />
+  </ItemGroup>
+
+  <Target Name="GenerateToolIcons" BeforeTargets="BeforeBuild"
+          Inputs="@(ToolIconInputs)"
+          Outputs="$(ToolIconStamp)"
+          Condition="Exists('$(UiToolIconScript)') And Exists('$(MSBuildProjectDirectory)\wwwroot\js\draft-app.js')">
+    <Exec Command="node &quot;$(UiToolIconScript)&quot;" IgnoreExitCode="false" />
+  </Target>
+
+  <!-- Customer publish: no XML docs, no PDBs, no stray loose wwwroot -->
+  <Target Name="StripReleasePublishArtifacts" AfterTargets="Publish" Condition="'$(Configuration)' == 'Release'">
+    <ItemGroup>
+      <_StripPublish Include="$(PublishDir)**\*.pdb" />
+      <_StripPublish Include="$(PublishDir)**\Microsoft.Web.WebView2*.xml" />
+      <_LooseWww Include="$(PublishDir)wwwroot\**\*" Condition="Exists('$(PublishDir)wwwroot')" />
+    </ItemGroup>
+    <Delete Files="@(_StripPublish)" ContinueOnError="true" />
+    <RemoveDir Directories="$(PublishDir)wwwroot" Condition="Exists('$(PublishDir)wwwroot')" ContinueOnError="true" />
+  </Target>
+
+</Project>
