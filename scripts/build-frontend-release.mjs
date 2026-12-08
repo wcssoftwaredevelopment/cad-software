@@ -23,7 +23,11 @@ const OUT_DIR =
     ? args[outIdx + 1]
     : join(ROOT, "src", "WinCadSolution.App", "obj", "Release", "net8.0-windows", "wwwroot-release");
 
-const SKIP_OBF = process.env.WCS_SKIP_OBFUSCATION === "1" || args.includes("--skip-obfuscate");
+// Obfuscation has broken theme locals (ui/wcsUi) in WebView2 — minify only for stable Release builds.
+const SKIP_OBF =
+  process.env.WCS_ENABLE_OBFUSCATION === "1"
+    ? false
+    : process.env.WCS_SKIP_OBFUSCATION === "1" || args.includes("--skip-obfuscate") || true;
 
 const EXCLUDE_NAMES = new Set(["README.md", ".tool-icons.stamp", "draft-app.js"]);
 const EXCLUDE_EXT = new Set([".map"]);
@@ -67,7 +71,11 @@ function patchIndexHtml(html) {
 async function buildCadBundle(sourceCode) {
   const terserOut = await minifyJs(sourceCode, {
     compress: { drop_console: false, passes: 2 },
-    mangle: { safari10: true },
+    mangle: {
+      safari10: true,
+      // Never emit a top-level helper named `ui` (was confused with theme locals / broke WebView2).
+      reserved: ["wcsUi", "uiColors", "ClipperLib", "ui"],
+    },
     format: { comments: false },
   });
   if (!terserOut.code) throw new Error("Terser failed on draft-app.js");
@@ -82,7 +90,7 @@ async function buildCadBundle(sourceCode) {
     identifierNamesGenerator: "hexadecimal",
     numbersToExpressions: false,
     renameGlobals: false,
-    reservedNames: ["^ClipperLib$"],
+    reservedNames: ["^ClipperLib$", "^uiColors$", "^wcsUi$", "^svgTheme$", "^buildMarkerLayoutSvgContent$"],
     reservedStrings: ["ClipperLib", "ClipperOffset", "PolyType", "JoinType", "EndType", "ClipType"],
     selfDefending: false,
     simplify: true,

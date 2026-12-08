@@ -15,6 +15,8 @@ internal static class EmbeddedWwwRoot
 {
 
     private const string LogicalPrefix = "wwwroot/";
+    /// <summary>Bump when embedded UI changes so stale %LocalAppData%\WinCadSolution\ui-cache is replaced.</summary>
+    private const string UiCacheVersion = "20251206-marquee-btn-cutline";
 
 
 
@@ -101,7 +103,7 @@ internal static class EmbeddedWwwRoot
         var asmTicks = !string.IsNullOrEmpty(asmPath) && File.Exists(asmPath)
             ? File.GetLastWriteTimeUtc(asmPath).Ticks
             : 0L;
-        var buildStamp = $"{exeTicks}:{asmTicks}:{PathToResource.Count}";
+        var buildStamp = $"{UiCacheVersion}:{exeTicks}:{asmTicks}:{PathToResource.Count}";
         var cacheRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "WinCadSolution",
