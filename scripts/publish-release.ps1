@@ -9,9 +9,11 @@ Push-Location $Root
 try {
   if (-not (Test-Path "node_modules\terser")) {
     npm install --no-audit --no-fund
+    if ($LASTEXITCODE -ne 0) { throw "npm install failed with exit code $LASTEXITCODE" }
   }
 
   dotnet publish $Proj -c Release -p:PublishProfile=win-x64-release
+  if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
   if (Test-Path $PublishOut) {
     Get-ChildItem -Path $PublishOut -Recurse -Include *.pdb, *.xml -ErrorAction SilentlyContinue | Remove-Item -Force

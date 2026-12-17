@@ -35,7 +35,8 @@ public partial class App : Application
             if (string.IsNullOrWhiteSpace(arg) || arg.StartsWith('-'))
                 continue;
             var path = arg.Trim('"');
-            if (!path.EndsWith(".wcs", StringComparison.OrdinalIgnoreCase))
+            if (!path.EndsWith(".wcsp", StringComparison.OrdinalIgnoreCase) &&
+                !path.EndsWith(".wcs", StringComparison.OrdinalIgnoreCase))
                 continue;
             if (!File.Exists(path))
                 continue;

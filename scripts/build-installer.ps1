@@ -28,6 +28,7 @@ if (-not $Iscc) {
 if ($Iscc) {
     Write-Host "Building installer with Inno Setup..."
     & $Iscc $Iss
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
     $setup = Get-ChildItem $InstallerDir -Filter "WcsCadSetup-*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($setup) {
         Write-Host ""
@@ -39,7 +40,7 @@ if ($Iscc) {
 }
 
 # Fallback: ZIP + admin install script (no Inno Setup required)
-$ZipName = "WcsCad-1.0.0-win-x64.zip"
+$ZipName = "WcsCad-2.00-win-x64.zip"
 $ZipPath = Join-Path $InstallerDir $ZipName
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 Compress-Archive -Path (Join-Path $PublishDir "*") -DestinationPath $ZipPath -Force
@@ -51,7 +52,7 @@ Run the app now (portable):
   $PublishDir\WinCadSolution.exe
 
 Prerequisites on the PC:
-  - .NET 8 Desktop Runtime: https://dotnet.microsoft.com/download/dotnet/8.0
+  - .NET 8 Desktop Runtime is bundled (no separate .NET download needed)
   - Microsoft Edge WebView2 Runtime (usually preinstalled on Windows 11)
 
 Installer options:

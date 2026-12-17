@@ -16,7 +16,7 @@ internal static class EmbeddedWwwRoot
 
     private const string LogicalPrefix = "wwwroot/";
     /// <summary>Bump when embedded UI changes so stale %LocalAppData%\WinCadSolution\ui-cache is replaced.</summary>
-    private const string UiCacheVersion = "20251206-marquee-btn-cutline";
+    private const string UiCacheVersion = "20261215-v200-icons";
 
 
 

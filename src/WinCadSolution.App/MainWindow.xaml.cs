@@ -208,7 +208,10 @@ public partial class MainWindow : Window
                     }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
                     break;
                 case "saveWcs":
-                    await SaveWcsAsync(root);
+                    await SaveFileFromWebAsync(root, isWcsProject: true);
+                    break;
+                case "exportFile":
+                    await SaveFileFromWebAsync(root, isWcsProject: false);
                     break;
                 case "openWcs":
                     await OpenWcsAsync();
@@ -244,7 +247,15 @@ public partial class MainWindow : Window
         try
         {
             var content = await File.ReadAllTextAsync(path);
-            PostToPage(new { type = "openWcsContent", content });
+            var info = new FileInfo(path);
+            PostToPage(new
+            {
+                type = "openWcsContent",
+                content,
+                fileName = Path.GetFileName(path),
+                filePath = EnsureTrailingSlash(Path.GetDirectoryName(path)),
+                sizeBytes = info.Exists ? info.Length : (long?)null
+            });
             Title = $"Win CAD Solution — {Path.GetFileName(path)}";
         }
         catch (Exception ex)
@@ -254,30 +265,63 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task SaveWcsAsync(JsonElement root)
+    private async Task SaveFileFromWebAsync(JsonElement root, bool isWcsProject)
     {
         if (!root.TryGetProperty("content", out var contentEl)) return;
         var content = contentEl.GetString() ?? "";
-        const int maxWcsBytes = 64 * 1024 * 1024;
-        if (content.Length > maxWcsBytes)
+        const int maxBytes = 64 * 1024 * 1024;
+        if (content.Length > maxBytes)
         {
-            MessageBox.Show("Project file is too large to save.", "Win CAD Solution",
+            MessageBox.Show("File is too large to save.", "Win CAD Solution",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
         var suggested = root.TryGetProperty("suggestedName", out var nameEl)
-            ? nameEl.GetString() ?? "pattern.wcs" : "pattern.wcs";
+            ? nameEl.GetString() ?? (isWcsProject ? "pattern.wcsp" : "pattern-export")
+            : (isWcsProject ? "pattern.wcsp" : "pattern-export");
+        var title = root.TryGetProperty("title", out var titleEl)
+            ? titleEl.GetString() ?? "Save file"
+            : (isWcsProject ? "Save pattern project" : "Export file");
+        var filter = root.TryGetProperty("filter", out var filterEl)
+            ? filterEl.GetString() ?? "All files (*.*)|*.*"
+            : (isWcsProject ? "Win CAD project (*.wcsp)|*.wcsp|All files (*.*)|*.*" : "All files (*.*)|*.*");
+        var defaultExt = root.TryGetProperty("defaultExt", out var extEl)
+            ? extEl.GetString() ?? ""
+            : (isWcsProject ? ".wcsp" : "");
+        var isBase64 = root.TryGetProperty("isBase64", out var b64El) && b64El.ValueKind == JsonValueKind.True;
+
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
-            Title = "Save pattern project",
-            Filter = "Win CAD project (*.wcs)|*.wcs|All files (*.*)|*.*",
-            DefaultExt = ".wcs",
+            Title = title,
+            Filter = filter,
+            DefaultExt = defaultExt,
             FileName = suggested,
             AddExtension = true
         };
+        Activate();
         if (dlg.ShowDialog(this) != true) return;
-        await File.WriteAllTextAsync(dlg.FileName, content);
-        Title = $"Win CAD Solution — {Path.GetFileName(dlg.FileName)}";
+        if (isBase64)
+        {
+            var bytes = Convert.FromBase64String(content);
+            await File.WriteAllBytesAsync(dlg.FileName, bytes);
+        }
+        else
+        {
+            await File.WriteAllTextAsync(dlg.FileName, content);
+        }
+        if (isWcsProject)
+        {
+            var fileName = Path.GetFileName(dlg.FileName);
+            var info = new FileInfo(dlg.FileName);
+            Title = $"Win CAD Solution — {fileName}";
+            PostToPage(new
+            {
+                type = "wcsSaved",
+                fileName,
+                filePath = EnsureTrailingSlash(Path.GetDirectoryName(dlg.FileName)),
+                sizeBytes = info.Exists ? info.Length : (long?)null
+            });
+        }
     }
 
     private async Task OpenWcsAsync()
@@ -285,21 +329,36 @@ public partial class MainWindow : Window
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
             Title = "Open pattern project",
-            Filter = "Win CAD project (*.wcs)|*.wcs|JSON (*.json)|*.json|All files (*.*)|*.*",
-            DefaultExt = ".wcs"
+            Filter = "Win CAD project (*.wcsp;*.wcs)|*.wcsp;*.wcs|JSON (*.json)|*.json|All files (*.*)|*.*",
+            DefaultExt = ".wcsp"
         };
         if (dlg.ShowDialog(this) != true) return;
         try
         {
             var content = await File.ReadAllTextAsync(dlg.FileName);
-            PostToPage(new { type = "openWcsContent", content });
-            Title = $"Win CAD Solution — {Path.GetFileName(dlg.FileName)}";
+            var fileName = Path.GetFileName(dlg.FileName);
+            var info = new FileInfo(dlg.FileName);
+            PostToPage(new
+            {
+                type = "openWcsContent",
+                content,
+                fileName,
+                filePath = EnsureTrailingSlash(Path.GetDirectoryName(dlg.FileName)),
+                sizeBytes = info.Exists ? info.Length : (long?)null
+            });
+            Title = $"Win CAD Solution — {fileName}";
         }
         catch (Exception ex)
         {
             MessageBox.Show($"Could not open:\n{ex.Message}", "Win CAD Solution",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
+    }
+
+    private static string EnsureTrailingSlash(string? dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return "";
+        return dir.EndsWith(Path.DirectorySeparatorChar) ? dir : dir + Path.DirectorySeparatorChar;
     }
 
     private void PostToPage(object payload)

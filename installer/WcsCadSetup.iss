@@ -4,7 +4,7 @@
 #define MyAppName "WCS CAD"
 #define MyAppPublisher "Win CAD Solution"
 #define MyAppExeName "WinCadSolution.exe"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.00"
 #define PublishDir "..\publish\win-x64-release"
 
 [Setup]

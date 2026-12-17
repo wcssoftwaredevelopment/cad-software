@@ -1,0 +1,2 @@
+[functions.account-notifications]
+verify_jwt = false

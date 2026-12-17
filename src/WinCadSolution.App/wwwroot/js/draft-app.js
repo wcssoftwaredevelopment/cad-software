@@ -8,7 +8,8 @@
   }
   const SVGNS = 'http://www.w3.org/2000/svg';
   const VIEW_W = 15000, VIEW_H = 10500;
-  let view = {x:0, y:0, w:VIEW_W, h:VIEW_H};
+  const DEFAULT_VIEW_W = PX_PER_CM * 42, DEFAULT_VIEW_H = PX_PER_CM * 28;
+  let view = {x:0, y:0, w:DEFAULT_VIEW_W, h:DEFAULT_VIEW_H};
   let undoStack = [], redoStack = [], lastSnapshot = null;
   let documentName = 'Untitled.wcs';
   let rightPanelTab = 'properties';
@@ -20,16 +21,24 @@
     const el = document.getElementById('appDocTitle');
     if(el) el.textContent = name;
   }
+  function baseDraftView(){
+    return matchViewToStageAspect({x:0, y:0, w:DEFAULT_VIEW_W, h:DEFAULT_VIEW_H});
+  }
+  function currentZoomPercent(){
+    const refW = baseDraftView().w || DEFAULT_VIEW_W;
+    return Math.max(1, Math.round(100 * refW / Math.max(1, view.w)));
+  }
   function syncZoomSlider(){
-    const pct = Math.max(25, Math.min(200, Math.round(100 * VIEW_W / view.w)));
+    const pct = Math.max(25, Math.min(200, currentZoomPercent()));
     const sl = document.getElementById('statusZoomSlider');
     if(sl) sl.value = String(pct);
   }
   function setZoomFromPercent(pct){
     const p = Math.max(25, Math.min(200, +pct || 100));
     const scale = 100 / p;
+    const ref = baseDraftView();
     const cx = view.x + view.w/2, cy = view.y + view.h/2;
-    const newW = VIEW_W * scale, newH = VIEW_H * scale;
+    const newW = ref.w * scale, newH = ref.h * scale;
     view = {x: cx - newW/2, y: cy - newH/2, w: newW, h: newH};
     applyView();
   }
@@ -76,7 +85,7 @@
 
   function zoomFitAll(){
     const bb = patternContentBoundsPx();
-    if(!bb){ view={x:0,y:0,w:VIEW_W,h:VIEW_H}; applyView(); return; }
+    if(!bb){ viewFromOriginCm(42, 28); return; }
     const pad = cmToPx(3);
     const margin = cmToPx(2);
     const contentW = Math.max(cmToPx(1), bb.w + pad*2);
@@ -117,10 +126,19 @@
     state.traceImage = null;
     state.selectedShapeId = null;
     state.selectedPointIndex = null;
+    state.gradeSizes = makeDefaultGradeSizes();
+    state.baseSizeIndex = DEFAULT_BASE_SIZE_INDEX;
+    state.selectedGradePoint = null;
+    state.selectedGradeButton = null;
+    state.selectedGradeCutline = null;
+    state.selectedGradeNotch = null;
+    state.gradeMultiCorners = [];
+    state.gradeSelectedSizes = [];
     state.marker.placements = [];
-    view = {x:0,y:0,w:VIEW_W,h:VIEW_H};
+    view = {x:0,y:0,w:DEFAULT_VIEW_W,h:DEFAULT_VIEW_H};
     setDocumentTitle('Untitled.wcs');
-    render();
+    if(workspaceScreen === 'canvas') applyView();
+    else render();
     return true;
   }
   function openBlankProjectWorkspace(){
@@ -130,6 +148,7 @@
     applyWorkspaceScreen();
     syncRibbonTabUi();
     renderChrome();
+    viewFromOriginCm(42, 28);
     render();
   }
   function addVerticalGuide(){
@@ -151,7 +170,7 @@
     if(!stage) return;
     view = matchViewToStageAspect(view);
     stage.setAttribute('viewBox', view.x+' '+view.y+' '+view.w+' '+view.h);
-    const pct = Math.max(1, Math.round(100 * VIEW_W / view.w));
+    const pct = currentZoomPercent();
     document.querySelectorAll('[data-zoom-pct]').forEach(zr=>{ zr.textContent = pct + '%'; });
     syncZoomSlider();
     updateCanvasRulers();
@@ -160,6 +179,26 @@
   function rulerCmLabel(pxCoord){
     const unitPx = state.unit==='in' ? PX_PER_CM*CM_PER_INCH : PX_PER_CM;
     return Math.round(pxCoord/unitPx)+state.unit;
+  }
+  const CLEAN_STEP_LADDER = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500];
+  function pickCleanStep(pxPerUnit, minScreenPx, minUnits){
+    const floor = minUnits || 1;
+    for(const s of CLEAN_STEP_LADDER){
+      if(s >= floor && s * pxPerUnit >= minScreenPx) return s;
+    }
+    return 500;
+  }
+  function adaptiveGridSteps(){
+    const unitPx = state.unit==='in' ? PX_PER_CM*CM_PER_INCH : PX_PER_CM;
+    const stage = getStage();
+    const rect = stage && stage.getBoundingClientRect ? stage.getBoundingClientRect() : null;
+    const stageW = (rect && rect.width > 2) ? rect.width : DEFAULT_VIEW_W;
+    const scalePx = Math.max(0.05, view.w / stageW);
+    const pxPerUnit = unitPx / scalePx;
+    const minorUnits = pickCleanStep(pxPerUnit, 12, 1);
+    const fiveX = minorUnits * 5;
+    let majorUnits = (fiveX * pxPerUnit >= 44) ? fiveX : pickCleanStep(pxPerUnit, 56, minorUnits);
+    return {unitPx, scalePx, pxPerUnit, minorUnits, majorUnits, minorStep: minorUnits * unitPx, majorStep: majorUnits * unitPx};
   }
   /** Pan/zoom viewport with document origin (0,0) at top-left — ruler ticks align to 0, 5, 10… cm. */
   function viewFromOriginCm(visibleWCm, visibleHCm){
@@ -172,24 +211,32 @@
     const corner = document.getElementById('rulerCorner');
     if(!top || !left) return;
     if(corner) corner.textContent = '0'+state.unit;
-    const major = cmToPx(5);
-    const startX = Math.floor(view.x / major) * major;
+    const unitPx = state.unit==='in' ? PX_PER_CM*CM_PER_INCH : PX_PER_CM;
+    const topRect = top.getBoundingClientRect ? top.getBoundingClientRect() : null;
+    const leftRect = left.getBoundingClientRect ? left.getBoundingClientRect() : null;
+    const topW = (topRect && topRect.width > 2) ? topRect.width : DEFAULT_VIEW_W;
+    const leftH = (leftRect && leftRect.height > 2) ? leftRect.height : DEFAULT_VIEW_H;
+    const pxPerUnitX = unitPx * (topW / Math.max(1, view.w));
+    const pxPerUnitY = unitPx * (leftH / Math.max(1, view.h));
+    const majorX = unitPx * pickCleanStep(pxPerUnitX, 52, 1);
+    const majorY = unitPx * pickCleanStep(pxPerUnitY, 36, 1);
+    const startX = Math.floor(view.x / majorX) * majorX;
     const endX = view.x + view.w;
     let tHtml = '';
-    for(let x = startX; x <= endX; x += major){
+    for(let x = startX; x <= endX + 0.01; x += majorX){
       const pct = ((x - view.x) / view.w) * 100;
       if(pct < -1 || pct > 101) continue;
-      const atOrigin = x <= 0.001;
+      const atOrigin = Math.abs(x) < 0.001;
       tHtml += '<span class="ruler-tick'+(atOrigin?' ruler-tick--origin':'')+'" style="left:'+pct+'%">'+rulerCmLabel(x)+'</span>';
     }
     top.innerHTML = tHtml;
-    const startY = Math.floor(view.y / major) * major;
+    const startY = Math.floor(view.y / majorY) * majorY;
     const endY = view.y + view.h;
     let lHtml = '';
-    for(let y = startY; y <= endY; y += major){
+    for(let y = startY; y <= endY + 0.01; y += majorY){
       const pct = ((y - view.y) / view.h) * 100;
       if(pct < -1 || pct > 101) continue;
-      const atOrigin = y <= 0.001;
+      const atOrigin = Math.abs(y) < 0.001;
       lHtml += '<span class="ruler-tick'+(atOrigin?' ruler-tick--origin':'')+'" style="top:'+pct+'%">'+rulerCmLabel(y)+'</span>';
     }
     left.innerHTML = lHtml;
@@ -204,21 +251,39 @@
     const dash = shape.lineDash || 'solid';
     const anchors = ['tl','tc','tr','ml','mc','mr','bl','bc','br'];
     const anchorBtns = anchors.map(a=>'<button type="button" class="anchor-btn'+(state.inspector.anchor===a?' active':'')+'" data-anchor="'+a+'" title="'+a+'"></button>').join('');
-    return '<div class="panel-section"><div class="panel-section-head">Transform</div><div class="panel-section-body">'+
-      '<div class="field-row"><div class="field"><label>X ('+state.unit+')</label><input type="number" step="0.01" id="inspX" value="'+pxToCm(bb.x).toFixed(2)+'"></div>'+
-      '<div class="field"><label>Y ('+state.unit+')</label><input type="number" step="0.01" id="inspY" value="'+pxToCm(bb.y).toFixed(2)+'"></div></div>'+
-      '<div class="field-row"><div class="field"><label>Width</label><input type="number" step="0.01" id="inspW" value="'+pxToCm(bb.w).toFixed(2)+'"></div>'+
-      '<div class="field"><label>Height</label><input type="number" step="0.01" id="inspH" value="'+pxToCm(bb.h).toFixed(2)+'"></div></div>'+
-      '<div class="field"><label>Angle (°)</label><input type="number" step="0.1" id="inspAngle" value="0"></div>'+
-      '<div class="check-row"><input type="checkbox" id="inspMaintain" '+(state.inspector.maintainAspect?'checked':'')+'> Maintain proportion</div>'+
-      '<div class="field"><label>Anchor</label><div class="anchor-grid">'+anchorBtns+'</div></div>'+
+    return '<div class="panel-section">'+
+      '<div class="panel-section-head">Transform</div>'+
+      '<div class="panel-section-body insp-body">'+
+        '<div class="field-row insp-row">'+
+          '<div class="field"><label>X ('+state.unit+')</label><input type="number" step="0.01" id="inspX" value="'+pxToCm(bb.x).toFixed(2)+'"></div>'+
+          '<div class="field"><label>Y ('+state.unit+')</label><input type="number" step="0.01" id="inspY" value="'+pxToCm(bb.y).toFixed(2)+'"></div>'+
+        '</div>'+
+        '<div class="field-row insp-row">'+
+          '<div class="field"><label>Width ('+state.unit+')</label><input type="number" step="0.01" id="inspW" value="'+pxToCm(bb.w).toFixed(2)+'"></div>'+
+          '<div class="field"><label>Height ('+state.unit+')</label><input type="number" step="0.01" id="inspH" value="'+pxToCm(bb.h).toFixed(2)+'"></div>'+
+        '</div>'+
+        '<div class="insp-transform-split">'+
+          '<div class="insp-transform-left">'+
+            '<div class="field"><label>Angle (°)</label><input type="number" step="0.1" id="inspAngle" value="0"></div>'+
+            '<label class="check-row insp-check" for="inspMaintain"><input type="checkbox" id="inspMaintain" '+(state.inspector.maintainAspect?'checked':'')+'><span>Maintain proportion</span></label>'+
+          '</div>'+
+          '<div class="insp-transform-right">'+
+            '<div class="field"><label>Anchor</label><div class="anchor-box"><div class="anchor-grid">'+anchorBtns+'</div></div></div>'+
+          '</div>'+
+        '</div>'+
       '</div></div>'+
-      '<div class="panel-section"><div class="panel-section-head">Appearance</div><div class="panel-section-body">'+
-      '<div class="field"><label>Line color</label><div class="panel-swatch-row"><input type="color" id="inspStroke" value="'+stroke+'"></div></div>'+
-      '<div class="field"><label>Fill color</label><div class="panel-swatch-row"><input type="color" id="inspFill" value="'+fill+'"></div></div>'+
-      '<div class="field"><label>Line type</label><select id="inspLineType"><option value="solid"'+(dash==='solid'?' selected':'')+'>Solid</option><option value="dash"'+(dash==='dash'?' selected':'')+'>Dashed</option><option value="dot"'+(dash==='dot'?' selected':'')+'>Dotted</option></select></div>'+
-      '<div class="field"><label>Line width ('+state.unit+')</label><input type="number" step="0.01" min="0.01" id="inspLineWidth" value="'+pxToCmAbs(sw).toFixed(2)+'"></div>'+
-      '<div class="field"><label>Opacity</label><input type="range" id="inspOpacity" min="0" max="100" value="'+op+'"><div class="insp-opacity-val" style="font-size:10px;color:var(--muted);text-align:right">'+op+'%</div></div>'+
+      '<div class="panel-section">'+
+      '<div class="panel-section-head">Appearance</div>'+
+      '<div class="panel-section-body insp-body">'+
+        '<div class="field-row insp-row">'+
+          '<div class="field"><label>Line color</label><div class="panel-swatch-row"><input type="color" id="inspStroke" value="'+stroke+'"><span class="panel-swatch-hex">'+stroke.toUpperCase()+'</span></div></div>'+
+          '<div class="field"><label>Fill color</label><div class="panel-swatch-row"><input type="color" id="inspFill" value="'+fill+'"><span class="panel-swatch-hex">'+fill.toUpperCase()+'</span></div></div>'+
+        '</div>'+
+        '<div class="field-row insp-row">'+
+          '<div class="field"><label>Line type</label><select id="inspLineType"><option value="solid"'+(dash==='solid'?' selected':'')+'>Solid</option><option value="dash"'+(dash==='dash'?' selected':'')+'>Dashed</option><option value="dot"'+(dash==='dot'?' selected':'')+'>Dotted</option></select></div>'+
+          '<div class="field"><label>Line width ('+state.unit+')</label><input type="number" step="0.01" min="0.01" id="inspLineWidth" value="'+pxToCmAbs(sw).toFixed(2)+'"></div>'+
+        '</div>'+
+        '<div class="field insp-opacity-field"><div class="insp-opacity-head"><label for="inspOpacity">Opacity</label><span class="insp-opacity-val">'+op+'%</span></div><input type="range" id="inspOpacity" min="0" max="100" value="'+op+'"></div>'+
       '</div></div>';
   }
   function uiColors(){
@@ -234,8 +299,11 @@
       accent: s.getPropertyValue('--accent').trim() || '#0d9488',
     };
   }
+  function escHtml(s){
+    return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
   function popupThemeCss(){
-    return ':root{--bg:#eef1f6;--panel:#f5f7fa;--panel-2:#e8ecf4;--line:#d4dae6;--text:#1a2230;--muted:#5c6778;--accent:#2171ed;--on-accent:#ffffff;}';
+    return ':root{--bg:#f4f7f8;--panel:#fafcfd;--panel-2:#eef4f6;--line:#d6e3e6;--text:#1d2e33;--muted:#5d7278;--accent:#22a699;--on-accent:#ffffff;}';
   }
   function recordHistoryIfChanged(){
     // Dragging mutates geometry every mousemove — snapshotting then would freeze WebView2.
@@ -279,6 +347,73 @@
     render();
   }
 
+  // ---------- default grading sizes & project migration ----------
+  const DEFAULT_GRADE_SIZE_NAMES = ['Small', 'Base', 'Big'];
+  const DEFAULT_BASE_SIZE_INDEX = 1;
+  function makeDefaultGradeSizes(){ return DEFAULT_GRADE_SIZE_NAMES.map(name=>({name})); }
+  function isNumericGradeSizeList(sizes){
+    return Array.isArray(sizes)
+      && sizes.length >= 3
+      && sizes.every(size=>size && /^\s*\d+(?:\s*\/\s*\d+)?\s*$/.test(String(size.name||'')));
+  }
+  function collapseLegacyGradeSteps(steps, baseIndex, sizeCount){
+    const getOffset = sizeIndex=>{
+      let dx = 0, dy = 0;
+      const start = sizeIndex > baseIndex ? baseIndex+1 : sizeIndex;
+      const end = sizeIndex > baseIndex ? sizeIndex+1 : baseIndex;
+      const direction = sizeIndex > baseIndex ? 1 : -1;
+      for(let i=start; i<end; i++){
+        const step = Array.isArray(steps) ? steps[i] : null;
+        const stepX = Number(step && step.dx), stepY = Number(step && step.dy);
+        dx += direction * (Number.isFinite(stepX) ? stepX : 0);
+        dy += direction * (Number.isFinite(stepY) ? stepY : 0);
+      }
+      return {dx, dy};
+    };
+    const small = getOffset(0), big = getOffset(sizeCount-1);
+    return [
+      {dx:-small.dx, dy:-small.dy},
+      {dx:0, dy:0},
+      big
+    ];
+  }
+  function migrateLegacyGradeProject(project){
+    if(!project || !isNumericGradeSizeList(project.gradeSizes) || !Array.isArray(project.shapes)) return false;
+    const sizeCount = project.gradeSizes.length;
+    const savedBase = Number.isInteger(project.baseSizeIndex) ? project.baseSizeIndex : DEFAULT_BASE_SIZE_INDEX;
+    const oldBaseIndex = Math.max(0, Math.min(sizeCount-1, savedBase));
+    project.shapes.forEach(shape=>{
+      if(!shape || typeof shape !== 'object') return;
+      if(Array.isArray(shape.pointGrades)){
+        shape.pointGrades = shape.pointGrades.map(steps=>collapseLegacyGradeSteps(steps, oldBaseIndex, sizeCount));
+      }
+      (Array.isArray(shape.buttonPoints) ? shape.buttonPoints : []).forEach(point=>{
+        if(!point || typeof point !== 'object') return;
+        point.pointGrade = collapseLegacyGradeSteps(point.pointGrade, oldBaseIndex, sizeCount);
+      });
+      (Array.isArray(shape.internalLines) ? shape.internalLines : []).forEach(line=>{
+        (Array.isArray(line && line.points) ? line.points : []).forEach(point=>{
+          if(!point || typeof point !== 'object') return;
+          point.pointGrade = collapseLegacyGradeSteps(point.pointGrade, oldBaseIndex, sizeCount);
+        });
+      });
+      (Array.isArray(shape.notches) ? shape.notches : []).forEach(notch=>{
+        if(!notch || typeof notch !== 'object') return;
+        const grades = Array.isArray(notch.distGrade) ? notch.distGrade : [];
+        const small = oldBaseIndex === 0 ? 0 : Number(grades[0] && grades[0].dd);
+        const big = oldBaseIndex === sizeCount-1 ? 0 : Number(grades[sizeCount-1] && grades[sizeCount-1].dd);
+        notch.distGrade = [
+          {dd:Number.isFinite(small) ? small : 0},
+          {dd:0},
+          {dd:Number.isFinite(big) ? big : 0}
+        ];
+      });
+    });
+    project.gradeSizes = makeDefaultGradeSizes();
+    project.baseSizeIndex = DEFAULT_BASE_SIZE_INDEX;
+    return true;
+  }
+
   const state = {
     tool: 'select',
     ribbonToolId: 'select',
@@ -310,10 +445,8 @@
     polygonForm: { sides: 3, radius: 15 },
     insertForm: { distance: 5, angle: 0, mode: 'line', dirRef: 'next' },
     applyForm: { useX:true, useY:true, x:0, y:0 },
-    gradeSizes: [
-      {name:'44/46'}, {name:'48/50'}, {name:'52/54'}, {name:'56/58'}, {name:'60/62'}
-    ],
-    baseSizeIndex: 1,
+    gradeSizes: makeDefaultGradeSizes(),
+    baseSizeIndex: DEFAULT_BASE_SIZE_INDEX,
     selectedGradePoint: null, // index of point being edited in grade tool
     selectedGradeButton: null,
     selectedGradeCutline: null, // {li, pi}
@@ -576,6 +709,18 @@
     const arr=[]; for(let i=i1;i!==i2;i=(i+1)%n) arr.push(i);
     return arr;
   }
+  function offsetRangeEdgeIndices(shape, i1, i2){
+    if(!shape.closed || Math.abs(signedArea(shape.points)) < 1e-9){
+      return seamRangeEdgeIndices(shape, i1, i2);
+    }
+    const n = shape.points.length;
+    const step = signedArea(shape.points) > 0 ? 1 : -1;
+    const edges = [];
+    for(let i=i1; i!==i2; i=(i+step+n)%n){
+      edges.push(step > 0 ? i : (i-1+n)%n);
+    }
+    return edges;
+  }
   function cumulativeGrade(pointGradeArr, sizeIndex, baseIndex){
     let dx=0, dy=0;
     if(sizeIndex > baseIndex){
@@ -762,15 +907,21 @@
     opts = opts || {};
     const inputId = opts.inputId || 'gradeExcludePoint';
     const excluded = gradeEditIsExcluded(shape, opts);
-    return '<div class="field" style="margin-bottom:10px">'+
-      '<label style="display:flex;gap:8px;align-items:flex-start;font-weight:500;cursor:pointer">'+
-      '<input type="checkbox" id="'+inputId+'" '+(excluded?'checked':'')+' style="margin-top:2px"'+
-      (opts.pIdx!=null ? ' data-grade-exclude-corner="'+opts.pIdx+'"' : '')+
-      (opts.cutline ? ' data-grade-exclude-cutline="'+opts.cutline.li+'" data-grade-exclude-cpt="'+opts.cutline.pi+'"' : '')+
-      (opts.buttonIdx!=null ? ' data-grade-exclude-button="'+opts.buttonIdx+'"' : '')+
-      '>'+
-      '<span><b>Exclude from grading</b> — keep this point at the base/sample position on every size (other points still grade).</span></label>'+
-      (excluded ? '<div class="empty-hint" style="margin-top:6px;color:#8fa8ff">Excluded from grading steps: this point has no size steps of its own; dashed outlines still follow the same curve segments as the piece, and move with neighbouring corners.</div>' : '')+
+    const excludeTip = 'Keep this point at the base/sample position on every size (other points still grade). When excluded, this point has no size steps of its own; dashed outlines still follow the same curve segments and move with neighbouring corners.';
+    return '<div class="gr-pin-bar'+(excluded?' is-excluded':'')+'">'+
+      '<div class="gr-pin-meta">'+
+        '<span class="gr-pin-dot" aria-hidden="true"></span>'+
+        '<span class="gr-pin-title">'+(excluded ? 'Pinned at base' : 'Exclude from grading')+'</span>'+
+        panelInfoIcon(excludeTip)+
+      '</div>'+
+      '<label class="gr-switch" for="'+inputId+'" title="Exclude from grading">'+
+        '<input type="checkbox" id="'+inputId+'" '+(excluded?'checked':'')+
+        (opts.pIdx!=null ? ' data-grade-exclude-corner="'+opts.pIdx+'"' : '')+
+        (opts.cutline ? ' data-grade-exclude-cutline="'+opts.cutline.li+'" data-grade-exclude-cpt="'+opts.cutline.pi+'"' : '')+
+        (opts.buttonIdx!=null ? ' data-grade-exclude-button="'+opts.buttonIdx+'"' : '')+
+        '>'+
+        '<span class="gr-switch-track"><span class="gr-switch-thumb"></span></span>'+
+      '</label>'+
       '</div>';
   }
   function pointHasActiveGradeSteps(shape, pi){
@@ -1215,6 +1366,18 @@
       if(p.gradeExcluded) return {x:p.x, y:p.y};
       return gradedInternalLineMarkerPoint(shape, p, p.pointGrade, sizeIndex);
     });
+  }
+  /** Buttons only shift by their own (or glued cut-line partner's) explicit grade rules — never auto-graded by piece bbox or corners. */
+  function gradedButtonPoint(shape, bp, sizeIndex){
+    if(!bp) return {x:0, y:0};
+    if(bp.gradeExcluded) return {x:bp.x, y:bp.y};
+    ensureButtonPointGrades(bp);
+    const partner = gluedPartnerPointGrade(shape, bp, bp.pointGrade);
+    if(partner.excluded) return {x:bp.x, y:bp.y};
+    const pg = ensurePointGradeArray(partner.pg);
+    if(!markerGradeHasOwnRules(pg)) return {x:bp.x, y:bp.y};
+    const g = cumulativeGrade(pg, sizeIndex, state.baseSizeIndex);
+    return {x: bp.x + g.dx, y: bp.y + g.dy};
   }
   /** Cut-line point for baking sized pieces — ignores UI "pin" so lines move with the graded outline. */
   function gradedInternalLineMarkerPoint(shape, p, pointGradeArr, sizeIndex){
@@ -3671,11 +3834,15 @@
     return out.length >= 2 ? out : path;
   }
   function grainlinePanelHTML(){
-    return '<div class="panel-grainline-block">'+
-      panelH2('Grainline', 'Drag either end of the grainline arrow directly on the canvas to rotate or reposition it.')+
-      '<div class="btn-row"><button type="button" class="btn primary" id="resetGrainline">Reset to vertical</button><button type="button" class="btn" id="resetGrainlineH">Reset to horizontal</button></div>'+
-      panelHintIcon('Click a vertex to edit its position and insert points, click a line to convert it between straight and curved (or double‑click an edge), or drag the shape body to move the whole piece.')+
-      '</div>';
+    const grainInfo = panelInfoIcon('Drag either end of the grainline arrow directly on the canvas to rotate or reposition it.');
+    return '<div class="panel-section panel-grainline-card">'+
+      '<div class="panel-section-head panel-section-head--row"><span>Grainline</span>'+grainInfo+'</div>'+
+      '<div class="panel-section-body">'+
+      '<div class="btn-row grainline-btn-row">'+
+        '<button type="button" class="btn primary grainline-btn" id="resetGrainline" title="Reset grainline to vertical"><span class="grainline-ico" aria-hidden="true">↕</span><span>Reset vertical</span></button>'+
+        '<button type="button" class="btn grainline-btn" id="resetGrainlineH" title="Reset grainline to horizontal"><span class="grainline-ico" aria-hidden="true">↔</span><span>Reset horizontal</span></button>'+
+      '</div>'+
+      '</div></div>';
   }
   function toggleShapeEdgeCurve(shape, edgeIndex){
     if(!shape || edgeIndex == null) return;
@@ -3830,8 +3997,10 @@
     if(!source) return '';
     const linked = liveMirrorPartner(source.id);
     if(!linked) return '';
-    return '<div class="divider"></div><div class="empty-hint">This piece has a live mirror: <b>'+linked.label+'</b>. Edit '+source.label+' with the Select tool and the mirror updates automatically. <b>Open full pattern</b> merges both halves into one closed piece (fold line removed).</div>'+
-      '<button type="button" class="btn primary" id="openFullPattern">Open full pattern (merge into one piece)</button>';
+    return panelCardHTML('Live mirror',
+      '<div class="empty-hint">This piece has a live mirror: <b>'+linked.label+'</b>. Edit '+source.label+' with the Select tool and the mirror updates automatically. <b>Open full pattern</b> merges both halves into one closed piece (fold line removed).</div>'+
+      '<button type="button" class="btn primary" id="openFullPattern">Open full pattern (merge into one piece)</button>',
+      {badge: linked.label});
   }
   function runOpenFullPattern(){
     let source = state.mirrorTargetId != null ? shapeById(state.mirrorTargetId) : mirrorToolSourceShape();
@@ -3879,6 +4048,29 @@
   }
   function insertPointAfter(shape, index, newPt, curveSplit){
     const wasCurved = shape.segCurve[index];
+    const seam = shape.edgeSeam[index] != null ? shape.edgeSeam[index] : null;
+    const edgeStart = shape.points[index];
+    const edgeEnd = shape.points[(index+1)%shape.points.length];
+    const splitT = wasCurved && curveSplit && Number.isFinite(curveSplit.t)
+      ? curveSplit.t
+      : (() => {
+        const dx = edgeEnd.x-edgeStart.x, dy = edgeEnd.y-edgeStart.y;
+        const lenSq = dx*dx+dy*dy;
+        return lenSq ? Math.max(0, Math.min(1, ((newPt.x-edgeStart.x)*dx+(newPt.y-edgeStart.y)*dy)/lenSq)) : 0.5;
+      })();
+    (shape.notches||[]).forEach(notch=>{
+      if(notch.edgeIndex===index){
+        const t = Number.isFinite(notch.t) ? notch.t : 0;
+        if(t<=splitT){
+          notch.t = splitT>0 ? t/splitT : 0;
+        } else {
+          notch.edgeIndex = index+1;
+          notch.t = splitT<1 ? (t-splitT)/(1-splitT) : 1;
+        }
+      } else if(notch.edgeIndex>index){
+        notch.edgeIndex++;
+      }
+    });
     const newGrade = emptyPointGrade();
     // Keep undivided edge controls so "Exclude from grading" can restore the pre-insert curve for nesting.
     const originalCtrl = wasCurved
@@ -3887,7 +4079,7 @@
     shape.points.splice(index+1, 0, newPt);
     shape.segCurve.splice(index+1, 0, wasCurved && !!curveSplit);
     shape.segControl.splice(index+1, 0, curveSplit ? curveSplit.rightCtrl : null);
-    shape.edgeSeam.splice(index+1, 0, null);
+    shape.edgeSeam.splice(index+1, 0, seam);
     shape.pointGrades.splice(index+1, 0, newGrade);
     ensureGradePointExcluded(shape);
     shape.pointGradeExcluded.splice(index+1, 0, false);
@@ -3976,6 +4168,11 @@
     }
     state.selectedCutlinePointIndex = null;
   }
+  function mergePointSeamAmounts(before, after){
+    if(before != null && Math.abs(before) > 0.5) return before;
+    if(after != null && Math.abs(after) > 0.5) return after;
+    return null;
+  }
   function deletePointAt(shape, index){
     if(shape.points.length<=2){ state.shapes = state.shapes.filter(s=>s.id!==shape.id); state.selectedShapeId=null; state.selectedPointIndex=null; return; }
     const n = shape.points.length;
@@ -3995,6 +4192,7 @@
       const rpgb = rot(shape.pointGradeBridge, off);
       const rcs = shape.cornerStyles ? rot(shape.cornerStyles, off) : null;
       const rsc = rot(shape.segCurve, off), rsco = rot(shape.segControl, off), res = rot(shape.edgeSeam, off);
+      const mergedSeam = mergePointSeamAmounts(res[n-2], res[n-1]);
       shape.points = rp.slice(0, n-1);
       shape.pointGrades = rpg.slice(0, n-1);
       shape.pointGradeExcluded = rpgx.slice(0, n-1);
@@ -4003,7 +4201,7 @@
       if(rcs) shape.cornerStyles = rcs.slice(0, n-1);
       shape.segCurve = rsc.slice(0, n-2).concat([false]);
       shape.segControl = rsco.slice(0, n-2).concat([null]);
-      shape.edgeSeam = res.slice(0, n-2).concat([null]);
+      shape.edgeSeam = res.slice(0, n-2).concat([mergedSeam]);
     } else if(index===0){
       shape.points = shape.points.slice(1);
       shape.pointGrades = shape.pointGrades.slice(1);
@@ -4040,9 +4238,10 @@
       ensurePointGradeBridge(shape);
       shape.pointGradeBridge.splice(index,1);
       if(shape.cornerStyles) shape.cornerStyles.splice(index,1);
+      const mergedSeam = mergePointSeamAmounts(shape.edgeSeam[index-1], shape.edgeSeam[index]);
       shape.segCurve = shape.segCurve.slice(0,index-1).concat([false]).concat(shape.segCurve.slice(index+1));
       shape.segControl = shape.segControl.slice(0,index-1).concat([null]).concat(shape.segControl.slice(index+1));
-      shape.edgeSeam = shape.edgeSeam.slice(0,index-1).concat([null]).concat(shape.edgeSeam.slice(index+1));
+      shape.edgeSeam = shape.edgeSeam.slice(0,index-1).concat([mergedSeam]).concat(shape.edgeSeam.slice(index+1));
     }
     state.selectedPointIndex = null;
   }
@@ -4101,12 +4300,12 @@
       const q0=lerpPt(p0,p1,t), q1=lerpPt(p1,p2,t), q2=lerpPt(p2,p3,t);
       const r0=lerpPt(q0,q1,t), r1=lerpPt(q1,q2,t);
       const s=lerpPt(r0,r1,t);
-      return {point:s, leftCtrl:[q0,r0], rightCtrl:[r1,q2]};
+      return {point:s, leftCtrl:[q0,r0], rightCtrl:[r1,q2], t};
     } else {
       const p0=a, p1=ctrl, p2=b;
       const q0=lerpPt(p0,p1,t), q1=lerpPt(p1,p2,t);
       const r=lerpPt(q0,q1,t);
-      return {point:r, leftCtrl:q0, rightCtrl:q1};
+      return {point:r, leftCtrl:q0, rightCtrl:q1, t};
     }
   }
 
@@ -4560,26 +4759,18 @@
   function duplicateSelectedShape(){
     const shape = shapeById(state.selectedShapeId);
     if(!shape) return;
+    const addCloneToMarker = shape.closed && (
+      state.tool === 'marker' || state.marker.placements.some(p=>p.shapeId===shape.id)
+    );
     const clone = JSON.parse(JSON.stringify(shape));
     clone.id = uid();
     clone.label = shape.label+' copy';
     const offset = cmToPx(2);
-    clone.points = clone.points.map(p=>({x:p.x+offset,y:p.y+offset}));
-    clone.grainline = clone.grainline ? {a:{x:clone.grainline.a.x+offset,y:clone.grainline.a.y+offset}, b:{x:clone.grainline.b.x+offset,y:clone.grainline.b.y+offset}} : null;
-    clone.segControl = clone.segControl.map(c=>{
-      if(!c) return null;
-      return Array.isArray(c) ? [{x:c[0].x+offset,y:c[0].y+offset},{x:c[1].x+offset,y:c[1].y+offset}] : {x:c.x+offset,y:c.y+offset};
-    });
-    if(clone.internalLines) clone.internalLines.forEach(l=>{
-      l.points = l.points.map(p=>({x:p.x+offset,y:p.y+offset}));
-      if(l.segControl) l.segControl = l.segControl.map(c=>{
-        if(!c) return null;
-        return Array.isArray(c) ? [{x:c[0].x+offset,y:c[0].y+offset},{x:c[1].x+offset,y:c[1].y+offset}] : {x:c.x+offset,y:c.y+offset};
-      });
-    });
+    translateShape(clone, offset, offset);
     delete clone.mirrorOf;
     state.shapes.push(clone);
     state.selectedShapeId = clone.id;
+    if(addCloneToMarker) addPieceToMarker(clone.id, 1);
     render();
   }
   function clearSelectMultiMarkers(){
@@ -4950,7 +5141,7 @@
         html += '<div class="edge-stats-row"><span class="edge-stats-k">Chord (straight)</span>'+
           '<span class="edge-stats-v">'+formatLengthInDisplayUnit(pxToCm(dist(a,b)))+'</span></div>';
       }
-      if(state.gradeSizes.length>1){
+      if(state.gradeSizes.length>1 && !opts.hideNote){
         html += '<p class="edge-stats-note">Per-size lengths and grade rules live in <button type="button" class="btn-link" id="openGradingFromEdge">Grading</button>.</p>';
       }
       html += '</div>';
@@ -5072,17 +5263,45 @@
     const gradeExcluded = gradeEditIsExcluded(shape, {pIdx, buttonIdx: opts.buttonIdx, cutline: opts.cutline});
     const withCopy = !opts || opts.withCopy !== false;
     const cornerOnlyCopy = withCopy && !opts.buttonIdx && !opts.cutline;
-    const allChecked = cornerOnlyCopy && state.gradeSizes.length>0 && state.gradeSizes.every((sz,si)=>state.gradeSelectedSizes.includes(si));
-    let html = gradeExcludePanelHTML(shape, {
+    const totalSizes = state.gradeSizes.length;
+    const selCnt = state.gradeSelectedSizes.length;
+    const allChecked = cornerOnlyCopy && totalSizes>0 && state.gradeSizes.every((sz,si)=>state.gradeSelectedSizes.includes(si));
+    const hasClip = !!state.gradeClipboard;
+    let html = '<div class="gr-editor">';
+    html += gradeExcludePanelHTML(shape, {
       pIdx: opts.cutline || opts.buttonIdx != null ? null : pIdx,
       cutline: opts.cutline,
       buttonIdx: opts.buttonIdx,
       inputId: opts.cutline ? 'gradeExcludeCut'+opts.cutline.li+'-'+opts.cutline.pi
         : (opts.buttonIdx!=null ? 'gradeExcludeBtn'+opts.buttonIdx : 'gradeExcludeCorner'+(pIdx!=null?pIdx:''))
     });
-    html += '<table class="grade-table"><thead><tr>';
-    if(cornerOnlyCopy) html += '<th><input type="checkbox" id="gradeSelectAll" '+(allChecked?'checked':'')+'></th>';
-    html += '<th>Size</th><th>Step X</th><th>Step Y</th><th>Total</th></tr></thead><tbody>';
+    if(cornerOnlyCopy){
+      html += '<div class="gr-toolbar">'+
+        '<button type="button" class="btn gr-copy-btn" id="gradeCopyXY" title="Copy X &amp; Y for selected sizes">Copy ('+selCnt+')</button>'+
+        '<div class="gr-seg" role="group" aria-label="Paste steps">'+
+          '<span class="gr-seg-lbl">Paste</span>'+
+          '<button type="button" class="btn gr-seg-btn" id="gradePasteX" '+(hasClip?'':'disabled')+'>X</button>'+
+          '<button type="button" class="btn gr-seg-btn" id="gradePasteY" '+(hasClip?'':'disabled')+'>Y</button>'+
+          '<button type="button" class="btn primary gr-seg-btn" id="gradePasteXY" '+(hasClip?'':'disabled')+'>XY</button>'+
+        '</div>'+
+      '</div>';
+      if(hasClip){
+        html += '<div class="gr-clip-chip">Clipboard ready · '+Object.keys(state.gradeClipboard).length+' size(s)</div>';
+      }
+    }
+    if(gradeExcluded){
+      html += '<div class="gr-excluded-note">Pinned at base size — step inputs locked</div>';
+    }
+    html += '<div class="gr-matrix'+(gradeExcluded?' is-excluded':'')+'">'+
+      '<div class="gr-matrix-head'+(cornerOnlyCopy?' has-chk':'')+'">';
+    if(cornerOnlyCopy){
+      html += '<span class="gr-mh-chk"><input type="checkbox" id="gradeSelectAll" '+(allChecked?'checked':'')+' title="Select all sizes"></span>';
+    }
+    html += '<span class="gr-mh-size">Size</span>'+
+      '<span class="gr-mh-x"><i class="gr-dot gr-dot--x"></i>Step X</span>'+
+      '<span class="gr-mh-y"><i class="gr-dot gr-dot--y"></i>Step Y</span>'+
+      '<span class="gr-mh-tot">Total</span>'+
+    '</div>';
     state.gradeSizes.forEach((sz,si)=>{
       const g = pointGradeArr[si] || {dx:0,dy:0};
       const isBase = si===state.baseSizeIndex;
@@ -5095,50 +5314,54 @@
         total = cumulativeGrade(pointGradeArr, si, state.baseSizeIndex);
       }
       const checked = state.gradeSelectedSizes.includes(si);
-      html += '<tr style="'+(isBase?'opacity:.55':'')+'">';
-      if(cornerOnlyCopy) html += '<td><input type="checkbox" data-pg-sel="'+si+'" '+(checked?'checked':'')+'></td>';
-      html += '<td style="font-size:11px">'+sz.name+(isBase?' (base)':'')+'</td>'+
-        '<td><input type="number" step="0.1" id="'+gradeStepInputId(pIdx, opts, si, 'dx')+'" data-pg-dx="'+si+'"'+targetAttrs+' value="'+(isBase?0:pxToCm(g.dx).toFixed(2))+'" style="width:50px" '+(isBase||gradeExcluded?'disabled':'')+'></td>'+
-        '<td><input type="number" step="0.1" id="'+gradeStepInputId(pIdx, opts, si, 'dy')+'" data-pg-dy="'+si+'"'+targetAttrs+' value="'+(isBase?0:pxToCm(-g.dy).toFixed(2))+'" style="width:50px" '+(isBase||gradeExcluded?'disabled':'')+'></td>'+
-        '<td style="font-size:10px;color:var(--muted)">'+pxToCm(total.dx).toFixed(1)+', '+pxToCm(-total.dy).toFixed(1)+'</td></tr>';
+      const totX = pxToCm(total.dx), totY = pxToCm(-total.dy);
+      const hasTot = Math.abs(totX) > 0.005 || Math.abs(totY) > 0.005;
+      const totText = totX.toFixed(1)+', '+totY.toFixed(1);
+      const chkHtml = cornerOnlyCopy
+        ? '<span class="gr-mr-chk"><input type="checkbox" data-pg-sel="'+si+'" '+(checked?'checked':'')+' title="Select '+sz.name+'"></span>'
+        : '';
+      if(isBase){
+        html += '<div class="gr-mrow is-base'+(cornerOnlyCopy?' has-chk':'')+(checked?' is-selected':'')+'">'+
+          chkHtml+
+          '<span class="gr-mr-size"><span>'+sz.name+'</span><span class="gr-base-pill">Base</span></span>'+
+          '<span class="gr-mr-base-note">Anchor · '+totText+'</span>'+
+        '</div>';
+      } else {
+        const idX = gradeStepInputId(pIdx, opts, si, 'dx');
+        const idY = gradeStepInputId(pIdx, opts, si, 'dy');
+        html += '<div class="gr-mrow'+(cornerOnlyCopy?' has-chk':'')+(checked?' is-selected':'')+'">'+
+          chkHtml+
+          '<span class="gr-mr-size"><span>'+sz.name+'</span></span>'+
+          '<span class="gr-mr-x"><input type="number" step="0.1" id="'+idX+'" data-pg-dx="'+si+'"'+targetAttrs+' value="'+pxToCm(g.dx).toFixed(2)+'" '+(gradeExcluded?'disabled':'')+'></span>'+
+          '<span class="gr-mr-y"><input type="number" step="0.1" id="'+idY+'" data-pg-dy="'+si+'"'+targetAttrs+' value="'+pxToCm(-g.dy).toFixed(2)+'" '+(gradeExcluded?'disabled':'')+'></span>'+
+          '<span class="gr-mr-tot'+(hasTot?' has-offset':'')+'">'+totText+'</span>'+
+        '</div>';
+      }
     });
-    html += '</tbody></table>';
+    html += '</div>';
     if(cornerOnlyCopy){
-      html += '<div class="empty-hint">Step X/Y is the increment from the <b>neighbouring size</b> in the list (not from base). The Total column is cumulative from base. Nested outlines update as you type.</div>'+
-        '<div class="btn-row"><button class="btn" id="gradeCopyXY">Copy X &amp; Y ('+(state.gradeSelectedSizes.length||'none')+' selected)</button></div>'+
-        '<div class="empty-hint">Tick sizes above (or select all), Copy, click another point, then Paste.</div>'+
-        '<div class="btn-row"><button class="btn" id="gradePasteX" '+(state.gradeClipboard?'':'disabled')+'>Paste X</button>'+
-        '<button class="btn" id="gradePasteY" '+(state.gradeClipboard?'':'disabled')+'>Paste Y</button>'+
-        '<button class="btn primary" id="gradePasteXY" '+(state.gradeClipboard?'':'disabled')+'>Paste XY</button></div>'+
-        (state.gradeClipboard?'<div class="empty-hint">Clipboard holds '+Object.keys(state.gradeClipboard).length+' size(s).</div>':'')+
-        '<div class="divider"></div>'+
-        '<button class="btn" id="applyToAllPoints">Copy this rule to every corner on the piece</button>';
-    } else if(opts.buttonIdx != null){
-      html += '<div class="empty-hint">Same Step X/Y convention as corner grading. With all steps at <b>0</b>, this button follows the nearest <b>corner</b> grade and moves with the piece. Enter steps here only when this button needs a different offset than that corner.</div>'+
-        '<div class="empty-hint" style="margin-top:6px">Coloured X marks on the canvas show each size; a short spoke marks this button&apos;s offset when you add custom steps.</div>';
-    } else {
-      html += '<div class="empty-hint">Same Step X/Y convention as corner grading. Only <b>this</b> cut-line point moves when you add steps here — other points on the line keep their own rules (or follow corners). Curved segments stay curved and bend with their endpoints.</div>'+
-        '<div class="empty-hint" style="margin-top:6px">Points with all steps at 0 follow the nearest <b>corner</b> (or piece proportion). Use <b>Exclude from grading</b> to pin a point at base size. Coloured dashes show each graded size.</div>';
+      html += '<div class="gr-footer">'+
+        '<button type="button" class="btn gr-apply-all-btn" id="applyToAllPoints">Copy rule to all corners</button>'+
+      '</div>';
     }
+    html += '</div>';
     return html;
   }
   function gradeNotchRuleTableHTML(shape, notchIdx){
     const nt = shape.notches[notchIdx];
     if(!nt) return '';
     ensureNotchDistGrades(nt);
-    const baseDistCm = pxToCm(arcLengthPxAtT(shape, nt.edgeIndex, nt.t));
-    let html = '<table class="grade-table"><thead><tr><th>Size</th><th>Adjust this size only</th><th>Distance from edge start</th></tr></thead><tbody>';
+    let html = '<table class="grade-table"><thead><tr><th>Size</th><th class="gt-num">Adjust size</th><th class="gt-tot">From edge</th></tr></thead><tbody>';
     state.gradeSizes.forEach((sz,si)=>{
       const g = nt.distGrade[si] || {dd:0};
       const isBase = si===state.baseSizeIndex;
       const alongCm = pxToCm(notchDistAlongEdgePx(shape, nt, si));
-      html += '<tr style="'+(isBase?'opacity:.55':'')+'">'+
-        '<td style="font-size:11px">'+sz.name+(isBase?' (base)':'')+'</td>'+
-        '<td><input type="number" step="0.1" id="gs-n'+notchIdx+'-dist-'+si+'" data-ng-dist="'+si+'" data-grade-notch="'+notchIdx+'" value="'+(isBase?0:pxToCm(g.dd).toFixed(2))+'" style="width:58px" '+(isBase?'disabled':'')+'></td>'+
-        '<td style="font-size:10px;color:var(--muted)">'+alongCm.toFixed(2)+' '+state.unit+'</td></tr>';
+      html += '<tr class="'+(isBase?'is-base':'')+'">'+
+        '<td class="gt-size"><span>'+sz.name+'</span>'+(isBase?'<span class="gt-base-tag">base</span>':'')+'</td>'+
+        '<td class="gt-num"><input type="number" step="0.1" id="gs-n'+notchIdx+'-dist-'+si+'" data-ng-dist="'+si+'" data-grade-notch="'+notchIdx+'" value="'+(isBase?0:pxToCm(g.dd).toFixed(2))+'" '+(isBase?'disabled':'')+'></td>'+
+        '<td class="gt-tot">'+alongCm.toFixed(2)+' '+state.unit+'</td></tr>';
     });
     html += '</tbody></table>';
-    html += '<div class="empty-hint">Base/sample uses <b>Distance from edge start</b> in the notch form ('+baseDistCm.toFixed(2)+' '+state.unit+'). <b>Adjust this size only</b> moves the notch on <b>that dashed grade line only</b> — other sizes stay unchanged. Leave <b>0</b> to follow corner grading (same proportion along the edge).</div>';
     return html;
   }
   function getGradeEditContext(shape){
@@ -5655,18 +5878,17 @@
       : '<b>Pick points</b> or <b>Alt+click</b> corners to measure. Normal click = grading when pick mode is off.';
     const measureHintGrade = ' The floating result box on the canvas updates when you change grade steps.';
     const measureHintFull = measureHint + measureHintGrade;
-    return '<div class="measure-panel-block measure-panel-block--compact">'+
-      panelH2('Point to point measure', measureHintFull)+
-      '<div class="check-row"><input type="checkbox" id="measureEnabledChk" '+(state.measureEnabled?'checked':'')+'> '+
-      'Enable measure points (Alt+click / Pick points)</div>'+
+    return panelCardHTML('Point to point measure',
+      '<label class="check-row"><input type="checkbox" id="measureEnabledChk" '+(state.measureEnabled?'checked':'')+'> '+
+      '<span>Enable measure points (Alt+click / Pick points)</span></label>'+
       '<div class="btn-row"><button type="button" class="btn'+(armed?' primary':'')+'" id="measurePickBtn">'+
-      (armed?'Click two corners…':'Pick points on canvas')+'</button>'+
+      (armed?'Click two corners…':'Pick points')+'</button>'+
       '<button type="button" class="btn" id="clearMeasure">Clear</button></div>'+
       '<div class="field-row"><div class="field"><label>P1 X</label><input type="number" step="0.1" id="p1x" value="'+pxToCm(p1.x).toFixed(2)+'"></div>'+
       '<div class="field"><label>P1 Y</label><input type="number" step="0.1" id="p1y" value="'+pxToCm(p1.y).toFixed(2)+'"></div></div>'+
       '<div class="field-row"><div class="field"><label>P2 X</label><input type="number" step="0.1" id="p2x" value="'+pxToCm(p2.x).toFixed(2)+'"></div>'+
-      '<div class="field"><label>P2 Y</label><input type="number" step="0.1" id="p2y" value="'+pxToCm(p2.y).toFixed(2)+'"></div></div>'+
-      '</div>';
+      '<div class="field"><label>P2 Y</label><input type="number" step="0.1" id="p2y" value="'+pxToCm(p2.y).toFixed(2)+'"></div></div>',
+      {hint: measureHintFull});
   }
   function toolClearsMeasureSession(resolved){
     return ['draw','trace','trace2','circle','ellipse','polygon','rectangle','marker','blend','mirror','merge','fold',
@@ -5838,11 +6060,12 @@
       y: centerData.point.y - sign * centerData.ny * lengthPx,
     });
     let tip = inward(1);
-    if(shape.closed && shape.points.length >= 3 && !pointInPolygon(tip, shape.points)){
+    const polyPts = (shape.closed && shape.segCurve && shape.segCurve.some(Boolean)) ? buildNetPath(shape) : shape.points;
+    if(shape.closed && polyPts.length >= 3 && !pointInPolygon(tip, polyPts)){
       const alt = inward(-1);
-      if(pointInPolygon(alt, shape.points)) tip = alt;
+      if(pointInPolygon(alt, polyPts)) tip = alt;
     }
-    return {legA, legB, tip, edgeIdx};
+    return {legA, legB, tip, edgeIdx, tA, tB};
   }
   /** After add-dart splits one edge into four, carry seam/grade/notch metadata from the source piece. */
   function applyDartInsertArraysFromSource(src, ns, splitEdgeIdx){
@@ -6937,6 +7160,10 @@
         }
         const edgeShape = target.getAttribute('data-shape-edge');
         if(edgeShape!==null && target.hasAttribute('data-edge-index')){
+          const vertex = pickVertexAtClick(pos, preferUnder);
+          if(vertex && vertex.dist<=cmToPxAbs(1.35)){
+            return {action:'point', shapeId:vertex.shapeId, index:vertex.index};
+          }
           return {action:'edge', shapeId:+edgeShape, edgeIndex:+target.getAttribute('data-edge-index')};
         }
         const body = target.getAttribute('data-shape-body');
@@ -6956,11 +7183,6 @@
     if(bPick && (!vPick || bPick.dist <= vPick.dist + 0.12) && (!clPick || bPick.dist <= clPick.dist + 0.1)){
       return {action:'button', shapeId:bPick.shapeId, index:bPick.index};
     }
-    if(ePick && ePick.dist <= maxE){
-      if(!vPick || vPick.dist > maxV || ePick.dist <= vPick.dist + 0.2){
-        return {action:'edge', shapeId:ePick.shapeId, edgeIndex:ePick.edgeIndex};
-      }
-    }
     if(vPick && vPick.dist <= maxV){
       if(!pieceMoveOnly){
         const sh = shapeById(vPick.shapeId);
@@ -6969,8 +7191,25 @@
       }
       return {action:'point', shapeId:vPick.shapeId, index:vPick.index};
     }
+    if(ePick && ePick.dist <= maxE){
+      return {action:'edge', shapeId:ePick.shapeId, edgeIndex:ePick.edgeIndex};
+    }
     if(bodyPick) return {action:'shape', shapeId:bodyPick.shapeId};
     return null;
+  }
+
+  function resolveDeleteClick(pos, target, altKey){
+    if(target && target.getAttribute){
+      const shapeId = target.getAttribute('data-shape-point');
+      if(shapeId!==null && target.hasAttribute('data-point-index')){
+        return {action:'point', shapeId:+shapeId, index:+target.getAttribute('data-point-index')};
+      }
+    }
+    const vertex = pickVertexAtClick(pos, altKey);
+    if(vertex && vertex.dist<=cmToPxAbs(1.8)){
+      return {action:'point', shapeId:vertex.shapeId, index:vertex.index};
+    }
+    return resolveSelectClick(pos, target, altKey);
   }
 
   function beginSelectShapeDrag(shapeId, pos, opts){
@@ -7298,8 +7537,8 @@
     }
   }
   /**
-   * Flag tab join from a start point on the incoming offset (reference: win_cad_solution.html) —
-   * extend the next edge offset by seamB to a peak, true vertical drop to corner vertex y, then oa2.
+   * Flag tab join from a start point on the incoming offset —
+   * extend the next edge offset backward by seamB to a peak, then follow it into oa2.
    */
   function seamFlagTabJoinPoints(start, oa2, ob2, cornerPt, seamB){
     const dx = oa2.x - ob2.x, dy = oa2.y - ob2.y, len = Math.hypot(dx, dy) || 1;
@@ -7307,8 +7546,7 @@
     if(len <= 0.01 || seamBn <= 0.01) return [start, oa2];
     const dir = {x: dx / len, y: dy / len};
     const peak = {x: oa2.x + dir.x * seamBn, y: oa2.y + dir.y * seamBn};
-    const drop = {x: peak.x, y: cornerPt.y};
-    return [start, peak, drop, oa2];
+    return [start, peak, oa2];
   }
   function seamFlagCornerWithGuide(shape, cornerIdx, ob, oa2, ob2, cornerPt, seamA, seamB){
     const meet = shape && cornerIdx != null ? seamFlagIncomingMeetCornerAxis(shape, cornerIdx, ob, cornerPt) : null;
@@ -8051,7 +8289,7 @@
   function seamRunOpenBoundaryCap(shape, edgeIdx, which, seamPx){
     const t = which === 'start' ? 0 : 1;
     const n = shape.points.length;
-    const cornerIdx = which === 'start' ? edgeIdx : edgeIdx + 1;
+    const cornerIdx = which === 'start' ? edgeIdx : (shape.closed ? (edgeIdx + 1) % n : edgeIdx + 1);
     if(cornerIdx < 0 || cornerIdx >= n) return [];
     const cornerPt = shape.points[cornerIdx];
     const s0 = offsetSampleAt(shape, edgeIdx, t, seamPx);
@@ -8302,33 +8540,95 @@
 
   function renderGrid(){
     const g = svgEl('g', {});
-    const W=VIEW_W, H=VIEW_H;
     const wcsUi = uiColors();
-    const unitPx = state.unit==='in' ? PX_PER_CM*CM_PER_INCH : PX_PER_CM;
-    const pad = unitPx * 3;
-    const x0 = Math.floor((view.x - pad) / unitPx) * unitPx;
-    const x1 = Math.ceil((view.x + view.w + pad) / unitPx) * unitPx;
-    const y0 = Math.floor((view.y - pad) / unitPx) * unitPx;
-    const y1 = Math.ceil((view.y + view.h + pad) / unitPx) * unitPx;
-  // Fill the visible viewport (not only 0..VIEW_W/H), so zoom-fit above y=0 or past the sheet still shows grid.
-    g.appendChild(svgEl('rect', {x:x0, y:y0, width:Math.max(unitPx, x1-x0), height:Math.max(unitPx, y1-y0), fill:wcsUi.canvasFill, 'pointer-events':'none'}));
-    for(let x=x0;x<=x1;x+=unitPx){
-      const major = Math.round(x/unitPx)%5===0;
-      g.appendChild(svgEl('line',{x1:x,y1:y0,x2:x,y2:y1, stroke:major?wcsUi.gridMajor:wcsUi.gridMinor,'stroke-width':major?1:0.6}));
+    const {unitPx, scalePx, minorStep, majorStep, minorUnits, majorUnits} = adaptiveGridSteps();
+    const pad = majorStep;
+    const x0 = Math.floor((view.x - pad) / majorStep) * majorStep;
+    const x1 = Math.ceil((view.x + view.w + pad) / majorStep) * majorStep;
+    const y0 = Math.floor((view.y - pad) / majorStep) * majorStep;
+    const y1 = Math.ceil((view.y + view.h + pad) / majorStep) * majorStep;
+    // app.css applies vector-effect:non-scaling-stroke to svg#stage line, so stroke-width is already in screen px.
+    const swMajor = 1;
+    const swMinor = 0.6;
+    const fontSz = +(9 * scalePx).toFixed(2);
+    g.appendChild(svgEl('rect', {x:x0, y:y0, width:Math.max(majorStep, x1-x0), height:Math.max(majorStep, y1-y0), fill:wcsUi.canvasFill, 'pointer-events':'none'}));
+    for(let x=x0; x<=x1+0.01; x+=minorStep){
+      const u = Math.round(x / unitPx);
+      const major = (u % majorUnits) === 0;
+      g.appendChild(svgEl('line',{x1:x,y1:y0,x2:x,y2:y1, stroke:major?wcsUi.gridMajor:wcsUi.gridMinor,'stroke-width':major?swMajor:swMinor}));
     }
-    for(let y=y0;y<=y1;y+=unitPx){
-      const major = Math.round(y/unitPx)%5===0;
-      g.appendChild(svgEl('line',{x1:x0,y1:y,x2:x1,y2:y, stroke:major?wcsUi.gridMajor:wcsUi.gridMinor,'stroke-width':major?1:0.6}));
+    for(let y=y0; y<=y1+0.01; y+=minorStep){
+      const u = Math.round(y / unitPx);
+      const major = (u % majorUnits) === 0;
+      g.appendChild(svgEl('line',{x1:x0,y1:y,x2:x1,y2:y, stroke:major?wcsUi.gridMajor:wcsUi.gridMinor,'stroke-width':major?swMajor:swMinor}));
     }
-    for(let x=x0;x<=x1;x+=unitPx*5){
-      const t=svgEl('text',{x:x+3,y:Math.max(12,y0+10),fill:wcsUi.gridLabel,'font-size':9}); t.textContent=Math.round(x/unitPx)+state.unit; g.appendChild(t);
+    const topLabelY = Math.max(12 * scalePx, view.y + 12 * scalePx);
+    const leftLabelX = Math.max(4 * scalePx, view.x + 5 * scalePx);
+    for(let x=x0; x<=x1+0.01; x+=majorStep){
+      if(x < view.x - majorStep*0.2 || x > view.x + view.w) continue;
+      const t=svgEl('text',{x:x + 3 * scalePx, y:topLabelY, fill:wcsUi.gridLabel, 'font-size':fontSz});
+      t.textContent = Math.round(x / unitPx) + state.unit;
+      g.appendChild(t);
     }
-    for(let y=Math.max(y0,unitPx*5);y<=y1;y+=unitPx*5){
-      const t=svgEl('text',{x:Math.max(3,x0+4),y:y-2,fill:wcsUi.gridLabel,'font-size':9}); t.textContent=Math.round(y/unitPx); g.appendChild(t);
+    for(let y=Math.max(y0, majorStep); y<=y1+0.01; y+=majorStep){
+      if(y < view.y + 18 * scalePx || y > view.y + view.h) continue;
+      const t=svgEl('text',{x:leftLabelX, y:y - 2 * scalePx, fill:wcsUi.gridLabel, 'font-size':fontSz});
+      t.textContent = Math.round(y / unitPx);
+      g.appendChild(t);
     }
     return g;
   }
 
+  function appendShapeCanvasLabel(g, shape, wcsUi){
+    if(!g || !shape) return;
+    // Skip un-renamed mirror pieces so the source piece's name covers a live-mirrored pattern piece.
+    if((shape.mirrorOf || shape.isMirrorPiece) && !shape.customLabelSet) return;
+    const useHalves = !!(shape.mergeHalves && shape.mergeHalves.length && !shape.customLabelSet);
+    if(useHalves){
+      shape.mergeHalves.forEach(half=>{
+        const c = centroid(half.points);
+        const lbl = svgEl('text',{x:c.x,y:c.y,fill:wcsUi.gridLabel,'font-size':10,'text-anchor':'middle','pointer-events':'none','data-shape-label':shape.id});
+        lbl.textContent = half.label; g.appendChild(lbl);
+      });
+    } else {
+      const c = centroid(shape.points);
+      const lbl = svgEl('text',{x:c.x,y:c.y,fill:wcsUi.gridLabel,'font-size':10,'text-anchor':'middle','pointer-events':'none','data-shape-label':shape.id});
+      lbl.textContent = shape.label; g.appendChild(lbl);
+    }
+    if(shape.pieceInfo && (shape.pieceInfo.fabric || shape.pieceInfo.ply>1 || shape.pieceInfo.cutQty>1) && !useHalves){
+      const c = centroid(shape.points);
+      const info = [shape.pieceInfo.fabric, 'Cut '+(shape.pieceInfo.cutQty||1), 'Ply '+(shape.pieceInfo.ply||1)].filter(Boolean).join(' · ');
+      const lbl2 = svgEl('text',{x:c.x,y:c.y+13,fill:wcsUi.gridLabel,'font-size':8.5,'text-anchor':'middle','pointer-events':'none','data-shape-info':shape.id});
+      lbl2.textContent = info; g.appendChild(lbl2);
+    }
+  }
+  function syncShapeLabelDOM(shape){
+    if(!shape) return;
+    if(svg){
+      const g = svg.querySelector('g[data-shape="'+shape.id+'"]');
+      if(g){
+        const lbls = g.querySelectorAll('[data-shape-label="'+shape.id+'"]');
+        const hasInfoNeed = !!(shape.pieceInfo && (shape.pieceInfo.fabric || shape.pieceInfo.ply>1 || shape.pieceInfo.cutQty>1));
+        const hasInfoEl = !!g.querySelector('[data-shape-info="'+shape.id+'"]');
+        if(lbls.length === 1 && (!hasInfoNeed || hasInfoEl)){
+          lbls[0].textContent = shape.label;
+        } else {
+          lbls.forEach(n=>n.remove());
+          g.querySelectorAll('[data-shape-info="'+shape.id+'"]').forEach(n=>n.remove());
+          appendShapeCanvasLabel(g, shape, uiColors());
+        }
+      }
+    }
+    const panel = document.getElementById('panelBody');
+    if(panel){
+      panel.querySelectorAll('.panel-piece-name').forEach(el=>{ el.textContent = shape.label; });
+      panel.querySelectorAll('[data-piece-title="'+shape.id+'"]').forEach(el=>{ el.textContent = shape.label; });
+      panel.querySelectorAll('[data-pick-shape="'+shape.id+'"] .name').forEach(el=>{
+        el.textContent = shape.label + (shape.closed ? '' : ' (open)');
+      });
+    }
+    updateStatus();
+  }
   // render() rebuilds the side panel's HTML too, which would normally steal focus out of whatever
   // input the user is actively typing in. This wrapper remembers which field (by id) and cursor
   // position was focused, re-renders, then restores both — so a live preview can re-render on every
@@ -8492,7 +8792,7 @@
         ? new Set(seamRangeEdgeIndices(shape, state.seamRange.indices[0], state.seamRange.indices[1]))
         : null;
       const offsetRangeEdgeSet = (state.tool==='offset' && state.offsetSel.shapeId===shape.id && state.offsetSel.rangeIndices.length===2)
-        ? new Set(seamRangeEdgeIndices(shape, state.offsetSel.rangeIndices[0], state.offsetSel.rangeIndices[1]))
+        ? new Set(offsetRangeEdgeIndices(shape, state.offsetSel.rangeIndices[0], state.offsetSel.rangeIndices[1]))
         : null;
       // Mirror axis uses the solid+dotted division overlay (not a thick edge paint) so outside dashes stay clear.
       for(let i=0;i<sc;i++){
@@ -8565,6 +8865,15 @@
             'data-shape-notch':shape.id,'data-notch-index':ni, style:'cursor:pointer'}));
           g.appendChild(svgEl('line',{x1:px,y1:py,x2:px+inx*depthPx,y2:py+iny*depthPx, ...commonAttrs, 'pointer-events':'none'}));
         }
+        if(geo.onSeam){
+          const cut = edgePointAndNormalOutward(shape, nt.edgeIndex, nt.t);
+          const cutInward = notchInwardNormal(shape, nt.edgeIndex, nt.t, cut.nx, cut.ny);
+          const cutD = notchMarkPathD(cut.point.x, cut.point.y, cutInward.nx, cutInward.ny,
+            cut.tx, cut.ty, nt.depth, halfW, type);
+          g.appendChild(svgEl('path',{d:cutD, stroke:'transparent', 'stroke-width':14, fill:'none',
+            'data-shape-notch':shape.id,'data-notch-index':ni, style:'cursor:pointer'}));
+          g.appendChild(svgEl('path',{d:cutD, ...commonAttrs, 'pointer-events':'none'}));
+        }
       });
 
       // grainline (hidden once this piece is part of a mirror pair — the joined piece doesn't need it doubled up)
@@ -8597,26 +8906,7 @@
         });
       }
 
-      // label (skipped for mirrored pieces — the source piece's name already covers the whole pattern piece)
-      if(!shape.mirrorOf && !shape.isMirrorPiece){
-        if(shape.mergeHalves && shape.mergeHalves.length){
-          shape.mergeHalves.forEach(half=>{
-            const c = centroid(half.points);
-            const lbl = svgEl('text',{x:c.x,y:c.y,fill:wcsUi.gridLabel,'font-size':10,'text-anchor':'middle','pointer-events':'none'});
-            lbl.textContent = half.label; g.appendChild(lbl);
-          });
-        } else {
-        const c = centroid(shape.points);
-        const lbl = svgEl('text',{x:c.x,y:c.y,fill:wcsUi.gridLabel,'font-size':10,'text-anchor':'middle','pointer-events':'none'});
-        lbl.textContent = shape.label; g.appendChild(lbl);
-        }
-        if(shape.pieceInfo && (shape.pieceInfo.fabric || shape.pieceInfo.ply>1 || shape.pieceInfo.cutQty>1) && !(shape.mergeHalves && shape.mergeHalves.length)){
-          const c = centroid(shape.points);
-          const info = [shape.pieceInfo.fabric, 'Cut '+(shape.pieceInfo.cutQty||1), 'Ply '+(shape.pieceInfo.ply||1)].filter(Boolean).join(' · ');
-          const lbl2 = svgEl('text',{x:c.x,y:c.y+13,fill:wcsUi.gridLabel,'font-size':8.5,'text-anchor':'middle','pointer-events':'none'});
-          lbl2.textContent = info; g.appendChild(lbl2);
-        }
-      }
+      appendShapeCanvasLabel(g, shape, wcsUi);
 
       // Vertices: closed pieces always show small corner dots (pattern-style). Open lines stay clean
       // unless selected, a point is picked, or View → Show Points is on.
@@ -8692,7 +8982,7 @@
         const clCoincident = (state.tool==='select' || state.tool==='move' || state.tool==='cutline')
           && cutlinePointsNearVertex(shape, p);
         if(vtxPickable && !clCoincident){
-          g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:12,fill:'transparent',
+          g.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:12,fill:'transparent','pointer-events':'all',
             'data-shape-point':shape.id,'data-point-index':idx, style:'cursor:pointer'}));
         }
         if(showDot){
@@ -8798,7 +9088,7 @@
           ? new Set(seamRangeEdgeIndices(shape, state.seamRange.indices[0], state.seamRange.indices[1]))
           : null;
         const offsetRangeEdgeSetTop = (state.tool==='offset' && state.offsetSel.shapeId===shape.id && state.offsetSel.rangeIndices.length===2)
-          ? new Set(seamRangeEdgeIndices(shape, state.offsetSel.rangeIndices[0], state.offsetSel.rangeIndices[1]))
+          ? new Set(offsetRangeEdgeIndices(shape, state.offsetSel.rangeIndices[0], state.offsetSel.rangeIndices[1]))
           : null;
         for(let i=0;i<sc;i++){
           const isSelEdge = state.selectedEdge && state.selectedEdge.shapeId===shape.id && state.selectedEdge.index===i;
@@ -8835,9 +9125,8 @@
       svg.appendChild(g);
     });
 
-    // live preview of the Offset tool's result — updates as the amount changes, so you can see
-    // where the parallel copy will land before committing to it
-    if(state.tool==='offset' && state.offsetSel.shapeId!==null){
+    // Hide the offset preview while picking a range; the selected edges provide the preview.
+    if(state.tool==='offset' && state.offsetSel.shapeId!==null && !state.offsetSel.rangeIndices.length){
       const src = shapeById(state.offsetSel.shapeId);
       if(src){
         const sc = segCount(src);
@@ -8887,10 +9176,12 @@
       if(src && !src.mirrorOf){
         const n = src.points.length;
         const tipIdx = state.dartSel.tipIdx;
-        const legA = src.points[(tipIdx-1+n)%n], tip = src.points[tipIdx], legB = src.points[(tipIdx+1)%n];
-        const d = 'M '+legA.x+' '+legA.y+' L '+tip.x+' '+tip.y+' L '+legB.x+' '+legB.y;
-        svg.appendChild(svgEl('path',{d, fill:'none', stroke:'#7ee6ff','stroke-width':1.6,
-          'stroke-dasharray':'5,4', 'pointer-events':'none'}));
+        const prevEdge = (tipIdx-1+n)%n;
+        const legA = src.points[prevEdge], tip = src.points[tipIdx], legB = src.points[(tipIdx+1)%n];
+        [segmentPathD(src, prevEdge), segmentPathD(src, tipIdx)].forEach(d=>{
+          svg.appendChild(svgEl('path',{d, fill:'none', stroke:'#7ee6ff','stroke-width':1.8,
+            'stroke-dasharray':'5,4', 'pointer-events':'none'}));
+        });
         [legA, legB, tip].forEach(p=>{
           svg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:5,fill:'#7ee6ff',stroke:'#0e0f11','stroke-width':1.2,
             'pointer-events':'none'}));
@@ -9048,12 +9339,15 @@
           const dg = svgEl('g',{});
           const a = pts[0], b = pts.length>=2 ? pts[1] : null;
           if(b){
-            let d = 'M '+a.x+' '+a.y+' L '+b.x+' '+b.y;
+            const edgeIdx = edgeIndexIfVerticesAdjacent(s, idxs[0], idxs[1]);
+            const onCurve = edgeIdx !== null && !!s.segCurve[edgeIdx];
+            const d = onCurve ? segmentPathD(s, edgeIdx) : ('M '+a.x+' '+a.y+' L '+b.x+' '+b.y);
             dg.appendChild(svgEl('path',{d, fill:'none', stroke:'#7c3aed', 'stroke-width':1.5,'stroke-dasharray':'4,3'}));
             dg.appendChild(svgEl('circle',{cx:a.x,cy:a.y,r:4,fill:'#7c3aed'}));
             dg.appendChild(svgEl('circle',{cx:b.x,cy:b.y,r:4,fill:'#7c3aed'}));
+            const ts = onCurve ? distributeEdgeSampleTs(s, edgeIdx, n) : null;
             for(let k=1;k<=n;k++){
-              const p = lerpPt(a,b,k/(n+1));
+              const p = ts ? edgePointAndNormal(s, edgeIdx, ts[k-1]).point : lerpPt(a,b,k/(n+1));
               dg.appendChild(svgEl('circle',{cx:p.x,cy:p.y,r:3,fill:'#a78bfa'}));
             }
           } else {
@@ -9101,19 +9395,20 @@
           lbl.textContent = sz.name; ng.appendChild(lbl);
           appendGradedNotchMarks(ng, base, pts, color, si);
 
-          // preview graded button/internal points for this size too
+          // preview graded button points for this size only when explicitly graded
           (base.buttonPoints||[]).forEach(bp=>{
-            const pos = bp.gradeExcluded ? {x:bp.x, y:bp.y}
-              : gradedInternalLineMarkerPoint(base, bp, bp.pointGrade, si);
+            const pos = gradedButtonPoint(base, bp, si);
+            if(Math.hypot(pos.x - bp.x, pos.y - bp.y) <= 1e-3) return;
             const bx=pos.x, by=pos.y, r=3.5;
             ng.appendChild(svgEl('path',{d:'M '+(bx-r)+' '+(by-r)+' L '+(bx+r)+' '+(by+r)+' M '+(bx+r)+' '+(by-r)+' L '+(bx-r)+' '+(by+r), stroke:color,'stroke-width':1.4,'pointer-events':'none'}));
           });
           if(state.tool==='grade' && state.selectedGradeButton != null && state.selectedShapeId===base.id){
             const bp = base.buttonPoints && base.buttonPoints[state.selectedGradeButton];
             if(bp){
-              const to = bp.gradeExcluded ? {x:bp.x, y:bp.y}
-                : gradedInternalLineMarkerPoint(base, bp, bp.pointGrade, si);
-              ng.appendChild(svgEl('circle',{cx:to.x,cy:to.y,r:4,fill:color,stroke:wcsUi.handleFill,'stroke-width':1,'pointer-events':'none'}));
+              const to = gradedButtonPoint(base, bp, si);
+              if(Math.hypot(to.x - bp.x, to.y - bp.y) > 1e-3){
+                ng.appendChild(svgEl('circle',{cx:to.x,cy:to.y,r:4,fill:color,stroke:wcsUi.handleFill,'stroke-width':1,'pointer-events':'none'}));
+              }
             }
           }
           (base.internalLines||[]).forEach(l=>{
@@ -9597,7 +9892,7 @@
       state.transformSel={shapeId:null,pivotIdx:null,angle:0,scale:100};
     }
     state.filletSel={shapeId:null,pointIdx:null,radius:state.filletSel.radius};
-    state.dartSel={shapeId:null,tipIdx:null,newIdx:null,mode:'transfer',edgeIdx:null,distVal:2,intakeVal:2,lengthVal:8};
+    state.dartSel={shapeId:null,tipIdx:null,newIdx:null,mode:(toolId==='closeDart'?'transfer':'create'),edgeIdx:null,distVal:2,intakeVal:2,lengthVal:8};
     state.buttonSel={shapeId:null,selectedIdx:null,refEdgeIdx:null,travelVal:2};
     state.cutline={shapeId:null,points:[],segCurve:[],curveMode:false};
     state.multiSelect=[];
@@ -9608,7 +9903,7 @@
       activateCanvasDrawTool();
     }
     if(svg) svg.style.cursor = resolved==='pan' ? 'grab' : (PLACE_SHAPE_TOOLS.has(resolved) || resolved==='draw' || DRAG_SHAPE_TOOLS.has(resolved) ? 'crosshair' : '');
-    if(resolved==='marker') state.markerPopupHidden = false;
+    if(resolved==='marker'){ state.markerPopupHidden = false; state.markerPopupPos = null; }
     render();
   }
   const TOOLS = [
@@ -9939,14 +10234,176 @@
     if(t) parent.appendChild(makeRibbonToolBtn(t));
     else { const b = makeRibbonActBtn(id); if(b) parent.appendChild(b); }
   }
+  function makeTemplatePiece(id, label, color, fabric, ptsCm, curveMap, opts){
+    opts = opts || {};
+    const pts = ptsCm.map(([x,y])=>({x: cmToPxAbs(x), y: cmToPxAbs(y)}));
+    const n = pts.length;
+    const segCurve = new Array(n).fill(false);
+    const segControl = new Array(n).fill(null);
+    if(curveMap){
+      Object.keys(curveMap).forEach(k=>{
+        const i = +k;
+        const spec = curveMap[k];
+        if(i>=0 && i<n && Array.isArray(spec) && spec.length===2){
+          segCurve[i] = true;
+          segControl[i] = [
+            {x: cmToPxAbs(spec[0][0]), y: cmToPxAbs(spec[0][1])},
+            {x: cmToPxAbs(spec[1][0]), y: cmToPxAbs(spec[1][1])}
+          ];
+        }
+      });
+    }
+    const shape = {
+      id,
+      label,
+      color,
+      closed: true,
+      independentSelect: true,
+      points: pts,
+      segCurve,
+      segControl,
+      edgeSeam: new Array(n).fill(null),
+      pointGrades: pts.map(()=>emptyPointGrade()),
+      pointGradeExcluded: pts.map(()=>false),
+      pointGradeSamples: pts.map(p=>({x:p.x, y:p.y})),
+      pointGradeBridge: pts.map(()=>null),
+      notches: (opts.notches||[]).map(nt=>({edgeIndex:nt.edgeIndex, t:nt.t, type:nt.type||'v', depth:cmToPxAbs(nt.depth||0.5), width:cmToPxAbs(nt.width||0.35), distGrade:emptyNotchDistGrade()})),
+      internalLines: [],
+      buttonPoints: [],
+      grainline: opts.grainCm
+        ? {a:{x:cmToPxAbs(opts.grainCm[0][0]), y:cmToPxAbs(opts.grainCm[0][1])}, b:{x:cmToPxAbs(opts.grainCm[1][0]), y:cmToPxAbs(opts.grainCm[1][1])}}
+        : defaultGrainline(pts),
+      pieceInfo: {fabric: fabric || 'Main shell', ply: opts.ply || 1, cutQty: opts.cutQty || 1},
+      fillColor: color,
+      strokeWidth: 1.4,
+      fillOpacity: 0.14,
+      lineDash: 'solid',
+      cornerStyles: pts.map(()=>'miter'),
+      foldEdge: opts.foldEdge != null ? opts.foldEdge : null,
+    };
+    return shape;
+  }
+  function buildTemplateProjectData(templateId){
+    const shapes = [];
+    if(templateId==='shirt'){
+      shapes.push(makeTemplatePiece(1, 'Shirt Front', '#22a699', 'Shirting', [
+        [4, 10], [11.5, 4], [21.5, 6.5], [26.5, 22], [25, 44], [26, 62], [4, 62]
+      ], {
+        0: [[6.5, 10.2], [10.5, 8.2]],
+        2: [[20.5, 13.5], [22.2, 21.5]],
+        3: [[25.5, 30], [25.0, 38]]
+      }, {foldEdge: 6, grainCm: [[13, 18], [13, 54]], notches:[{edgeIndex:2, t:0.55, depth:0.5}]}));
+      shapes.push(makeTemplatePiece(2, 'Shirt Back', '#3b82f6', 'Shirting', [
+        [32, 6.2], [39.5, 4], [49.5, 6.8], [54.5, 22], [53, 44], [54, 62], [32, 62]
+      ], {
+        0: [[35, 6.4], [38, 5.6]],
+        2: [[49.2, 13], [50.8, 21.2]],
+        3: [[53.5, 30], [53.0, 38]]
+      }, {foldEdge: 6, grainCm: [[41, 16], [41, 54]], notches:[{edgeIndex:2, t:0.5, depth:0.5}]}));
+    } else if(templateId==='pants'){
+      shapes.push(makeTemplatePiece(1, 'Trouser Front', '#0ea5e9', 'Suiting', [
+        [8, 4], [28, 4.8], [30.5, 24], [27, 56], [24.5, 98], [9.5, 98], [7, 56], [4, 24], [8, 16]
+      ], {
+        1: [[30.2, 10], [30.8, 17]],
+        6: [[6.5, 40], [5.0, 30]],
+        7: [[4.2, 20.5], [7.8, 19]]
+      }, {cutQty: 2, grainCm: [[17, 16], [17, 88]], notches:[{edgeIndex:2, t:0.45, depth:0.5}]}));
+      shapes.push(makeTemplatePiece(2, 'Trouser Back', '#8b5cf6', 'Suiting', [
+        [40, 2], [62, 4.8], [65.5, 25], [61.5, 56], [58.5, 98], [41.5, 98], [38.5, 56], [34, 26], [38.5, 16]
+      ], {
+        1: [[65.2, 11], [65.8, 18]],
+        6: [[37.5, 41], [35.5, 31]],
+        7: [[34.5, 21.5], [38.5, 20]]
+      }, {cutQty: 2, grainCm: [[50, 16], [50, 88]], notches:[{edgeIndex:2, t:0.45, depth:0.5}]}));
+    } else if(templateId==='dress'){
+      shapes.push(makeTemplatePiece(1, 'Dress Front', '#ec4899', 'Crepe', [
+        [4, 11.5], [11.5, 4], [21, 6.2], [25.5, 21], [23, 39], [28.5, 94], [4, 94]
+      ], {
+        0: [[7, 11.6], [10.8, 9]],
+        2: [[20.2, 13], [21.5, 20.5]],
+        3: [[24.2, 28], [23.2, 34]],
+        4: [[24.5, 55], [27.2, 76]]
+      }, {foldEdge: 6, grainCm: [[14, 20], [14, 84]]}));
+      shapes.push(makeTemplatePiece(2, 'Dress Back', '#6366f1', 'Crepe', [
+        [34, 6.5], [41.5, 4], [51, 6.5], [55.5, 21], [53, 39], [58.5, 94], [34, 94]
+      ], {
+        0: [[37, 6.6], [40, 5.8]],
+        2: [[50.6, 12.5], [51.8, 20.5]],
+        3: [[54.2, 28], [53.2, 34]],
+        4: [[54.5, 55], [57.2, 76]]
+      }, {cutQty: 2, grainCm: [[44, 20], [44, 84]]}));
+    } else if(templateId==='skirt'){
+      shapes.push(makeTemplatePiece(1, 'Skirt Front', '#10b981', 'Twill', [
+        [4, 5], [22, 4], [25, 22], [29, 62], [4, 63]
+      ], {
+        0: [[10, 5.3], [16, 4.9]],
+        1: [[24.5, 10], [25.2, 16]],
+        3: [[20, 63.2], [11, 63.2]]
+      }, {foldEdge: 4, grainCm: [[14, 14], [14, 54]]}));
+      shapes.push(makeTemplatePiece(2, 'Skirt Back', '#14b8a6', 'Twill', [
+        [34, 5.4], [52, 4], [55, 22], [59, 62], [34, 63]
+      ], {
+        0: [[40, 5.6], [46, 5.0]],
+        1: [[54.5, 10], [55.2, 16]],
+        3: [[50, 63.2], [41, 63.2]]
+      }, {cutQty: 2, grainCm: [[44, 14], [44, 54]]}));
+      shapes.push(makeTemplatePiece(3, 'Waistband', '#f59e0b', 'Twill', [
+        [4, 69], [76, 69], [76, 77], [4, 77]
+      ], null, {grainCm: [[14, 73], [66, 73]], notches:[{edgeIndex:0, t:0.5, depth:0.4}]}));
+    } else if(templateId==='sleeve'){
+      shapes.push(makeTemplatePiece(1, 'Set-In Sleeve', '#0d9488', 'Shirting', [
+        [4, 19], [22, 4], [40, 19], [34, 60], [10, 60]
+      ], {
+        0: [[11, 18.5], [14.5, 4.2]],
+        1: [[29.5, 4.2], [33, 18.5]]
+      }, {cutQty: 2, grainCm: [[22, 12], [22, 54]], notches:[{edgeIndex:0, t:0.98, depth:0.5},{edgeIndex:0, t:0.45, depth:0.45},{edgeIndex:1, t:0.55, depth:0.45}]}));
+    } else if(templateId==='collar'){
+      shapes.push(makeTemplatePiece(1, 'Upper Collar', '#6366f1', 'Shirting', [
+        [4, 12], [24, 10.5], [44, 12], [47, 4], [24, 5.2], [1, 4]
+      ], {
+        0: [[11, 10.8], [17, 10.5]],
+        1: [[31, 10.5], [37, 10.8]],
+        3: [[38, 4.6], [31, 5.0]],
+        4: [[17, 5.0], [10, 4.6]]
+      }, {cutQty: 2, grainCm: [[16, 8.2], [32, 8.2]], notches:[{edgeIndex:0, t:0.99, depth:0.4}]}));
+      shapes.push(makeTemplatePiece(2, 'Collar Stand', '#0ea5e9', 'Shirting', [
+        [3, 25], [24, 23.2], [45, 25], [44.5, 20], [24, 18.5], [3.5, 20]
+      ], {
+        0: [[10, 23.8], [17, 23.2]],
+        1: [[31, 23.2], [38, 23.8]],
+        2: [[47.5, 24.5], [47.2, 20.4]],
+        3: [[37, 18.8], [31, 18.5]],
+        4: [[17, 18.5], [11, 18.8]],
+        5: [[0.8, 20.4], [0.5, 24.5]]
+      }, {cutQty: 2, grainCm: [[16, 21.4], [32, 21.4]]}));
+    }
+    return {
+      wcsVersion: 1,
+      unit: 'cm',
+      nextId: shapes.length + 1,
+      baseSizeIndex: DEFAULT_BASE_SIZE_INDEX,
+      gradeSizes: makeDefaultGradeSizes(),
+      shapes,
+      guides: [],
+      traceImage: null
+    };
+  }
+  const HOME_TEMPLATE_SVGS = {
+    shirt: '<svg class="home-template-svg" viewBox="0 0 36 36" aria-hidden="true"><path d="M9 10c2.2 2.4 5.5 2.4 7.5 0L21 7l6 3c-2.2 4-1.5 8 1.5 11l-1 10H9V10z" fill="currentColor" fill-opacity=".12" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+    pants: '<svg class="home-template-svg" viewBox="0 0 36 36" aria-hidden="true"><path d="M11 6h14l1.5 10L24 31h-4.5l-1.5-13-1.5 13H12L9.5 16 11 6z" fill="currentColor" fill-opacity=".12" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+    dress: '<svg class="home-template-svg" viewBox="0 0 36 36" aria-hidden="true"><path d="M12 6c2 2.5 5 2.5 7 0l4 2.5c-1.8 3.2-1.6 6.2.8 8.5L27 30H9l3.2-13c2.4-2.3 2.6-5.3.8-8.5L12 6z" fill="currentColor" fill-opacity=".12" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+    skirt: '<svg class="home-template-svg" viewBox="0 0 36 36" aria-hidden="true"><path d="M11 8c4.5 1.2 9.5 1.2 14 0l4 20c-7 1.5-15 1.5-22 0l4-20z" fill="currentColor" fill-opacity=".12" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+    sleeve: '<svg class="home-template-svg" viewBox="0 0 36 36" aria-hidden="true"><path d="M7 15c3.5-8 7.5-10 11-10s7.5 2 11 10l-3.5 16h-15L7 15z" fill="currentColor" fill-opacity=".12" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
+    collar: '<svg class="home-template-svg" viewBox="0 0 36 36" aria-hidden="true"><path d="M5 13c8-2.5 18-2.5 26 0l2.5 6.5c-9.5-2.2-21.5-2.2-31 0L5 13z" fill="currentColor" fill-opacity=".12" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M7 24c7-1.6 15-1.6 22 0v4.5c-7-1.5-15-1.5-22 0V24z" fill="currentColor" fill-opacity=".12" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
+  };
   const HOME_TEMPLATES = [
-    {id:'blank', label:'Blank Project', iconFile:'new.svg'},
-    {id:'shirt', label:'Shirt Block', iconFile:'closedPiece.svg'},
-    {id:'pants', label:'Pants Block', iconFile:'closedPiece.svg'},
-    {id:'dress', label:'Dress Block', iconFile:'closedPiece.svg'},
-    {id:'skirt', label:'Skirt Block', iconFile:'closedPiece.svg'},
-    {id:'sleeve', label:'Sleeve Block', iconFile:'closedPiece.svg'},
-    {id:'collar', label:'Collar Block', iconFile:'closedPiece.svg'},
+    {id:'blank', label:'Blank Project', fileName:'Untitled.wcs', iconFile:'new.svg'},
+    {id:'shirt', label:'Shirt Block', fileName:'Shirt_Block.wcs', desc:'Front & back bodice block with curved neckline and armholes'},
+    {id:'pants', label:'Pants Block', fileName:'Trouser_Base.wcs', desc:'Front & back tailored trouser block with crotch curves'},
+    {id:'dress', label:'Dress Block', fileName:'Dress_Block_v2.wcs', desc:'Fitted torso dress block flaring smoothly to knee hem'},
+    {id:'skirt', label:'Skirt Block', fileName:'Skirt_A_Line.wcs', desc:'Front, back A-line skirt panels and contoured waistband'},
+    {id:'sleeve', label:'Sleeve Block', fileName:'Sleeve_Block.wcs', desc:'One-piece set-in sleeve with balanced bell cap & notches'},
+    {id:'collar', label:'Collar Block', fileName:'Collar_Stand.wcs', desc:'Two-piece shirt collar leaf and curved collar stand'},
     {id:'custom', label:'Custom Size', iconFile:'openSettings.svg'},
   ];
   function startProjectFromTemplate(t, btnEl){
@@ -9954,48 +10411,129 @@
     if(btnEl) btnEl.classList.add('active');
     if(t.id==='custom'){ openSettingsPopup(); return; }
     if(t.id==='blank'){ openBlankProjectWorkspace(); return; }
-    if(!newProject()) return;
+    const proj = buildTemplateProjectData(t.id);
+    applyWcsProject(proj);
+    const fname = t.fileName || (t.label.replace(/\s+/g,'_')+'.wcs');
+    setDocumentTitle(fname);
+    const kb = Math.max(1, Math.round(JSON.stringify(proj).length / 1024));
+    touchHomeRecent(fname, 'Documents\\WinCAD\\Projects\\', kb+' KB', proj, t.desc || (t.label+' pattern'));
     workspaceScreen = 'canvas';
     ribbonTab = 'home';
     applyWorkspaceScreen();
     syncRibbonTabUi();
     renderChrome();
-    render();
-    modifyRibbonStub(t.label+' template');
+    zoomFitAll();
   }
-  const HOME_RECENT_SEED = [
-    {id:'r1', name:'Sample_Bodice.wcs', path:'C:\\WinCAD\\Projects\\', modified:'27-10-2026 10:25 AM', size:'245 KB', pieces:1, desc:'Front bodice pattern'},
-    {id:'r2', name:'Trouser_Base.wcs', path:'C:\\WinCAD\\Projects\\', modified:'26-10-2026 4:10 PM', size:'312 KB', pieces:2, desc:'Trouser block'},
-    {id:'r3', name:'Dress_Block_v2.wcs', path:'C:\\WinCAD\\Projects\\', modified:'25-10-2026 9:00 AM', size:'198 KB', pieces:3, desc:'Dress development'},
-  ];
+  const RECENT_STORE_KEY = 'wcs_recent_files_v2';
+  function buildStarterRecentList(){
+    const seeds = [
+      {id:'r1', tpl:'shirt', name:'Sample_Bodice.wcs', modified:'Today, 10:25 AM', desc:'Shirt front & back bodice block (Base size)'},
+      {id:'r2', tpl:'pants', name:'Trouser_Base.wcs', modified:'Yesterday, 4:10 PM', desc:'Tailored front & back trouser block'},
+      {id:'r3', tpl:'dress', name:'Dress_Block_v2.wcs', modified:'2 days ago', desc:'Full-length dress block development'},
+      {id:'r4', tpl:'skirt', name:'Skirt_A_Line.wcs', modified:'4 days ago', desc:'A-line skirt front, back & waistband'},
+    ];
+    return seeds.map(s=>{
+      const proj = buildTemplateProjectData(s.tpl);
+      const kb = Math.max(2, Math.round(JSON.stringify(proj).length / 1024));
+      return {
+        id: s.id,
+        name: s.name,
+        path: 'Documents\\WinCAD\\Projects\\',
+        modified: s.modified,
+        size: kb+' KB',
+        pieces: proj.shapes.length,
+        desc: s.desc,
+        project: proj
+      };
+    });
+  }
   function loadHomeRecentList(){
     try{
-      const raw = localStorage.getItem('wcs_recent_files');
+      const raw = localStorage.getItem(RECENT_STORE_KEY);
       if(raw){
         const parsed = JSON.parse(raw);
-        if(Array.isArray(parsed) && parsed.length) return parsed;
+        if(Array.isArray(parsed) && parsed.length){
+          let migrated = false;
+          parsed.forEach(r=>{
+            if(r && r.project && migrateLegacyGradeProject(r.project)) migrated = true;
+          });
+          if(migrated){
+            try{ localStorage.setItem(RECENT_STORE_KEY, JSON.stringify(parsed)); }
+            catch(err){ console.error('Could not save migrated recent projects', err); }
+          }
+          return parsed;
+        }
       }
     }catch(_e){}
-    return HOME_RECENT_SEED.slice();
+    return buildStarterRecentList();
   }
   function saveHomeRecentList(list){
-    try{ localStorage.setItem('wcs_recent_files', JSON.stringify(list.slice(0, 24))); }catch(_e){}
+    try{ localStorage.setItem(RECENT_STORE_KEY, JSON.stringify(list.slice(0, 16))); }catch(_e){}
   }
-  function touchHomeRecent(name, path, sizeLabel){
+  function touchHomeRecent(name, path, sizeLabel, projectData, desc){
+    const existing = loadHomeRecentList().find(r=>r.name===name);
     const list = loadHomeRecentList().filter(r=>r.name!==name);
+    const proj = projectData || buildWcsProject();
+    const kb = Math.max(1, Math.round(JSON.stringify(proj).length / 1024));
     const entry = {
       id:'r'+Date.now(),
       name,
-      path: path || 'C:\\WinCAD\\Projects\\',
-      modified: new Date().toLocaleString(),
-      size: sizeLabel || '—',
-      pieces: state.shapes.length,
-      desc: '',
+      path: path || (existing && existing.path) || 'Documents\\WinCAD\\Projects\\',
+      modified: new Date().toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'}),
+      size: sizeLabel || (kb+' KB'),
+      pieces: proj.shapes ? proj.shapes.length : state.shapes.length,
+      desc: desc != null ? desc : (existing ? existing.desc : ''),
+      project: proj
     };
     list.unshift(entry);
     saveHomeRecentList(list);
     homeRecentSelectedId = entry.id;
     return entry;
+  }
+  function openRecentEntryInWorkspace(row){
+    if(!row) return;
+    if(row.project && Array.isArray(row.project.shapes)){
+      openWcsProjectAndShowHome(JSON.parse(JSON.stringify(row.project)), {
+        fileName: row.name,
+        filePath: row.path,
+        sizeLabel: row.size,
+        desc: row.desc
+      });
+    } else {
+      MENU_ACTIONS.open();
+    }
+  }
+  function renderProjectPreviewSvg(project){
+    const shapes = (project && Array.isArray(project.shapes)) ? project.shapes : [];
+    if(!shapes.length){
+      return '<svg viewBox="0 0 100 100"><text x="50" y="54" text-anchor="middle" font-size="9" fill="#94a3b8">Empty canvas</text></svg>';
+    }
+    let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
+    shapes.forEach(s=>{
+      (s.points||[]).forEach(p=>{
+        if(p.x<minX) minX=p.x;
+        if(p.y<minY) minY=p.y;
+        if(p.x>maxX) maxX=p.x;
+        if(p.y>maxY) maxY=p.y;
+      });
+    });
+    if(!Number.isFinite(minX)) return '<svg viewBox="0 0 100 100"></svg>';
+    const w = Math.max(1, maxX - minX), h = Math.max(1, maxY - minY);
+    const pad = Math.max(w, h) * 0.12;
+    const vbX = minX - pad, vbY = minY - pad, vbW = w + pad * 2, vbH = h + pad * 2;
+    const sw = Math.max(vbW, vbH) * 0.014;
+    let inner = '';
+    shapes.forEach(s=>{
+      const d = buildPathD(s);
+      if(!d) return;
+      const stroke = s.color || '#22a699';
+      const fill = s.fillColor || stroke;
+      inner += '<path d="'+d+'" fill="'+fill+'" fill-opacity="0.22" stroke="'+stroke+'" stroke-width="'+sw.toFixed(2)+'" stroke-linejoin="round"/>';
+      if(s.grainline && s.grainline.a && s.grainline.b){
+        inner += '<line x1="'+s.grainline.a.x+'" y1="'+s.grainline.a.y+'" x2="'+s.grainline.b.x+'" y2="'+s.grainline.b.y+'" stroke="'+stroke+'" stroke-opacity="0.55" stroke-width="'+(sw*0.7).toFixed(2)+'"/>';
+      }
+    });
+    return '<svg viewBox="'+vbX.toFixed(1)+' '+vbY.toFixed(1)+' '+vbW.toFixed(1)+' '+vbH.toFixed(1)+'" preserveAspectRatio="xMidYMid meet">'+inner+'</svg>';
   }
   function syncRibbonTabUi(){
     document.querySelectorAll('#ribbonTabs .ribbon-tab').forEach(t=>{
@@ -10021,8 +10559,12 @@
   }
   function showCanvasWorkspace(){
     workspaceScreen = 'canvas';
+    if(ribbonTab==='file') ribbonTab = 'home';
     applyWorkspaceScreen();
+    syncRibbonTabUi();
     renderChrome();
+    applyView({refreshCanvas:false});
+    render();
   }
   function applyWorkspaceScreen(){
     const body = document.getElementById('workspaceBody');
@@ -10050,27 +10592,48 @@
     if(!side) return;
     const row = typeof rec==='object' ? rec : homeRecentRow(homeRecentSelectedId);
     if(!row){ side.innerHTML = '<p class="home-hub-section-title">Select a recent file</p>'; return; }
-    const units = state.unit==='in' ? 'in (Inch)' : 'cm (Centimeter)';
+    const projUnit = (row.project && row.project.unit) || state.unit;
+    const units = projUnit==='in' ? 'in (Inch)' : 'cm (Centimeter)';
+    const pieceCnt = (row.project && Array.isArray(row.project.shapes)) ? row.project.shapes.length : (row.pieces ?? '—');
+    const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
     side.innerHTML =
       '<h2 class="home-file-info-title">File Information</h2>'+
-      '<div class="home-file-preview" aria-hidden="true">'+
-      '<svg viewBox="0 0 100 100"><rect x="8" y="8" width="84" height="84" fill="#f8fafc" stroke="#cbd5e1"/>'+
-      '<path d="M30 70 L50 25 L70 70 Z" fill="none" stroke="#2171ed" stroke-width="1.5"/>'+
-      '<circle cx="50" cy="25" r="2" fill="#2171ed"/></svg></div>'+
+      '<div class="home-file-preview" aria-hidden="true">'+renderProjectPreviewSvg(row.project)+'</div>'+
       '<dl class="home-file-meta">'+
-      '<dt>File Name</dt><dd>'+row.name+'</dd>'+
-      '<dt>Location</dt><dd>'+row.path+'</dd>'+
-      '<dt>File Size</dt><dd>'+row.size+'</dd>'+
-      '<dt>Last Modified</dt><dd>'+row.modified+'</dd>'+
-      '<dt>Pieces</dt><dd>'+(row.pieces ?? '—')+'</dd>'+
+      '<dt>File Name</dt><dd><input type="text" id="homeFileNameInput" class="home-file-name-inp" value="'+esc(row.name)+'" title="Click to rename"></dd>'+
+      '<dt>Location</dt><dd>'+esc(row.path)+'</dd>'+
+      '<dt>File Size</dt><dd>'+esc(row.size)+'</dd>'+
+      '<dt>Last Modified</dt><dd>'+esc(row.modified)+'</dd>'+
+      '<dt>Pieces</dt><dd>'+pieceCnt+'</dd>'+
       '<dt>Units</dt><dd>'+units+'</dd>'+
-      '<dt>Grid Size</dt><dd>0.5 '+state.unit+'</dd>'+
+      '<dt>Grid Size</dt><dd>0.5 '+projUnit+'</dd>'+
       '</dl>'+
       '<label class="home-hub-section-title" for="homeFileDesc">Description</label>'+
-      '<textarea id="homeFileDesc" class="home-file-desc" rows="3">'+((row.desc||'').replace(/</g,'&lt;'))+'</textarea>'+
-      '<button type="button" class="home-file-info-btn" id="homeEditProjectInfoBtn">ⓘ Edit Project Info…</button>';
+      '<textarea id="homeFileDesc" class="home-file-desc" rows="3" placeholder="Add pattern notes…">'+esc(row.desc)+'</textarea>'+
+      '<div class="home-file-info-actions">'+
+        '<button type="button" class="btn primary" id="homeOpenProjectBtn">Open in Workspace</button>'+
+        '<button type="button" class="home-file-info-btn" id="homeEditProjectInfoBtn">Rename / Notes</button>'+
+      '</div>';
+    side.querySelector('#homeOpenProjectBtn')?.addEventListener('click', ()=>{
+      openRecentEntryInWorkspace(row);
+    });
+    const nameInp = side.querySelector('#homeFileNameInput');
+    nameInp?.addEventListener('change', ()=>{
+      const val = nameInp.value.trim();
+      if(!val) return;
+      const cleanName = val.endsWith('.wcs') ? val : val+'.wcs';
+      const list = loadHomeRecentList();
+      const target = list.find(x=>x.id===row.id);
+      if(target){ target.name = cleanName; saveHomeRecentList(list); renderHomeHub(); }
+    });
+    const descEl = side.querySelector('#homeFileDesc');
+    descEl?.addEventListener('input', ()=>{
+      const list = loadHomeRecentList();
+      const target = list.find(x=>x.id===row.id);
+      if(target){ target.desc = descEl.value; saveHomeRecentList(list); }
+    });
     side.querySelector('#homeEditProjectInfoBtn')?.addEventListener('click', ()=>{
-      modifyRibbonStub('Edit project info');
+      if(nameInp){ nameInp.focus(); nameInp.select(); }
     });
   }
   function renderHomeHub(){
@@ -10085,33 +10648,33 @@
     HOME_TEMPLATES.forEach((t, i)=>{
       const b = document.createElement('button');
       b.type = 'button';
-      const soon = t.id!=='blank' && t.id!=='custom';
-      b.className = 'home-template-btn'+(i===0 && t.id==='blank'?' active':'')+(soon?' home-template-btn--soon':'');
-      b.innerHTML = uiIconMarkup(t.iconFile, '')+'<span>'+t.label+'</span>';
-      if(soon){
-        b.disabled = true;
-        b.title = RIBBON_COMING_SOON_TITLE;
-        b.setAttribute('aria-disabled','true');
-      } else {
-        b.addEventListener('click', ()=> startProjectFromTemplate(t, b));
-      }
+      b.className = 'home-template-btn'+(i===0 && t.id==='blank'?' active':'');
+      const iconHtml = HOME_TEMPLATE_SVGS[t.id] || uiIconMarkup(t.iconFile, '');
+      b.innerHTML = iconHtml+'<span>'+t.label+'</span>';
+      b.title = t.desc || t.label;
+      b.addEventListener('click', ()=> startProjectFromTemplate(t, b));
       tpl.appendChild(b);
     });
     const q = (homeRecentFilter||'').toLowerCase();
-    const rows = loadHomeRecentList().filter(r=>!q || r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q));
+    const rows = loadHomeRecentList().filter(r=>!q || r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q) || (r.desc||'').toLowerCase().includes(q));
     if(!homeRecentSelectedId && rows[0]) homeRecentSelectedId = rows[0].id;
     body.innerHTML = '';
+    if(!rows.length){
+      const emptyTr = document.createElement('tr');
+      emptyTr.innerHTML = '<td colspan="4" style="text-align:center;color:var(--muted);padding:18px">No matching projects found.</td>';
+      body.appendChild(emptyTr);
+    }
     rows.forEach(row=>{
       const tr = document.createElement('tr');
       if(row.id===homeRecentSelectedId) tr.classList.add('selected');
-      tr.innerHTML = '<td>'+row.name+'</td><td>'+row.path+'</td><td>'+row.modified+'</td><td>'+row.size+'</td>';
+      const piecesCount = (row.project && Array.isArray(row.project.shapes)) ? row.project.shapes.length : (row.pieces ?? 0);
+      tr.innerHTML = '<td><b>'+row.name+'</b> <span class="home-rec-pieces">'+piecesCount+' pcs</span></td><td>'+row.path+'</td><td>'+row.modified+'</td><td>'+row.size+'</td>';
       tr.addEventListener('click', ()=>{
         homeRecentSelectedId = row.id;
         renderHomeHub();
       });
       tr.addEventListener('dblclick', ()=>{
-        MENU_ACTIONS.open();
-        showCanvasWorkspace();
+        openRecentEntryInWorkspace(row);
       });
       body.appendChild(tr);
     });
@@ -10123,7 +10686,7 @@
       case 'home': showFileLanding(); return;
       case 'blankProject': openBlankProjectWorkspace(); return;
       case 'newProject': openBlankProjectWorkspace(); return;
-      case 'open': MENU_ACTIONS.open(); showCanvasWorkspace(); return;
+      case 'open': MENU_ACTIONS.open(); return;
       case 'save': MENU_ACTIONS.save(); return;
       case 'saveAs': MENU_ACTIONS.saveAs(); return;
       case 'import': goFileTab(); MENU_ACTIONS.importDxf(); return;
@@ -10186,7 +10749,7 @@
       if(grp.kind==='zoom'){
         const wrap = document.createElement('div');
         wrap.className = 'ribbon-view-cluster ribbon-zoom';
-        const pct = Math.max(1, Math.round(100 * VIEW_W / view.w));
+        const pct = currentZoomPercent();
         const zOut = document.createElement('button');
         zOut.type = 'button';
         zOut.dataset.act = 'zoomOut';
@@ -10384,6 +10947,13 @@
       const lab = document.createElement('div');
       lab.className = 'ribbon-group-label';
       lab.textContent = grp.label;
+      const dragItems = ribbonGroupDraggableItems(grp);
+      if(dragItems.length){
+        gEl.dataset.ribbonGroupLabel = grp.label;
+        gEl._sideGroupItems = dragItems;
+        lab.classList.add('is-draggable');
+        lab.title = 'Drag "'+grp.label+'" to side menu';
+      }
       gEl.appendChild(items);
       gEl.appendChild(lab);
       tb.appendChild(gEl);
@@ -10407,7 +10977,8 @@
     ribbonPanelEl?.classList.toggle('ribbon-panel--compact', ribbonTab!=='modify');
     applyViewDisplay();
   }
-  const SIDE_TOOL_GROUPS = [
+  const SIDE_TOOL_STORE_KEY = 'wcs_side_toolbar_groups_v1';
+  const DEFAULT_SIDE_TOOL_GROUPS = [
     {label:'Navigate', ids:['select','pan','guide']},
     {label:'Draw', ids:['rectangle','line','curve','arc']},
     {label:'Modify', ids:['rotate','flipHorizontal','flipVertical','offset','mirror','delete']},
@@ -10415,35 +10986,181 @@
     {label:'Path', ids:['slash','foldunfold']},
     {label:'Tools', ids:['measure','trace','trace2']},
   ];
+  function normalizeSideItem(entry){
+    if(!entry) return null;
+    if(typeof entry === 'string'){
+      if(TOOL_BY_ID[entry]) return {kind:'tool', id:entry};
+      if(RIBBON_ACTS[entry]) return {kind:'act', id:entry};
+      return null;
+    }
+    const kind = entry.kind==='act' ? 'act' : 'tool';
+    const id = String(entry.id || '');
+    if(kind==='tool' && TOOL_BY_ID[id]) return {kind:'tool', id};
+    if(kind==='act' && RIBBON_ACTS[id]) return {kind:'act', id};
+    return null;
+  }
+  function defaultSideGroupsClone(){
+    return DEFAULT_SIDE_TOOL_GROUPS.map(g=>({
+      label: g.label,
+      items: g.ids.map(normalizeSideItem).filter(Boolean)
+    }));
+  }
+  function loadSideToolGroups(){
+    try{
+      const raw = localStorage.getItem(SIDE_TOOL_STORE_KEY);
+      if(raw){
+        const parsed = JSON.parse(raw);
+        if(Array.isArray(parsed)){
+          const cleaned = parsed.map(g=>({
+            label: String((g && g.label) || 'Tools').slice(0, 28),
+            items: Array.isArray(g && g.items) ? g.items.map(normalizeSideItem).filter(Boolean) : []
+          })).filter(g=>g.items.length>0 || parsed.length===0);
+          if(cleaned.length) return cleaned;
+        }
+      }
+    }catch(_e){}
+    return defaultSideGroupsClone();
+  }
+  let sideToolGroups = loadSideToolGroups();
+  let sideLastDroppedKey = '';
+  function saveSideToolGroups(){
+    try{ localStorage.setItem(SIDE_TOOL_STORE_KEY, JSON.stringify(sideToolGroups)); }catch(_e){}
+  }
+  function resetSideToolGroups(){
+    sideToolGroups = defaultSideGroupsClone();
+    try{ localStorage.removeItem(SIDE_TOOL_STORE_KEY); }catch(_e){}
+    renderSideToolbar();
+  }
+  function ribbonGroupDraggableItems(grp){
+    if(!grp) return [];
+    const out = [];
+    const add = (id, forcedKind)=>{
+      const kind = forcedKind || (TOOL_BY_ID[id] ? 'tool' : (RIBBON_ACTS[id] ? 'act' : null));
+      if(!kind) return;
+      if((kind==='tool' && ribbonToolComingSoon(id)) || (kind==='act' && ribbonActComingSoon(id))) return;
+      if(out.some(it=>it.kind===kind && it.id===id)) return;
+      out.push({kind, id});
+    };
+    if(grp.kind === 'shapeMenu') (grp.tools || SHAPE_MENU_TOOL_IDS).forEach(id=> add(id, 'tool'));
+    else if(grp.kind === 'markerMenu') (grp.tools || MARKER_MENU_TOOL_IDS).forEach(id=> add(id, 'tool'));
+    else if(grp.kind === 'exportMenu') (grp.acts || (ribbonTab==='file' ? FILE_EXPORT_MENU_ACTS : PRODUCTION_EXPORT_MENU_ACTS)).forEach(id=> add(id, 'act'));
+    else if(grp.kind === 'viewZoom') ['zoomIn','zoomOut','zoomFit','zoomWindow','zoom100','zoomPrev','zoomNext'].forEach(id=> add(id, 'act'));
+    else if(grp.rows) grp.rows.forEach(row=> row.forEach(id=> add(id)));
+    else {
+      (grp.tools || []).forEach(id=> add(id, 'tool'));
+      (grp.acts || []).forEach(id=> add(id, 'act'));
+    }
+    return out;
+  }
+  function sideToolbarIsDefault(){
+    const def = defaultSideGroupsClone();
+    if(sideToolGroups.length !== def.length) return false;
+    for(let i=0; i<def.length; i++){
+      if(sideToolGroups[i].label !== def[i].label) return false;
+      const curItems = sideToolGroups[i].items;
+      const defItems = def[i].items;
+      if(curItems.length !== defItems.length) return false;
+      for(let j=0; j<curItems.length; j++){
+        if(curItems[j].kind !== defItems[j].kind || curItems[j].id !== defItems[j].id) return false;
+      }
+    }
+    return true;
+  }
   function renderSideToolbar(){
     const grid = document.getElementById('sideToolbarGrid');
     if(!grid) return;
     grid.innerHTML = '';
-    SIDE_TOOL_GROUPS.forEach(grp=>{
+    if(!sideToolGroups.length){
+      const empty = document.createElement('div');
+      empty.className = 'side-tool-empty';
+      empty.textContent = 'Drag tools or groups here from the top menu';
+      grid.appendChild(empty);
+    }
+    sideToolGroups.forEach((grp, gi)=>{
       const lab = document.createElement('div');
       lab.className = 'side-tool-section-label';
-      lab.textContent = grp.label;
+      lab.dataset.sideGroupIdx = String(gi);
+      lab.title = 'Drag to reorder section';
+      const txt = document.createElement('span');
+      txt.className = 'side-tool-section-txt';
+      txt.textContent = grp.label;
+      const rmSec = document.createElement('button');
+      rmSec.type = 'button';
+      rmSec.className = 'side-sec-rm';
+      rmSec.title = 'Remove section "'+grp.label+'"';
+      rmSec.setAttribute('aria-label', 'Remove section '+grp.label);
+      rmSec.textContent = '×';
+      rmSec.addEventListener('click', (e)=>{
+        e.stopPropagation();
+        sideToolGroups.splice(gi, 1);
+        saveSideToolGroups();
+        renderSideToolbar();
+      });
+      lab.append(txt, rmSec);
       grid.appendChild(lab);
-      grp.ids.forEach(id=>{
-        const t = TOOL_BY_ID[id];
-        if(!t) return;
+      grp.items.forEach((item, ii)=>{
+        const isTool = item.kind === 'tool';
+        const def = isTool ? TOOL_BY_ID[item.id] : RIBBON_ACTS[item.id];
+        if(!def) return;
         const b = document.createElement('button');
         b.type = 'button';
-        b.className = 'tool-btn'+(ribbonActiveToolId()===t.id?' active':'');
-        b.dataset.tool = t.id;
-        b.innerHTML = uiIconMarkup(toolIconFile(t), t.icon)+'<span>'+t.label+'</span>';
-        if(ribbonToolComingSoon(t.id)){
+        const actActive = !isTool && item.id === 'pan' && state.tool === 'pan';
+        const toolActive = isTool && ribbonActiveToolId() === def.id;
+        const key = item.kind + ':' + item.id;
+        b.className = 'tool-btn' + (toolActive || actActive ? ' active' : '') + (sideLastDroppedKey === key ? ' just-dropped' : '');
+        if(isTool) b.dataset.tool = def.id;
+        else b.dataset.act = item.id;
+        b.dataset.sideGi = String(gi);
+        b.dataset.sideIi = String(ii);
+        b.dataset.sideKind = item.kind;
+        b.dataset.sideId = item.id;
+        const iconFile = isTool ? toolIconFile(def) : actIconFile(item.id, def);
+        b.innerHTML = uiIconMarkup(iconFile, def.icon) + '<span>' + def.label + '</span>';
+        const soon = isTool ? ribbonToolComingSoon(def.id) : ribbonActComingSoon(item.id);
+        if(soon){
           b.disabled = true;
           b.classList.add('tool-btn--soon');
           b.title = RIBBON_COMING_SOON_TITLE;
-          b.setAttribute('aria-disabled','true');
+          b.setAttribute('aria-disabled', 'true');
         } else {
-          b.title = t.label;
-          b.onclick = ()=> selectTool(t.id);
+          b.title = def.label + ' (drag to reorder)';
+          b.onclick = ()=>{
+            if(isTool) selectTool(def.id);
+            else if(MENU_ACTIONS[item.id]) MENU_ACTIONS[item.id]();
+          };
         }
+        const rm = document.createElement('span');
+        rm.className = 'side-item-rm';
+        rm.title = 'Remove from side menu';
+        rm.textContent = '×';
+        rm.addEventListener('click', (e)=>{
+          e.preventDefault();
+          e.stopPropagation();
+          grp.items.splice(ii, 1);
+          if(!grp.items.length) sideToolGroups.splice(gi, 1);
+          saveSideToolGroups();
+          renderSideToolbar();
+        });
+        b.appendChild(rm);
         grid.appendChild(b);
       });
     });
+    const foot = document.createElement('div');
+    foot.className = 'side-toolbar-foot';
+    foot.innerHTML = '<span class="side-toolbar-hint">Drag from top menu</span>';
+    if(!sideToolbarIsDefault()){
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'side-toolbar-reset';
+      resetBtn.id = 'sideToolbarResetBtn';
+      resetBtn.textContent = 'Reset default';
+      resetBtn.addEventListener('click', resetSideToolGroups);
+      foot.appendChild(resetBtn);
+    }
+    grid.appendChild(foot);
+    if(sideLastDroppedKey){
+      setTimeout(()=>{ sideLastDroppedKey = ''; }, 450);
+    }
   }
   function renderToolbar(){ renderRibbon(); renderSideToolbar(); }
 
@@ -10464,7 +11181,6 @@
     const snapRibbon = document.getElementById('snapToggleBtn');
     if(snapRibbon) snapRibbon.classList.toggle('active', state.snapEnabled);
   }
-
   // ---------- draw tool helpers ----------
   const DRAW_CONNECT_PX = ()=> cmToPxAbs(1.5);
   const POLYLINE_RUBBER_KINDS = new Set(['line','openLine','closedPiece','polygon']);
@@ -10706,6 +11422,64 @@
     return null;
   }
 
+  function distributeEdgeSampleTs(shape, edgeIdx, pointCount){
+    const n = Math.max(1, Math.floor(pointCount));
+    const ts = [];
+    if(shape && shape.segCurve && shape.segCurve[edgeIdx]){
+      const [ea, eb] = edgeEndpoints(shape, edgeIdx);
+      const ctrl = edgeBezierControl(shape, edgeIdx) || straightQuadraticControl(ea, eb);
+      const SAMPLES = 96;
+      const pts = [ea];
+      const cum = [0];
+      for(let i=1;i<=SAMPLES;i++){
+        const p = bezierPoint(ea, eb, ctrl, i/SAMPLES);
+        pts.push(p);
+        cum.push(cum[i-1] + dist(pts[i-1], p));
+      }
+      const total = cum[SAMPLES];
+      if(total > 1e-6){
+        for(let k=1;k<=n;k++){
+          const target = total * (k / (n + 1));
+          let t = k / (n + 1);
+          for(let i=1;i<=SAMPLES;i++){
+            if(cum[i] >= target){
+              const span = cum[i] - cum[i-1];
+              const f = span > 1e-9 ? (target - cum[i-1]) / span : 0;
+              t = ((i - 1) + f) / SAMPLES;
+              break;
+            }
+          }
+          ts.push(Math.max(1e-4, Math.min(1 - 1e-4, t)));
+        }
+        return ts;
+      }
+    }
+    for(let k=1;k<=n;k++) ts.push(k / (n + 1));
+    return ts;
+  }
+
+  function insertSplitPointsOnEdge(shape, edgeIdx, ts){
+    if(!shape || !ts || !ts.length) return 0;
+    const sorted = ts.slice().sort((a,b)=>a-b);
+    let endT = 1;
+    let count = 0;
+    for(let k=sorted.length-1; k>=0; k--){
+      const globalT = sorted[k];
+      const u = Math.max(1e-4, Math.min(1 - 1e-4, globalT / endT));
+      const [ea, eb] = edgeEndpoints(shape, edgeIdx);
+      if(shape.segCurve[edgeIdx]){
+        const ctrl = edgeBezierControl(shape, edgeIdx) || straightQuadraticControl(ea, eb);
+        const split = deCasteljauSplit(ea, ctrl, eb, u);
+        insertPointAfter(shape, edgeIdx, split.point, split);
+      } else {
+        insertPointAfter(shape, edgeIdx, lerpPt(ea, eb, u), null);
+      }
+      endT = globalT;
+      count++;
+    }
+    return count;
+  }
+
   /** Insert `pointCount` new vertices evenly between two existing corners (ends are not counted). */
   function applyDistributePointsAlongLine(shape, i0, i1, pointCount){
     if(!shape || shape.mirrorOf) return 0;
@@ -10715,26 +11489,9 @@
     const edgeIdx = edgeIndexIfVerticesAdjacent(shape, i0, i1);
     const spanPx = dist(A, B);
     const tol = Math.max(cmToPx(1.25), spanPx * 0.08);
-    const inserts = [];
     if(edgeIdx !== null){
-      const en = shape.points.length;
-      const ea = shape.points[edgeIdx];
-      const eb = shape.points[shape.closed ? (edgeIdx+1)%en : edgeIdx+1];
-      for(let k=1;k<=n;k++){
-        const t = k/(n+1);
-        if(shape.segCurve[edgeIdx]){
-          const ctrl = edgeBezierControl(shape, edgeIdx) || straightQuadraticControl(ea, eb);
-          const curveSplit = deCasteljauSplit(ea, ctrl, eb, t);
-          inserts.push({edgeIdx, t, point:curveSplit.point, curveSplit});
-        } else {
-          inserts.push({edgeIdx, t, point:lerpPt(ea, eb, t), curveSplit:null});
-        }
-      }
-      inserts.sort((a,b)=>b.t-a.t);
-      for(const ins of inserts){
-        insertPointAfter(shape, edgeIdx, ins.point, ins.curveSplit);
-      }
-      return inserts.length;
+      const ts = distributeEdgeSampleTs(shape, edgeIdx, n);
+      return insertSplitPointsOnEdge(shape, edgeIdx, ts);
     }
     for(let k=1;k<=n;k++){
       const t = k/(n+1);
@@ -10950,69 +11707,42 @@
       const sel = s.id===state.selectedShapeId?' selected':'';
       return '<div class="shape-row'+sel+'" data-pick-shape="'+s.id+'">'+
         '<span class="swatch" style="background:'+s.color+'"></span>'+
-        '<span class="name">'+s.label+(s.closed?'':' (open)')+'</span>'+
+        '<span class="name">'+escHtml(s.label)+(s.closed?'':' (open)')+'</span>'+
         '<button class="del" data-del-shape="'+s.id+'">✕</button></div>';
-    }).join('')+'</div>';
-  }
-
-  function guideListHTML(){
-    if(!state.guides.length) return '<div class="empty-hint">No guides yet. Click the canvas to drop one (Shift-click for horizontal).</div>';
-    return '<div class="shape-list">'+state.guides.map(g=>{
-      const sel = g.id===state.selectedGuideId?' selected':'';
-      const label = (g.type==='v'?'Vertical':'Horizontal')+' @ '+pxToCm(g.pos).toFixed(2)+' '+state.unit;
-      return '<div class="shape-row'+sel+'" data-pick-guide="'+g.id+'">'+
-        '<span class="swatch" style="background:#4fd1ff"></span>'+
-        '<span class="name">'+label+'</span>'+
-        '<button class="del" data-del-guide="'+g.id+'">✕</button></div>';
     }).join('')+'</div>';
   }
   function guidePanelHTML(gd){
     const isV = gd.type==='v';
-    return '<div class="divider"></div>'+panelH2((isV?'Vertical':'Horizontal')+' Guide', 'Moves the guide by that amount from its current position, positive or negative. The field resets to 0 after each apply so you can keep nudging. Points snap to this line automatically when drawn or dragged within a few pixels of it — you can also just drag the line itself on canvas.')+
-      '<div class="field"><label>Current position</label><div style="font-size:12px;color:var(--accent)">'+
-      (isV?'X ':'Y ')+pxToCm(gd.pos).toFixed(2)+' '+state.unit+'</div></div>'+
+    return panelCardHTML((isV?'Vertical':'Horizontal')+' guide',
+      panelKV('Current position', (isV?'X ':'Y ')+pxToCm(gd.pos).toFixed(2)+' '+state.unit, {accent:true})+
       '<div class="field"><label>Move '+(isV?'X':'Y')+' ('+state.unit+')</label>'+
       '<input type="number" step="0.1" id="guidePos" value="0"></div>'+
       '<button class="btn primary" id="applyGuidePos">Apply</button>'+
-      '<button class="btn danger" id="deleteGuide">Delete this guide</button>'+
-      '<button class="btn" id="clearGuideSel">Clear selection</button>';
+      '<div class="btn-row"><button class="btn danger" id="deleteGuide">Delete guide</button>'+
+      '<button class="btn" id="clearGuideSel">Clear</button></div>',
+      {hint:'Moves the guide by that amount from its current position, positive or negative. The field resets to 0 after each apply so you can keep nudging. Points snap to this line automatically when drawn or dragged within a few pixels of it — you can also just drag the line itself on canvas.'});
   }
-
-  function cornerStyleIconSvg(kind){
-    const s = 'xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"';
-    const piece = '<path d="M4 19h8V7" stroke-opacity=".35" stroke-width="1.2"/>';
-    const icons = {
-      miter: piece+'<path d="M4 15.5h5.5L9.5 9"/>',
-      bevel: piece+'<path d="M4 15.5h4.5l1-3.5H9.5"/>',
-      round: piece+'<path d="M4 15.5h3.5a3 3 0 0 0 3-3V9"/>',
-      'perp-prev': piece+'<path d="M4 15.5h8M4 15.5V11"/>',
-      'perp-next': piece+'<path d="M4 15.5h8M9.5 15.5V11"/>',
-      'perp-sym': piece+'<path d="M4 15.5h8M4 15.5V11M9.5 15.5V11"/>',
-      clip: piece+'<path d="M4 15.5h8M6.5 15.5L8 11.5"/>',
-      notch: piece+'<path d="M4 15.5h8M7 15.5l1.5-3 1.5 3"/>',
-      square: piece+'<path d="M4 15.5h5.5v-5.5"/>',
-      flag: piece+'<path d="M4 15.5h5.5l2-4.5v8"/>'
-    };
-    return '<svg '+s+'>'+(icons[kind]||icons.round)+'</svg>';
-  }
-  function cornerStyleButtonHTML(id, active, kind, label){
-    return '<button type="button" id="'+id+'" class="corner-style-opt'+(active?' active':'')+'">'+
-      '<span class="corner-style-ico">'+cornerStyleIconSvg(kind)+'</span>'+
-      '<span class="corner-style-lbl">'+label+'</span></button>';
-  }
-
   function panelInfoIcon(html){
     if(html == null || html === '') return '';
     return '<span class="panel-info-wrap" role="note">'+
       '<button type="button" class="panel-info-btn" aria-label="Instructions" tabindex="0">i</button>'+
       '<div class="panel-info-tip">'+html+'</div></span>';
   }
-  function panelH2(title, hint){
-    const h = hint ? panelInfoIcon(hint) : '';
-    return '<div class="panel-h2-row"><h2>'+title+'</h2>'+h+'</div>';
+  function panelKV(k, v, opts){
+    opts = opts || {};
+    return '<div class="panel-kv"><span class="panel-kv-k">'+k+'</span><span class="panel-kv-v'+(opts.warn?' is-warn':opts.accent?' is-accent':'')+'">'+v+'</span></div>';
   }
-  function panelHintIcon(hint){
-    return hint ? '<div class="panel-hint-icon-row">'+panelInfoIcon(hint)+'</div>' : '';
+  function panelCardHTML(title, body, opts){
+    opts = opts || {};
+    const badge = opts.badge != null && opts.badge !== '' ? '<span class="panel-head-badge">'+opts.badge+'</span>' : '';
+    const hint = opts.hint ? panelInfoIcon(opts.hint) : '';
+    const meta = (badge || hint) ? '<span class="panel-head-meta">'+badge+hint+'</span>' : '';
+    return '<div class="panel-section'+(opts.cardClass?' '+opts.cardClass:'')+'">'+
+      '<div class="panel-section-head panel-section-head--row"><span>'+title+'</span>'+meta+'</div>'+
+      '<div class="panel-section-body'+(opts.bodyClass?' '+opts.bodyClass:'')+'">'+body+'</div></div>';
+  }
+  function piecesCardHTML(title){
+    return panelCardHTML(title || 'Pieces', shapeListHTML(), {badge: state.shapes.length});
   }
 
   let panelInfoTipUid = 0;
@@ -11100,210 +11830,210 @@
       tip.addEventListener('mouseleave', scheduleHide);
     });
   }
+  const gradeSecOpen = { sizeRange: null, layoutYield: false, pieces: false };
 
   function renderPanel(){
     const panel = document.getElementById('panelBody');
     if(!panel) return;
     cleanupOrphanPanelInfoTips();
-    let html='';
+    let html = '';
     const shape = state.selectedShapeId ? shapeById(state.selectedShapeId) : null;
-
-    if(rightPanelTab==='pieces'){
-      html = '<h2>Piece list</h2>'+shapeListHTML();
+    if(rightPanelTab === 'pieces'){
+      html = piecesCardHTML('Piece list');
       panel.innerHTML = '<div class="panel-properties-body">'+html+'</div>';
       bindPanelEvents();
       return;
     }
-    if(rightPanelTab==='grading' && state.tool!=='grade' && state.tool!=='measure' && state.tool!=='transform' && state.tool!=='align'){
-      html = panelHintIcon('The <b>Grading</b> tab works with the <b>Grade</b> tool. Click below, then click a corner or edge on the piece.')+
-        '<button class="btn primary" type="button" id="goGradeTool">Open Grade tool</button>'+
-        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
+    if(rightPanelTab === 'grading' && state.tool !== 'grade' && state.tool !== 'measure' && state.tool !== 'transform' && state.tool !== 'align'){
+      html = panelCardHTML('Grading',
+        '<div class="empty-hint">Switch to the Grade tool to edit per-size steps on any corner, edge, notch, or button.</div>'+
+        '<button class="btn primary" type="button" id="goGradeTool">Open Grade tool</button>',
+        {hint:'The <b>Grading</b> tab works with the <b>Grade</b> tool. Click below, then click a corner or edge on the piece.'}) +
+        piecesCardHTML();
       panel.innerHTML = '<div class="panel-properties-body">'+html+'</div>';
       bindPanelEvents();
-      const go = document.getElementById('goGradeTool');
-      if(go) go.addEventListener('click', ()=>{ ribbonTab='production'; rightPanelTab='grading'; selectTool('grade'); });
+      const goBtn = document.getElementById('goGradeTool');
+      if(goBtn) goBtn.addEventListener('click', ()=>{ ribbonTab = 'production'; rightPanelTab = 'grading'; selectTool('grade'); });
       return;
     }
-
-    else if(state.tool==='move'){
-      html += panelH2('Move piece', 'Hold <b>Ctrl</b> and drag from a corner to move the <b>whole piece</b>. When that corner gets within ~1.5 '+state.unit+' of another corner, it <b>snaps and stays stuck</b> until you Ctrl+drag again. Without Ctrl, drag one corner only (stuck corners won\u2019t drag until you move with Ctrl). Drag inside the piece to move the whole piece.');
-      if(shape && state.selectedPointIndex!==null){
-        const p = shape.points[state.selectedPointIndex];
-        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — vertex '+(state.selectedPointIndex+1)+'</div></div>'+
-          '<div class="field"><label>Position</label><div style="font-size:12px">X '+pxToCm(p.x).toFixed(2)+' · Y '+pxToCm(p.y).toFixed(2)+' '+state.unit+'</div></div>';
+    if(state.tool === 'move'){
+      let moveBody = '';
+      if(shape && state.selectedPointIndex !== null){
+        const pt = shape.points[state.selectedPointIndex];
+        moveBody += panelKV('Piece', shape.label+' · pt '+(state.selectedPointIndex+1), {accent:true})+
+          panelKV('Position', 'X '+pxToCm(pt.x).toFixed(2)+' · Y '+pxToCm(pt.y).toFixed(2)+' '+state.unit);
       } else if(shape){
-        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+'</div></div>';
+        moveBody += panelKV('Piece', shape.label, {accent:true});
       } else {
-        html += panelHintIcon('Click a piece, then Ctrl+drag a corner or drag inside the piece to move it.');
+        moveBody += '<div class="empty-hint">Click a piece, then Ctrl+drag a corner or drag inside the piece to move it.</div>';
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-      panel.innerHTML = '<div class="panel-properties-head"><span class="panel-properties-label">Properties</span><span class="panel-properties-tool">'+((TOOL_BY_ID.move&&TOOL_BY_ID.move.label)||'Move')+'</span></div><div class="panel-properties-body">'+html+'</div>';
+      html += panelCardHTML('Move piece', moveBody, {
+        hint:'Hold <b>Ctrl</b> and drag from a corner to move the <b>whole piece</b>. When that corner gets within ~1.5 '+state.unit+' of another corner, it <b>snaps and stays stuck</b> until you Ctrl+drag again. Without Ctrl, drag one corner only (stuck corners won’t drag until you move with Ctrl). Drag inside the piece to move the whole piece.'
+      }) + piecesCardHTML();
+      panel.innerHTML = '<div class="panel-properties-head"><span class="panel-properties-label">Properties</span><span class="panel-properties-tool">'+(TOOL_BY_ID.move && TOOL_BY_ID.move.label || 'Move')+'</span></div><div class="panel-properties-body">'+html+'</div>';
       bindPanelEvents();
       return;
     }
-
-    if(state.tool==='select'){
-      html += '<div class="panel-properties-head"><span class="panel-properties-label">Select &amp; Move</span></div>';
-      if(state.multiSelect.length>1){
-        html += '<div class="divider"></div>'+panelH2(state.multiSelect.length+' pieces selected', 'These pieces share a connected point or edge (within 1.5 cm). Drag any selected piece to move them all together.')+
-          '<button class="btn danger" id="deleteMulti">Delete selected</button>'+
-          '<button class="btn" id="clearMulti">Clear selection</button>';
-      } else if((state.selectMultiButtons.length || (shape && state.buttonSel.shapeId===shape.id && state.buttonSel.selectedIdx!=null))
-        && (state.selectMultiCutlinePoints.length || state.selectedGradeCutline || (state.selectedCutline && state.selectedCutlinePointIndex!=null))){
+    if(state.tool === 'select'){
+      html += '<div class="panel-properties-head"><span class="panel-properties-label">Properties</span><span class="panel-properties-tool">Select &amp; Move</span></div>';
+      if(state.multiSelect.length > 1){
+        html += panelCardHTML(state.multiSelect.length+' pieces selected',
+          '<div class="btn-row"><button class="btn danger" id="deleteMulti">Delete selected</button><button class="btn" id="clearMulti">Clear</button></div>',
+          {hint:'These pieces share a connected point or edge (within 1.5 cm). Drag any selected piece to move them all together.'});
+      } else if((state.selectMultiButtons.length || (shape && state.buttonSel.shapeId === shape.id && state.buttonSel.selectedIdx != null)) &&
+                (state.selectMultiCutlinePoints.length || state.selectedGradeCutline || (state.selectedCutline && state.selectedCutlinePointIndex != null))){
         const bi = state.buttonSel.selectedIdx;
         const bp = shape && shape.buttonPoints && shape.buttonPoints[bi];
-        const nBtn = state.selectMultiButtons.length || (bi!=null ? 1 : 0);
-        const nCl = state.selectMultiCutlinePoints.length || 1;
-        html += '<div class="divider"></div><h2>Button + cut-line point</h2>'+
-          '<div class="empty-hint">Square-select keeps the purple button marker and the coincident cut-line point selected together'+(nBtn+nCl>2?' ('+nBtn+' button'+(nBtn===1?'':'s')+', '+nCl+' cut-line point'+(nCl===1?'':'s')+')':'')+'. Drag either to move both.</div>'+
-          (bp ? '<div class="field"><label>Button</label><div style="font-size:12px;color:var(--accent)">'+(shape?shape.label:'')+' — '+bp.label+'</div></div>' : '')+
-          '<button type="button" class="btn primary" id="openGradingFromButton">Edit grade steps</button>';
+        const bCount = state.selectMultiButtons.length || (bi != null ? 1 : 0);
+        const cCount = state.selectMultiCutlinePoints.length || 1;
+        html += panelCardHTML('Button + cut-line point',
+          '<div class="empty-hint">Square-select keeps the purple button marker and the coincident cut-line point selected together'+
+          (bCount+cCount>2 ? ' ('+bCount+' button'+(bCount===1?'':'s')+', '+cCount+' cut-line point'+(cCount===1?'':'s')+')' : '')+
+          '. Drag either to move both.</div>'+
+          (bp ? panelKV('Button', (shape ? shape.label : '')+' — '+bp.label, {accent:true}) : '')+
+          '<button type="button" class="btn primary" id="openGradingFromButton">Edit grade steps</button>');
       } else if(state.selectedCutlineSeg){
         const cs = shapeById(state.selectedCutlineSeg.shapeId);
         const li = state.selectedCutlineSeg.li, si = state.selectedCutlineSeg.si;
-        const cline = cs && cs.internalLines ? cs.internalLines[li] : null;
-        html += '<div class="divider"></div><h2>Cut line segment</h2>'+
-          (cs?('<div class="empty-hint">Piece: '+cs.label+' · segment '+(si+1)+' of cut line '+(li+1)+'.</div>'):'');
-        if(cs && cline && cline.points.length>si+1){
+        const line = cs && cs.internalLines ? cs.internalLines[li] : null;
+        if(cs && line && line.points.length > si + 1){
           html += cutlineSegmentCurvePanelHTML(cs, li, si);
-          html += '<div class="divider"></div><button class="btn danger" id="deleteSelectedCutline">Delete entire cut line</button>'+
-            '<button class="btn" id="clearCutlineSel">Clear selection</button>';
         }
+        html += panelCardHTML('Cut line actions',
+          (cs ? panelKV('Piece', cs.label+' · seg '+(si+1)+' / line '+(li+1), {accent:true}) : '')+
+          '<div class="btn-row"><button class="btn danger" id="deleteSelectedCutline">Delete line</button><button class="btn" id="clearCutlineSel">Clear</button></div>');
       } else if(state.selectedCutline){
         const cs = shapeById(state.selectedCutline.shapeId);
-        const cline = cs ? cs.internalLines[state.selectedCutline.li] : null;
-        html += '<div class="divider"></div><h2>Cut Line selected</h2>'+
-          (cs?('<div class="empty-hint">On piece: '+cs.label+' ('+(cline?cline.points.length:0)+' points). Drag the line itself to move it, drag a point to reshape it, or drag a curve handle to bow a segment.</div>'):'')+
-          '<button class="btn danger" id="deleteSelectedCutline">Delete this cut line</button>'+
-          '<button class="btn" id="clearCutlineSel">Clear selection</button>';
-        if(cline && cline.points.length>=2){
-          html += '<div class="result-box" style="margin-top:10px"><div class="metric"><span class="k">Total line length</span><span class="v">'+formatLengthInDisplayUnit(pxToCm(cutlinePolylineLengthPx(cline)))+'</span></div></div>';
-          html += '<div class="divider"></div>'+panelH2('Segments', 'Click a segment on the canvas to edit curves with the same handle/angle controls as a piece edge, or use the buttons below.');
-          for(let si=0; si<cline.points.length-1; si++){
-            const isCurved = !!(cline.segCurve && cline.segCurve[si]);
-            const segCm = pxToCm(segmentArcLengthPx(cline.points[si], cline.points[si+1], isCurved, cline.segControl && cline.segControl[si]));
-            html += '<div class="field-row" style="align-items:center;margin-bottom:6px"><div style="flex:1;font-size:11.5px">Segment '+(si+1)+' — '+(isCurved?'curved':'straight')+' · '+formatLengthInDisplayUnit(segCm)+'</div>'+
-              '<button class="btn" data-cutseg-edit="'+si+'" style="width:auto;margin:0;padding:6px 10px;font-size:11px">Edit curve</button>'+
-              '<button class="btn" data-cutseg-toggle="'+si+'" style="width:auto;margin:0;padding:6px 10px;font-size:11px">'+(isCurved?'Make straight':'Make curved')+'</button></div>';
+        const line = cs ? cs.internalLines[state.selectedCutline.li] : null;
+        const clBody = (cs ? panelKV('Piece', cs.label+' ('+(line?line.points.length:0)+' pts)', {accent:true}) : '')+
+          '<div class="empty-hint">Drag the line to move it, drag a point to reshape it, or drag a curve handle to bow a segment.</div>'+
+          (line && line.points.length >= 2 ? panelKV('Total length', formatLengthInDisplayUnit(pxToCm(cutlinePolylineLengthPx(line))), {accent:true}) : '')+
+          '<div class="btn-row"><button class="btn danger" id="deleteSelectedCutline">Delete line</button><button class="btn" id="clearCutlineSel">Clear</button></div>';
+        html += panelCardHTML('Cut line selected', clBody);
+        if(line && line.points.length >= 2){
+          let segHtml = '';
+          for(let si=0; si<line.points.length-1; si++){
+            const isC = !!(line.segCurve && line.segCurve[si]);
+            const lenTxt = formatLengthInDisplayUnit(pxToCm(segmentArcLengthPx(line.points[si], line.points[si+1], isC, line.segControl && line.segControl[si])));
+            segHtml += '<div class="panel-kv" style="margin-bottom:5px"><span class="panel-kv-k">Seg '+(si+1)+' ('+(isC?'curved':'straight')+')</span><span class="panel-kv-v">'+lenTxt+'</span></div>'+
+              '<div class="btn-row"><button class="btn" data-cutseg-edit="'+si+'">Edit curve</button><button class="btn" data-cutseg-toggle="'+si+'">'+(isC?'Make straight':'Make curved')+'</button></div>';
           }
+          html += panelCardHTML('Segments', segHtml, {hint:'Click a segment on the canvas to edit curves with the same handle/angle controls as a piece edge, or use the buttons below.'});
         }
-      } else if(shape && state.buttonSel.shapeId===shape.id && state.buttonSel.selectedIdx!=null
-        && shape.buttonPoints && shape.buttonPoints[state.buttonSel.selectedIdx]){
+      } else if(shape && state.buttonSel.shapeId === shape.id && state.buttonSel.selectedIdx != null && shape.buttonPoints && shape.buttonPoints[state.buttonSel.selectedIdx]){
         const bp = shape.buttonPoints[state.buttonSel.selectedIdx];
-        const bi = state.buttonSel.selectedIdx;
-        html += '<div class="divider"></div><h2>Button marker selected</h2>'+
-          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — '+bp.label+'</div></div>'+
-          '<div class="field"><label>Position ('+state.unit+')</label><div style="font-size:12px">'+pxToCm(bp.x).toFixed(2)+', '+pxToCm(bp.y).toFixed(2)+'</div></div>'+
+        html += panelCardHTML('Button marker',
+          panelKV('Piece', shape.label+' — '+bp.label, {accent:true})+
+          panelKV('Position', pxToCm(bp.x).toFixed(2)+', '+pxToCm(bp.y).toFixed(2)+' '+state.unit)+
           '<button type="button" class="btn primary" id="openGradingFromButton">Edit grade steps</button>'+
-          '<div class="empty-hint" style="margin-top:8px">Drag the purple X to move it. Same marker as the Button tool — grading is on the <b>Grade</b> tab.</div>';
+          '<div class="empty-hint" style="margin-top:8px">Drag the purple X to move it. Same marker as the Button tool — grading is on the <b>Grade</b> tab.</div>');
       } else if(shape && shape.mirrorOf){
         const src = shapeById(shape.mirrorOf.sourceId);
-        html += '<div class="divider"></div><h2>'+shape.label+'</h2>'+
-          '<div class="field"><label>Name</label><input type="text" id="pieceLabel" value="'+shape.label+'"></div>'+
+        html += panelCardHTML('<span data-piece-title="'+shape.id+'">'+escHtml(shape.label)+'</span>',
+          '<div class="field"><label>Name</label><input type="text" id="pieceLabel" value="'+escHtml(shape.label)+'"></div>'+
           '<div class="btn-row"><button class="btn" id="toFront">Bring to front</button><button class="btn" id="toBack">Send to back</button></div>'+
-          '<div class="empty-hint">This is a live mirror of '+(src?src.label:'another piece')+'. It updates automatically — edit '+(src?src.label:'the source')+' instead. Use the Mirror tool to open it into one full pattern.</div>';
+          '<div class="empty-hint">Live mirror of <b>'+(src?escHtml(src.label):'another piece')+'</b>. Edit the source piece instead, or use the Mirror tool to open it into one full pattern.</div>',
+          {badge:'Live mirror'});
       } else if(shape){
-        const pieceLevel = state.selectedPointIndex===null && !(state.selectedEdge && state.selectedEdge.shapeId===shape.id);
-        html += '<div class="panel-piece-title">'+shape.label+'</div>';
+        const showInspector = state.selectedPointIndex === null && !(state.selectedEdge && state.selectedEdge.shapeId === shape.id);
+        const swatch = '<span class="panel-piece-swatch" style="background:'+(shape.color || '#1a2230')+'"></span>';
+        const info = shape.closed ? panelInfoIcon('Click a vertex to edit its position and insert points, click a line to convert it between straight and curved (or double\u2011click an edge), or drag the shape body to move the whole piece.') : '';
+        const dims = shape.closed ? (()=>{
+          const bb = getBBox(shape.points);
+          return pxToCm(bb.w).toFixed(1)+' × '+pxToCm(bb.h).toFixed(1)+' '+state.unit;
+        })() : shape.points.length+' pts';
+        html += '<div class="panel-piece-banner"><div class="panel-piece-banner-main">'+swatch+'<span class="panel-piece-name">'+escHtml(shape.label)+'</span></div><div class="panel-piece-banner-meta"><span class="panel-piece-dims">'+dims+'</span>'+info+'</div></div>';
         if(shape.closed){
           ensureShapeGrainline(shape);
           html += grainlinePanelHTML();
         }
-        if(pieceLevel){
+        if(showInspector){
           html += shapeInspectorHTML(shape);
           if(hasLiveMirror(shape.id)) html += liveMirrorPanelHTML(shape);
           html += '<details class="panel-more"><summary>More options</summary><div class="panel-more-body">';
         }
-        html += '<div class="field"><label>Name</label><input type="text" id="pieceLabel" value="'+shape.label+'"></div>';
+        let moreBody = '<div class="field"><label>Name</label><input type="text" id="pieceLabel" value="'+escHtml(shape.label)+'"></div>';
         if(!state.drag && shapeSelfIntersects(shape)){
-          html += '<div class="empty-hint" style="color:var(--warn);background:rgba(232,97,124,.1);border:1px solid var(--warn);border-radius:6px;padding:8px;margin-bottom:12px">\u26a0 This piece\'s boundary crosses itself \u2014 a curve or point likely got dragged too far. Check its edges and curve handles before exporting.</div>';
+          moreBody += '<div class="panel-alert panel-alert--danger">⚠ This piece\'s boundary crosses itself — check its edges and curve handles before exporting.</div>';
         }
         if(shape.foldInfo){
-          html += '<div class="empty-hint" style="color:#ffd23f;margin-bottom:8px">This piece is folded. Unfold mirrors the flap back flat; edits you made while folded are kept.</div>'+
+          moreBody += '<div class="panel-alert panel-alert--warn">This piece is folded. Unfold mirrors the flap back flat while keeping your edits.</div>'+
             '<button class="btn primary" id="doUnfoldCrop">Unfold</button>';
         }
-        html += '<div class="btn-row"><button class="btn" id="toFront">Bring to front</button><button class="btn" id="toBack">Send to back</button></div>';
-        html += '<button class="btn" id="duplicatePiece">Duplicate this piece</button>';
-        html += '<div class="btn-row"><button class="btn" id="flipH">Flip horizontal</button><button class="btn" id="flipV">Flip vertical</button></div>';
+        moreBody += '<div class="btn-row"><button class="btn" id="toFront">Bring to front</button><button class="btn" id="toBack">Send to back</button></div>'+
+          '<button class="btn" id="duplicatePiece">Duplicate this piece</button>'+
+          '<div class="btn-row"><button class="btn" id="flipH">Flip horizontal</button><button class="btn" id="flipV">Flip vertical</button></div>';
         if(shape.closed){
-          html += '<div class="divider"></div><h2>Piece Info</h2>'+
+          moreBody += '<div class="panel-subhead">Piece Info</div>'+
             '<div class="field"><label>Fabric</label><input type="text" id="pieceFabric" value="'+(shape.pieceInfo.fabric||'')+'" placeholder="e.g. Main shell"></div>'+
             '<div class="field-row"><div class="field"><label>Cut qty</label><input type="number" step="1" min="1" id="pieceCutQty" value="'+shape.pieceInfo.cutQty+'"></div>'+
-            '<div class="field"><label>Ply</label><input type="number" step="1" min="1" id="piecePly" value="'+shape.pieceInfo.ply+'"></div></div>'+
-            '<div class="empty-hint">Shown as a small label under the piece name on canvas and in PDF export.</div>';
+            '<div class="field"><label>Ply</label><input type="number" step="1" min="1" id="piecePly" value="'+shape.pieceInfo.ply+'"></div></div>';
         } else {
-          html += '<div class="empty-hint">This is an open reference line — use <b>Finish (closed)</b> when drawing, or a rectangle / closed piece, to get grainline and piece info.</div>';
+          moreBody += '<div class="empty-hint" style="margin-top:6px">Open reference line — use <b>Finish (closed)</b> when drawing for grainline and piece info.</div>';
         }
-        if(state.selectedPointIndex!==null){
-          const p = shape.points[state.selectedPointIndex];
-          html += '<div class="divider"></div>'+panelH2('Vertex '+(state.selectedPointIndex+1), 'Choose X, Y, or both, then <b>Apply</b> — moves this vertex by that amount from its current position, positive or negative. The fields reset to 0 after each apply so you can keep nudging. You can also drag the corner on the canvas.');
-          html += '<div class="field"><label>Current position</label><div style="font-size:12px;color:var(--accent)">X '+pxToCm(p.x).toFixed(2)+' '+state.unit+', Y '+pxToCm(p.y).toFixed(2)+' '+state.unit+'</div></div>';
-          html += '<div class="check-row"><input type="checkbox" id="useX" '+(state.applyForm.useX?'checked':'')+'> apply X &nbsp;&nbsp; <input type="checkbox" id="useY" '+(state.applyForm.useY?'checked':'')+'> apply Y</div>';
-          html += '<div class="field-row">'+
-            '<div class="field"><label>Move X ('+state.unit+')</label><input type="number" step="0.1" id="ptX" value="0" '+(state.applyForm.useX?'':'disabled')+'></div>'+
-            '<div class="field"><label>Move Y ('+state.unit+')</label><input type="number" step="0.1" id="ptY" value="0" '+(state.applyForm.useY?'':'disabled')+'></div>'+
-            '</div>'+
-            '<button class="btn primary" id="applyPt">Apply</button>';
-          html += '<div class="divider"></div>'+panelH2('Insert point', 'The new point travels along the edge toward the chosen neighbour. Positive = toward it, negative = away from it.')+
-            '<div class="toggle2"><button id="dirNext" class="'+(state.insertForm.dirRef==='next'?'active':'')+'">Toward next (clockwise)</button>'+
-              '<button id="dirPrev" class="'+(state.insertForm.dirRef==='prev'?'active':'')+'">Toward previous (anti-clockwise)</button></div>'+
-            '<div class="field"><label>Distance along outline ('+state.unit+')</label><input type="number" step="0.1" id="insDist" value="'+state.insertForm.distance+'" title="Follows the piece edge; distances longer than one side continue around the boundary."></div>'+
-            '<button class="btn" id="insPt">Add point after this vertex</button>';
-          html += '<div class="divider"></div>'+panelH2('Delete vertex', 'Removes this corner only. The <b>Delete</b> tool does the same when you click a point; click the piece body with Delete to remove the whole piece.')+
-            '<button class="btn danger" id="delPt">Delete this vertex</button>';
-        } else if(state.selectedEdge && state.selectedEdge.shapeId===shape.id){
-          const i = state.selectedEdge.index;
-          const isCurve = shape.segCurve[i];
-          const [ea,eb] = edgeEndpoints(shape,i);
-          html += '<div class="divider"></div><div class="panel-section"><div class="panel-section-head">Edge '+(i+1)+'</div><div class="panel-section-body">';
-          html += edgeLengthResultBoxHTML(shape, i, {compact:true});
-          html += '<p class="edge-stats-note" style="margin:0 0 10px">'+(isCurve?'Curved edge — drag handles on canvas or use fields below.':'Straight edge.')+'</p>';
-          html += '<button class="btn primary" id="toggleCurve">'+(isCurve?'Convert to straight line':'Convert to curve')+'</button>';
+        html += showInspector ? moreBody : panelCardHTML('Piece options', moreBody);
+        if(state.selectedPointIndex !== null){
+          const pt = shape.points[state.selectedPointIndex];
+          html += panelCardHTML('Vertex '+(state.selectedPointIndex+1),
+            panelKV('Position', 'X '+pxToCm(pt.x).toFixed(2)+' · Y '+pxToCm(pt.y).toFixed(2)+' '+state.unit, {accent:true})+
+            '<div class="btn-row" style="margin-bottom:6px">'+
+              '<label class="check-row" style="margin:0;flex:1"><input type="checkbox" id="useX" '+(state.applyForm.useX?'checked':'')+'> Apply X</label>'+
+              '<label class="check-row" style="margin:0;flex:1"><input type="checkbox" id="useY" '+(state.applyForm.useY?'checked':'')+'> Apply Y</label></div>'+
+            '<div class="field-row"><div class="field"><label>Move X ('+state.unit+')</label><input type="number" step="0.1" id="ptX" value="0" '+(state.applyForm.useX?'':'disabled')+'></div>'+
+            '<div class="field"><label>Move Y ('+state.unit+')</label><input type="number" step="0.1" id="ptY" value="0" '+(state.applyForm.useY?'':'disabled')+'></div></div>'+
+            '<button class="btn primary" id="applyPt">Apply</button>',
+            {hint:'Choose X, Y, or both, then <b>Apply</b> — moves this vertex by that amount from its current position, positive or negative. The fields reset to 0 after each apply so you can keep nudging.'})+
+            panelCardHTML('Insert point',
+              '<div class="toggle2"><button id="dirNext" class="'+(state.insertForm.dirRef==='next'?'active':'')+'">Toward next (CW)</button>'+
+              '<button id="dirPrev" class="'+(state.insertForm.dirRef==='prev'?'active':'')+'">Toward prev (CCW)</button></div>'+
+              '<div class="field"><label>Distance along outline ('+state.unit+')</label><input type="number" step="0.1" id="insDist" value="'+state.insertForm.distance+'" title="Follows the piece edge; distances longer than one side continue around the boundary."></div>'+
+              '<button class="btn" id="insPt">Add point after vertex</button>',
+              {hint:'The new point travels along the edge toward the chosen neighbour. Positive = toward it, negative = away from it.'})+
+            panelCardHTML('Delete vertex', '<button class="btn danger" id="delPt">Delete this vertex</button>',
+              {hint:'Removes this corner only. The <b>Delete</b> tool does the same when you click a point.'});
+        } else if(state.selectedEdge && state.selectedEdge.shapeId === shape.id){
+          const idx = state.selectedEdge.index;
+          const isCurve = shape.segCurve[idx];
+          const [ea, eb] = edgeEndpoints(shape, idx);
+          const gradeLink = state.gradeSizes.length > 1 ? 'Per-size lengths and grade rules live in <button type="button" class="btn-link" id="openGradingFromEdge">Grading</button>.' : '';
+          const edgeHint = (isCurve ? 'Curved edge — drag handles on canvas or use the fields below. Angles are relative to each corner&apos;s straight edge (0° = along edge, 90° = perpendicular). Handle 1 shapes the curve near the start point; Handle 2 shapes the curve near the end point.' : 'Straight edge — convert to a curve to edit Bezier handles and angles.') + (gradeLink ? '<br><br>'+gradeLink : '');
+          let edgeBody = edgeLengthResultBoxHTML(shape, idx, {compact:true, hideNote:true}) +
+            '<button class="btn primary" id="toggleCurve">'+(isCurve?'Convert to straight line':'Convert to curve')+'</button>';
           if(isCurve){
-            let ctrl = shape.segControl[i];
+            let ctrl = shape.segControl[idx];
             if(!Array.isArray(ctrl)){
-              // legacy single-handle curve — upgrade to the equivalent 2-handle form on the spot.
-              // Exact quadratic-to-cubic conversion, so the curve's shape doesn't change at all.
-              const q = ctrl || straightQuadraticControl(ea,eb);
-              ctrl = [{x: ea.x+2/3*(q.x-ea.x), y: ea.y+2/3*(q.y-ea.y)}, {x: eb.x+2/3*(q.x-eb.x), y: eb.y+2/3*(q.y-eb.y)}];
-              shape.segControl[i] = ctrl;
+              const q = ctrl || defaultControl(ea, eb);
+              ctrl = [
+                {x: ea.x+2/3*(q.x-ea.x), y: ea.y+2/3*(q.y-ea.y)},
+                {x: eb.x+2/3*(q.x-eb.x), y: eb.y+2/3*(q.y-eb.y)}
+              ];
+              shape.segControl[idx] = ctrl;
             }
-            {
-              const h1a = curveHandleRelativeUiAngle(shape, i, 0);
-              const h2a = curveHandleRelativeUiAngle(shape, i, 1);
-              const angleBtn = (which, deg, uiAngle)=>{
-                const on = handleAngleMatchesPreset(uiAngle, deg);
-                return '<button type="button" class="btn handle-angle-btn'+(on?' active':'')+'" data-handle-which="'+which+'" data-handle-angle="'+deg+'">'+deg+'°</button>';
-              };
-              const bothAngleBtn = (deg)=>{
-                const on = handleAngleMatchesPreset(h1a, deg) && handleAngleMatchesPreset(h2a, deg);
-                return '<button type="button" class="btn'+(on?' active':'')+'" data-handle-which="both" data-handle-angle="'+deg+'">Both '+deg+'°</button>';
-              };
-              html += '<div class="field-row"><div class="field"><label>Handle 1 X</label><input type="number" step="0.1" id="h1x" value="'+pxToCm(ctrl[0].x).toFixed(2)+'"></div>'+
-                '<div class="field"><label>Handle 1 Y</label><input type="number" step="0.1" id="h1y" value="'+pxToCm(ctrl[0].y).toFixed(2)+'"></div></div>'+
-                '<div class="field-row"><div class="field"><label>Handle 1 angle (°)</label><input type="number" step="0.1" id="h1angle" value="'+h1a.toFixed(1)+'"></div></div>'+
-                '<div class="btn-row handle-angle-row">'+angleBtn(0,0,h1a)+angleBtn(0,90,h1a)+angleBtn(0,180,h1a)+angleBtn(0,270,h1a)+'</div>'+
-                '<div class="field-row"><div class="field"><label>Handle 2 X</label><input type="number" step="0.1" id="h2x" value="'+pxToCm(ctrl[1].x).toFixed(2)+'"></div>'+
-                '<div class="field"><label>Handle 2 Y</label><input type="number" step="0.1" id="h2y" value="'+pxToCm(ctrl[1].y).toFixed(2)+'"></div></div>'+
-                '<div class="field-row"><div class="field"><label>Handle 2 angle (°)</label><input type="number" step="0.1" id="h2angle" value="'+h2a.toFixed(1)+'"></div></div>'+
-                '<div class="btn-row handle-angle-row">'+angleBtn(1,0,h2a)+angleBtn(1,90,h2a)+angleBtn(1,180,h2a)+angleBtn(1,270,h2a)+'</div>'+
-                '<div class="empty-hint">Angles are relative to each corner&apos;s straight edge (0°=along edge, 90°=perpendicular). Use each handle&apos;s field or buttons; both-handle presets below.</div>'+
-                '<div class="btn-row handle-angle-row" style="margin-bottom:8px">'+
-                  bothAngleBtn(0)+bothAngleBtn(90)+bothAngleBtn(180)+bothAngleBtn(270)+
-                '</div>'+
-                '<button class="btn primary" id="applyHandles">Apply coordinates</button>'+
-                '<button class="btn" id="applyHandleAngles">Apply angles</button>'+
-                '<button class="btn" id="resetHandles">Reset handles</button>'+
-                '<div class="empty-hint">Handle 1 shapes the curve near the start point, Handle 2 near the end point. Both are also draggable on canvas.</div>';
-            }
+            const h1a = curveHandleRelativeUiAngle(shape, idx, 0);
+            const h2a = curveHandleRelativeUiAngle(shape, idx, 1);
+            const angleBtn = (which, deg, uiAngle)=>'<button type="button" class="btn handle-angle-btn'+(handleAngleMatchesPreset(uiAngle, deg)?' active':'')+'" data-handle-which="'+which+'" data-handle-angle="'+deg+'">'+deg+'°</button>';
+            const bothBtn = (deg)=>'<button type="button" class="btn'+(handleAngleMatchesPreset(h1a, deg) && handleAngleMatchesPreset(h2a, deg)?' active':'')+'" data-handle-which="both" data-handle-angle="'+deg+'">Both '+deg+'°</button>';
+            edgeBody += '<div class="field-row"><div class="field"><label>Handle 1 X</label><input type="number" step="0.1" id="h1x" value="'+pxToCm(ctrl[0].x).toFixed(2)+'"></div>'+
+              '<div class="field"><label>Handle 1 Y</label><input type="number" step="0.1" id="h1y" value="'+pxToCm(ctrl[0].y).toFixed(2)+'"></div></div>'+
+              '<div class="field"><label>Handle 1 angle (°)</label><input type="number" step="0.1" id="h1angle" value="'+h1a.toFixed(1)+'"></div>'+
+              '<div class="btn-row handle-angle-row">'+angleBtn(0,0,h1a)+angleBtn(0,90,h1a)+angleBtn(0,180,h1a)+angleBtn(0,270,h1a)+'</div>'+
+              '<div class="field-row"><div class="field"><label>Handle 2 X</label><input type="number" step="0.1" id="h2x" value="'+pxToCm(ctrl[1].x).toFixed(2)+'"></div>'+
+              '<div class="field"><label>Handle 2 Y</label><input type="number" step="0.1" id="h2y" value="'+pxToCm(ctrl[1].y).toFixed(2)+'"></div></div>'+
+              '<div class="field"><label>Handle 2 angle (°)</label><input type="number" step="0.1" id="h2angle" value="'+h2a.toFixed(1)+'"></div>'+
+              '<div class="btn-row handle-angle-row">'+angleBtn(1,0,h2a)+angleBtn(1,90,h2a)+angleBtn(1,180,h2a)+angleBtn(1,270,h2a)+'</div>'+
+              '<div class="btn-row handle-angle-row">'+bothBtn(0)+bothBtn(90)+bothBtn(180)+bothBtn(270)+'</div>'+
+              '<div class="btn-row"><button class="btn primary" id="applyHandles">Apply coords</button><button class="btn" id="applyHandleAngles">Apply angles</button></div>'+
+              '<button class="btn" id="resetHandles">Reset handles</button>';
           }
-          html += '</div></div>';
+          html += panelCardHTML('Edge '+(idx+1), edgeBody, {badge: isCurve?'Curved':'Straight', hint: edgeHint});
         }
-        if(pieceLevel) html += '</div></details>';
+        if(showInspector) html += '</div></details>';
       } else {
-        html += panelHintIcon(state.shapes.length?'Click a piece on the canvas to edit transform and appearance.':'No pieces yet. Use Rectangle or Line/Curve to create one.');
+        html += panelCardHTML('Selection',
+          '<div class="empty-hint">'+(state.shapes.length?'Click a piece on the canvas to edit transform, appearance, corners, or edges.':'No pieces yet. Use Rectangle or Line/Curve to create one.')+'</div>') +
+          piecesCardHTML();
       }
-      if(state.selectedGuideId!==null){
+      if(state.selectedGuideId !== null){
         const gd = state.guides.find(g=>g.id===state.selectedGuideId);
         if(gd) html += guidePanelHTML(gd);
       }
@@ -11311,47 +12041,43 @@
       bindPanelEvents();
       return;
     }
-
-    else if(state.tool==='guide'){
-      html += panelH2('Guide lines', 'Click for vertical · Shift+click for horizontal · Drag to move · Points snap when nearby.')+
-        '<div class="btn-row"><button class="btn" id="addVGuide">+ Vertical</button><button class="btn" id="addHGuide">+ Horizontal</button></div>'+
-        '<div class="divider"></div><h2>Active guides</h2>'+guideListHTML();
-      if(state.selectedGuideId!==null){
+    if(state.tool === 'guide'){
+      html += panelCardHTML('Guide lines',
+        '<div class="btn-row"><button class="btn" id="addVGuide">+ Vertical</button><button class="btn" id="addHGuide">+ Horizontal</button></div>',
+        {hint:'Click for vertical · Shift+click for horizontal · Drag to move · Points snap when nearby.'})+
+        panelCardHTML('Active guides',
+          state.guides.length ? '<div class="shape-list">'+state.guides.map(g=>{
+            const sel = g.id===state.selectedGuideId?' selected':'';
+            const lbl = (g.type==='v'?'Vertical':'Horizontal')+' @ '+pxToCm(g.pos).toFixed(2)+' '+state.unit;
+            return '<div class="shape-row'+sel+'" data-pick-guide="'+g.id+'"><span class="swatch" style="background:#4fd1ff"></span><span class="name">'+lbl+'</span><button class="del" data-del-guide="'+g.id+'">✕</button></div>';
+          }).join('')+'</div>' : '<div class="empty-hint">No guides yet. Click the canvas to drop one (Shift-click for horizontal).</div>',
+          {badge: state.guides.length});
+      if(state.selectedGuideId !== null){
         const gd = state.guides.find(g=>g.id===state.selectedGuideId);
         if(gd) html += guidePanelHTML(gd);
       }
-    }
-
-    else if(state.tool==='rectangle'){
-      html += panelH2('Rectangle Tool', 'Click the canvas to place a rectangle at the top-left corner using these dimensions.')+
+    } else if(state.tool === 'rectangle'){
+      html += panelCardHTML('Rectangle dimensions',
         '<div class="field-row"><div class="field"><label>Length ('+state.unit+')</label><input type="number" step="0.5" id="rectLen" value="'+state.rectForm.length+'"></div>'+
-        '<div class="field"><label>Width ('+state.unit+')</label><input type="number" step="0.5" id="rectWid" value="'+state.rectForm.width+'"></div></div>'+
-        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
-    }
-
-    else if(state.tool==='circle'){
-      html += panelH2('Circle Tool', 'Click the canvas to place a circle — top-left corner of its bounding box, same as Rectangle.')+
-        '<div class="field"><label>Radius ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="circleRad" value="'+state.circleForm.radius+'"></div>'+
-        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
-    }
-
-    else if(state.tool==='ellipse'){
-      html += panelH2('Ellipse Tool', 'Click the canvas to place an ellipse — top-left corner of its bounding box.')+
+        '<div class="field"><label>Width ('+state.unit+')</label><input type="number" step="0.5" id="rectWid" value="'+state.rectForm.width+'"></div></div>',
+        {hint:'Click the canvas to place a rectangle at the top-left corner using these dimensions.'}) + piecesCardHTML();
+    } else if(state.tool === 'circle'){
+      html += panelCardHTML('Circle dimensions',
+        '<div class="field"><label>Radius ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="circleRad" value="'+state.circleForm.radius+'"></div>',
+        {hint:'Click the canvas to place a circle — top-left corner of its bounding box, same as Rectangle.'}) + piecesCardHTML();
+    } else if(state.tool === 'ellipse'){
+      html += panelCardHTML('Ellipse dimensions',
         '<div class="field-row"><div class="field"><label>Radius X ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="ellipseRx" value="'+state.ellipseForm.rx+'"></div>'+
-        '<div class="field"><label>Radius Y ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="ellipseRy" value="'+state.ellipseForm.ry+'"></div></div>'+
-        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
-    }
-
-    else if(state.tool==='polygon'){
-      html += panelH2('Polygon Tool', 'Click the canvas to place a regular polygon — top-left corner of its bounding box.')+
+        '<div class="field"><label>Radius Y ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="ellipseRy" value="'+state.ellipseForm.ry+'"></div></div>',
+        {hint:'Click the canvas to place an ellipse — top-left corner of its bounding box.'}) + piecesCardHTML();
+    } else if(state.tool === 'polygon'){
+      html += panelCardHTML('Polygon settings',
         '<div class="field-row"><div class="field"><label>Sides</label><input type="number" step="1" min="3" max="64" id="polySides" value="'+state.polygonForm.sides+'"></div>'+
-        '<div class="field"><label>Radius ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="polyRad" value="'+state.polygonForm.radius+'"></div></div>'+
-        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
-    }
-
-    else if(state.tool==='draw'){
-      const d = state.draw || {points:[],curveMode:false};
-      const kind = state.drawRibbonKind || 'line';
+        '<div class="field"><label>Radius ('+state.unit+')</label><input type="number" step="0.5" min="0.25" id="polyRad" value="'+state.polygonForm.radius+'"></div></div>',
+        {hint:'Click the canvas to place a regular polygon — top-left corner of its bounding box.'}) + piecesCardHTML();
+    } else if(state.tool === 'draw'){
+      const dr = state.draw || {points:[], curveMode:false};
+      const rk = state.drawRibbonKind || 'line';
       const titles = {line:'Line Tool', curve:'Curve Tool', arc:'Arc Tool', polygon:'Polygon Tool', closedPiece:'Closed Piece', openLine:'Open Line'};
       const hints = {
         line:'Click to place points — snaps to <b>buttons</b> (purple X) and <b>corners</b> when you click near them. Finish creates a separate line/piece. Hold <b>Ctrl</b> while clicking a corner or edge only when you want to join into that piece.',
@@ -11359,763 +12085,656 @@
         arc:'Place points along the arc; segments are curved. Double-click to finish.',
         polygon:'Click each corner. Double-click or Finish (closed) when you have at least 3 points.',
         closedPiece:'Click points around the piece outline, then Finish (closed).',
-        openLine:'Click points for an open path, then Finish (open).',
+        openLine:'Click points for an open path, then Finish (open).'
       };
-      const closedPrimary = state.drawPreset==='closed';
-      const polyMode = POLYLINE_RUBBER_KINDS.has(kind) && !d.curveMode;
-      const p = d.poly || {pinLength:false, pinAngle:false, lengthCm:0, angleDeg:0, angleSnap:'off'};
-      const totalLen = polylinePathLengthCm(d.points, d.previewPos);
-      const drawTitle = polyMode?'Polyline':(titles[kind]||'Line / Curve Tool');
-      const drawHint = polyMode
+      const isClosed = state.drawPreset === 'closed';
+      const polyOn = POLYLINE_RUBBER_KINDS.has(rk) && !dr.curveMode;
+      const poly = dr.poly || {pinLength:false, pinAngle:false, lengthCm:0, angleDeg:0, angleSnap:'off'};
+      const totalCm = polylinePathLengthCm(dr.points, dr.previewPos);
+      const cardTitle = polyOn ? 'Polyline' : (titles[rk] || 'Line / Curve');
+      const cardHint = polyOn
         ? 'Free drawing. Tick a box to pin the length or the angle. Click back on the first point to close the shape. Pins come off on their own once the line is finished.<br><br><b>Enter</b> finishes the line · <b>Backspace</b> removes the last point · <b>Esc</b> starts over'
-        : (hints[kind]||hints.line);
-      html += panelH2(drawTitle, drawHint)+
-        '<div class="toggle2"><button id="segStraight" class="'+(!d.curveMode?'active':'')+'">Straight</button><button id="segCurve" class="'+(d.curveMode?'active':'')+'">Smooth curve</button></div>';
-      if(polyMode){
-        const snapBtns = ['off','15','45','90'].map(m=>'<button type="button" class="poly-ang-snap'+(p.angleSnap===m?' active':'')+'" data-poly-snap="'+m+'">'+(m==='off'?'Off':m+'°')+'</button>').join('');
-        html += ''+
-          '<div class="field"><label style="display:flex;gap:8px;align-items:center;font-weight:500"><input type="checkbox" id="polyPinLen" '+(p.pinLength?'checked':'')+'> Length ('+state.unit+')</label>'+
-          '<input type="number" step="0.1" min="0" id="polyLenIn" value="'+p.lengthCm+'"'+(p.pinLength?'':' disabled')+'></div>'+
-          '<div class="field"><label style="display:flex;gap:8px;align-items:center;font-weight:500"><input type="checkbox" id="polyPinAng" '+(p.pinAngle?'checked':'')+'> Angle (°)</label>'+
-          '<input type="number" step="0.1" id="polyAngIn" value="'+p.angleDeg+'"'+(p.pinAngle?'':' disabled')+'></div>'+
-          '<div class="field"><label>Snap the angle to</label><div class="toggle2">'+snapBtns+'</div></div>'+
-          '<div style="font-size:12px;margin:8px 0 4px;font-family:IBM Plex Mono, monospace">L '+p.lengthCm+' &nbsp; A '+p.angleDeg+'° &nbsp; Total '+totalLen+' '+state.unit+'</div>';
+        : (hints[rk] || hints.line);
+      let body = '<div class="toggle2"><button id="segStraight" class="'+(dr.curveMode?'':'active')+'">Straight</button><button id="segCurve" class="'+(dr.curveMode?'active':'')+'">Smooth curve</button></div>';
+      if(polyOn){
+        const snaps = ['off','15','45','90'].map(s=>'<button type="button" class="poly-ang-snap'+(poly.angleSnap===s?' active':'')+'" data-poly-snap="'+s+'">'+(s==='off'?'Off':s+'°')+'</button>').join('');
+        body += '<div class="field-row"><div class="field"><label class="check-row" style="margin-bottom:4px"><input type="checkbox" id="polyPinLen" '+(poly.pinLength?'checked':'')+'><span>Length ('+state.unit+')</span></label><input type="number" step="0.1" min="0" id="polyLenIn" value="'+poly.lengthCm+'"'+(poly.pinLength?'':' disabled')+'></div>'+
+          '<div class="field"><label class="check-row" style="margin-bottom:4px"><input type="checkbox" id="polyPinAng" '+(poly.pinAngle?'checked':'')+'><span>Angle (°)</span></label><input type="number" step="0.1" id="polyAngIn" value="'+poly.angleDeg+'"'+(poly.pinAngle?'':' disabled')+'></div></div>'+
+          '<div class="field"><label>Snap angle</label><div class="toggle2">'+snaps+'</div></div>'+
+          panelKV('Live segment', 'L '+poly.lengthCm+' · A '+poly.angleDeg+'° · Total '+totalCm+' '+state.unit, {accent:true});
       }
-      html += '<div class="field"><label>Points placed</label><div style="font-size:12px">'+d.points.length+'</div></div>'+
-        '<button class="btn" id="undoPt" '+(d.points.length?'':'disabled')+'>Undo last point</button>'+
-        '<div class="btn-row"><button class="btn'+(closedPrimary?'':' primary')+'" id="finishOpen">Finish (open)</button><button class="btn'+(closedPrimary?' primary':'')+'" id="finishClosed">Finish (closed)</button></div>'+
-        '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
-    }
-
-    else if(state.tool==='seam'){
-      html += panelH2('Seam Allowance', 'Click an edge to set just that edge\'s allowance, or click a first point then a second point along the same piece to set the allowance across every edge between them, going clockwise from the first point to the second — straight and curved edges are each kept exactly as they are.');
-      html += '<div class="field"><label>Miter limit (× seam width)</label><input type="number" step="1" min="2" max="40" id="seamMiterLimit" value="'+(state.seamMiterLimit!=null?state.seamMiterLimit:15)+'"></div>'+
-        '<div class="field"><label>Acute clamp: min turn (°)</label><input type="number" step="1" min="12" max="60" id="seamAcuteMiterDeg" value="'+(state.seamAcuteMiterDeg!=null?state.seamAcuteMiterDeg:28)+'"></div>'+
-        '<div class="field"><label>Acute clamp: max spike (× seam)</label><input type="number" step="0.1" min="1.25" max="3" id="seamAcuteMaxSpike" value="'+(state.seamAcuteMaxSpike!=null?state.seamAcuteMaxSpike:1.75)+'">'+
-        '<div class="empty-hint" style="margin-top:4px">Turns ≥ min angle → full miter (up to miter limit). Sharper joins clamp the apex to max spike × allowance.</div></div>';
+      body += panelKV('Points placed', dr.points.length, {accent: dr.points.length>0})+
+        '<button class="btn" id="undoPt" '+(dr.points.length?'':'disabled')+'>Undo last point</button>'+
+        '<div class="btn-row"><button class="btn'+(isClosed?'':' primary')+'" id="finishOpen">Finish (open)</button>'+
+        '<button class="btn'+(isClosed?' primary':'')+'" id="finishClosed">Finish (closed)</button></div>';
+      html += panelCardHTML(cardTitle, body, {hint: cardHint}) + piecesCardHTML();
+    } else if(state.tool === 'seam'){
+      html += panelCardHTML('Corner clamp settings',
+        '<div class="field"><label>Miter limit (× seam width)</label><input type="number" step="1" min="2" max="40" id="seamMiterLimit" value="'+(state.seamMiterLimit!=null?state.seamMiterLimit:15)+'"></div>'+
+        '<div class="field-row"><div class="field"><label>Min turn (°)</label><input type="number" step="1" min="12" max="60" id="seamAcuteMiterDeg" value="'+(state.seamAcuteMiterDeg!=null?state.seamAcuteMiterDeg:28)+'"></div>'+
+        '<div class="field"><label>Max spike (×)</label><input type="number" step="0.1" min="1.25" max="3" id="seamAcuteMaxSpike" value="'+(state.seamAcuteMaxSpike!=null?state.seamAcuteMaxSpike:1.75)+'"></div></div>'+
+        '<div class="empty-hint">Turns ≥ min angle use full miter (up to limit). Sharper joins clamp to max spike × allowance.</div>',
+        {hint:'Click an edge to set just that edge\'s allowance, or click a first point then a second point along the same piece to set the allowance across every edge between them, going clockwise.'});
       if(state.selectedEdge){
-        const s = shapeById(state.selectedEdge.shapeId);
-        const i = state.selectedEdge.index;
-        const onFold = s.foldEdge === i;
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' — edge '+(i+1)+'</div></div>';
-        if(onFold){
-          html += '<div class="empty-hint" style="color:var(--warn)">This edge is marked <b>place on fold</b> — seam allowance is not used here. Use <b>Unfold</b> first if you need seam on this edge.</div>';
-        } else {
-          html += '<div class="field"><label>Seam allowance ('+state.unit+')</label><input type="number" step="0.1" min="0" id="seamVal" value="'+(pxToCm(s.edgeSeam[i]||cmToPx(1))).toFixed(2)+'"></div>'+
+        const es = shapeById(state.selectedEdge.shapeId);
+        const ei = state.selectedEdge.index;
+        const isFold = es.foldEdge === ei;
+        let sb = panelKV('Target', es.label+' — edge '+(ei+1), {accent:true});
+        sb += isFold
+          ? '<div class="panel-alert panel-alert--warn">This edge is marked <b>place on fold</b> — seam allowance is not used here. Use <b>Unfold</b> first if needed.</div>'
+          : '<div class="field"><label>Seam allowance ('+state.unit+')</label><input type="number" step="0.1" min="0" id="seamVal" value="'+pxToCm(es.edgeSeam[ei]||cmToPx(1)).toFixed(2)+'"></div>'+
             '<button class="btn primary" id="applySeam">Apply to this edge</button>'+
-            (s.edgeSeam[i]?'<button class="btn danger" id="removeSeam">Remove from this edge</button>':'')+
-            '<button class="btn" id="applySeamAll">Apply this value to all edges</button>';
-        }
+            (es.edgeSeam[ei]?'<button class="btn danger" id="removeSeam">Remove from this edge</button>':'')+
+            '<button class="btn" id="applySeamAll">Apply to all edges</button>';
+        html += panelCardHTML('Edge seam', sb);
       }
-      if(state.seamRange.shapeId!==null){
-        const sr = state.seamRange;
-        const s = shapeById(sr.shapeId);
-        html += '<div class="divider"></div><h2>Seam Range (2 points)</h2>'+
-          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>'+
-          '<div class="field"><label>Points selected</label><div style="font-size:12px">'+sr.indices.length+' / 2</div></div>';
-        if(s && sr.indices.length===2){
+      if(state.seamRange.shapeId !== null){
+        const sr = state.seamRange, s = shapeById(sr.shapeId);
+        let rb = panelKV('Piece', s?s.label:'—', {accent:true}) + panelKV('Points selected', sr.indices.length+' / 2');
+        if(s && sr.indices.length === 2){
           const edges = seamRangeEdgeIndices(s, sr.indices[0], sr.indices[1]);
-          html += '<div class="field"><label>Edges covered</label><div style="font-size:12px">'+edges.length+' edge'+(edges.length===1?'':'s')+' (clockwise from the first point)</div></div>';
-          html += '<div class="field"><label>Seam allowance ('+state.unit+')</label><input type="number" step="0.1" min="0" id="seamRangeVal" value="1"></div>'+
-            '<button class="btn primary" id="applySeamRange">Apply to these '+edges.length+' edges</button>';
+          rb += panelKV('Edges covered', edges.length+' edge'+(edges.length===1?'':'s')+' (CW)')+
+            '<div class="field"><label>Seam allowance ('+state.unit+')</label><input type="number" step="0.1" min="0" id="seamRangeVal" value="1"></div>'+
+            '<button class="btn primary" id="applySeamRange">Apply to '+edges.length+' edges</button>';
         }
-        html += '<button class="btn" id="resetSeamRange">Reset range selection</button>';
+        rb += '<button class="btn" id="resetSeamRange">Reset range</button>';
+        html += panelCardHTML('Seam range', rb);
       }
       if(state.selectedCorner){
-        const s = shapeById(state.selectedCorner.shapeId);
-        const pi = state.selectedCorner.pointIndex;
-        const cur = (s.cornerStyles && s.cornerStyles[pi]) || 'miter';
-        const miterCount = (s.cornerStyles||[]).filter(c=>c==='miter').length;
-        const acuteHint = isAcuteSeamCorner(s, pi)
-          ? '<div class="empty-hint" style="margin-top:6px;color:#ffd23f">Very acute angle at this corner — seam is clamped so it won&apos;t spike. Adjust the curve handle for a wider turn if you need a longer miter.</div>'
-          : '';
-        html += '<div class="divider"></div>'+panelH2('Corner Style — vertex '+(pi+1), 'How the seam allowance corner is drawn at just this point — other corners on this piece are unaffected.')+
-          acuteHint+
-          '<div class="toggle2"><button id="cornerMiter" class="'+(cur==='miter'?'active':'')+'">Miter / Symmetry</button>'+
-          '<button id="cornerBevel" class="'+(cur==='bevel'?'active':'')+'">Bevel</button>'+
-          '<button id="cornerRound" class="'+(cur==='round'?'active':'')+'">Rounded</button></div>'+
-          '<div class="toggle2"><button id="cornerPerpPrev" class="'+(cur==='perp-prev'?'active':'')+'">Perpendicular (Prev)</button>'+
-          '<button id="cornerPerpNext" class="'+(cur==='perp-next'?'active':'')+'">Perpendicular (Next)</button></div>'+
-          '<div class="toggle2"><button id="cornerPerpSym" class="'+(cur==='perp-sym'?'active':'')+'" style="flex:1">Perpendicular (Symmetric)</button></div>'+
-          '<div class="toggle2"><button id="cornerClip" class="'+(cur==='clip'?'active':'')+'" style="flex:1">Clipped (bulk-reducing notch)</button></div>'+
-          '<div class="toggle2"><button id="cornerNotch" class="'+(cur==='notch'?'active':'')+'" style="flex:1">Notched (for concave/tight corners)</button></div>'+
-          '<div class="toggle2"><button id="cornerSquare" class="'+(cur==='square'?'active':'')+'" style="flex:1">Square / Boxed (folded box corner)</button></div>'+
-          '<div class="toggle2"><button id="cornerFlag" class="'+(cur==='flag'?'active':'')+'" style="flex:1">Flagged (extend to peak, drop vertical)</button></div>'+
-          '<div class="divider"></div><button class="btn" id="applyCornerAll">Set every corner on this piece to \u201c'+cur+'\u201d</button>'+
-          (miterCount>0 ? '<div class="empty-hint" style="color:#ffd23f;margin-top:6px">'+miterCount+' corner(s) on this piece still use Miter, which can overlap itself at sharp or near-tangent points (like a fold tip). Bevel or Rounded avoid that.</div>' : '');
+        const cs = shapeById(state.selectedCorner.shapeId);
+        const ci = state.selectedCorner.pointIndex;
+        const st = (cs.cornerStyles && cs.cornerStyles[ci]) || 'miter';
+        const miterCount = (cs.cornerStyles || []).filter(c=>c==='miter').length;
+        let cb = isAcuteSeamCorner(cs, ci)
+          ? '<div class="panel-alert panel-alert--warn">Very acute angle — seam is clamped so it won&apos;t spike. Adjust the curve handle for a wider turn if needed.</div>' : '';
+        cb += '<div class="toggle2"><button id="cornerMiter" class="'+(st==='miter'?'active':'')+'">Miter</button><button id="cornerBevel" class="'+(st==='bevel'?'active':'')+'">Bevel</button><button id="cornerRound" class="'+(st==='round'?'active':'')+'">Rounded</button></div>'+
+          '<div class="toggle2"><button id="cornerPerpPrev" class="'+(st==='perp-prev'?'active':'')+'">Perp (Prev)</button><button id="cornerPerpNext" class="'+(st==='perp-next'?'active':'')+'">Perp (Next)</button></div>'+
+          '<div class="toggle2"><button id="cornerPerpSym" class="'+(st==='perp-sym'?'active':'')+'">Perpendicular (Symmetric)</button></div>'+
+          '<div class="toggle2"><button id="cornerClip" class="'+(st==='clip'?'active':'')+'">Clipped (bulk-reducing notch)</button></div>'+
+          '<div class="toggle2"><button id="cornerNotch" class="'+(st==='notch'?'active':'')+'">Notched (concave / tight)</button></div>'+
+          '<div class="toggle2"><button id="cornerSquare" class="'+(st==='square'?'active':'')+'">Square / Boxed (folded corner)</button></div>'+
+          '<div class="toggle2"><button id="cornerFlag" class="'+(st==='flag'?'active':'')+'">Flagged (extend &amp; drop)</button></div>'+
+          '<button class="btn" id="applyCornerAll">Set all corners to “'+st+'”</button>'+
+          (miterCount>0 ? '<div class="panel-alert panel-alert--warn" style="margin-top:7px">'+miterCount+' corner(s) still use Miter, which can overlap at sharp turns. Bevel or Rounded avoid that.</div>' : '');
+        html += panelCardHTML('Corner style · pt '+(ci+1), cb, {badge:st, hint:'How the seam allowance corner is drawn at just this point — other corners on this piece are unaffected.'});
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='notch'){
-      html += panelH2('Notches', 'Click an edge to place a notch, or click an existing notch to edit it. While editing, use <b>Distance from edge start</b> for the base size and the grading table below for each other size — coloured dashed outlines on the canvas show where the notch moves.');
+      html += piecesCardHTML();
+    } else if(state.tool === 'notch'){
       if(state.selectedEdge){
         const s = shapeById(state.selectedEdge.shapeId);
-        const i = state.selectedEdge.index;
-        const [a,b] = edgeEndpoints(s,i);
-        const edgeLenCm = pxToCm(edgeArcLengthPx(s,i));
-        const seamCm = s.edgeSeam[i] ? pxToCm(s.edgeSeam[i]) : null;
-        const editing = state.editingNotch && state.editingNotch.shapeId===s.id && s.notches[state.editingNotch.index] && s.notches[state.editingNotch.index].edgeIndex===i ? state.editingNotch : null;
-        const gradeSz = editing && state.editingNotchGradeSize!=null ? state.gradeSizes[state.editingNotchGradeSize] : null;
-        const distLabel = gradeSz && state.editingNotchGradeSize!==state.baseSizeIndex
-          ? ('Distance from corner — '+gradeSz.name+' ('+state.unit+')')
-          : ('Distance from corner ('+state.unit+')');
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' — edge '+(i+1)+' ('+edgeLenCm.toFixed(1)+' '+state.unit+' long)</div></div>'+
-          (editing ? '<div class="field"><div style="font-size:12px;color:#ffd23f">Editing this notch'+(gradeSz && state.editingNotchGradeSize!==state.baseSizeIndex ? ' on <b>'+gradeSz.name+'</b> grade line' : '')+' — <a href="#" id="cancelEditNotch" style="color:var(--accent)">cancel</a></div>'+
-            (state.editingNotchGradeSize!=null && state.editingNotchGradeSize!==state.baseSizeIndex
-              ? '<div class="empty-hint" style="margin-top:4px">Distance changes apply to this dashed line only — other sizes stay as they are.</div>'
-              : '')+'</div>' : '')+
-          (seamCm!==null
-            ? '<div class="field"><label>Seam allowance on this edge</label><div style="font-size:12px;color:#8fd19e">'+seamCm.toFixed(2)+' '+state.unit+' — <a href="#" id="matchSeamDepth" style="color:var(--accent)">use as notch depth</a></div></div>'
-            : '<div class="field"><label>Seam allowance on this edge</label><div style="font-size:12px;color:#e8617c">none set — add one with the Seam tool so this notch has something to cut into</div></div>')+
-          '<div class="field"><label>Notch shape</label><div class="toggle2">'+
-            '<button data-notch-type="v" class="'+(state.notchForm.type==='v'?'active':'')+'">V (cuts a nick in the seam line)</button>'+
-            '<button data-notch-type="i" class="'+(state.notchForm.type==='i'?'active':'')+'">I (line mark only)</button>'+
-          '</div></div>'+
-          '<div class="field-row"><div class="field"><label>'+distLabel+'</label><input type="number" step="0.1" min="0" id="notchDist" value="'+state.notchForm.dist+'"></div>'+
+        const ei = state.selectedEdge.index;
+        const edgeLenCm = pxToCm(edgeArcLengthPx(s, ei));
+        const edgeSeamCm = s.edgeSeam[ei] ? pxToCm(s.edgeSeam[ei]) : null;
+        const ed = (state.editingNotch && state.editingNotch.shapeId === s.id && s.notches[state.editingNotch.index] && s.notches[state.editingNotch.index].edgeIndex === ei) ? state.editingNotch : null;
+        const edSz = ed && state.editingNotchGradeSize != null ? state.gradeSizes[state.editingNotchGradeSize] : null;
+        const distLbl = edSz && state.editingNotchGradeSize !== state.baseSizeIndex ? 'Distance — '+edSz.name+' ('+state.unit+')' : 'Distance ('+state.unit+')';
+        let nb = panelKV('Edge', s.label+' · edge '+(ei+1)+' ('+edgeLenCm.toFixed(1)+' '+state.unit+')', {accent:true});
+        if(ed){
+          nb += '<div class="panel-alert panel-alert--info">Editing notch'+(edSz && state.editingNotchGradeSize!==state.baseSizeIndex ? ' on <b>'+edSz.name+'</b>' : '')+
+            ' — <a href="#" id="cancelEditNotch" style="color:var(--accent-hover);font-weight:700">cancel</a>'+
+            (state.editingNotchGradeSize!=null && state.editingNotchGradeSize!==state.baseSizeIndex ? '<div style="margin-top:4px;font-size:10.5px">Changes apply to this dashed grade line only.</div>' : '')+'</div>';
+        }
+        nb += edgeSeamCm !== null
+          ? panelKV('Edge seam', edgeSeamCm.toFixed(2)+' '+state.unit+' · <a href="#" id="matchSeamDepth" style="color:var(--accent-hover)">use depth</a>', {accent:true})
+          : '<div class="panel-alert panel-alert--danger">No seam allowance on this edge — add one with Seam first.</div>';
+        nb += '<div class="field"><label>Notch shape</label><div class="toggle2">'+
+          '<button data-notch-type="v" class="'+(state.notchForm.type==='v'?'active':'')+'">V (cuts nick)</button>'+
+          '<button data-notch-type="i" class="'+(state.notchForm.type==='i'?'active':'')+'">I (mark only)</button></div></div>'+
+          '<div class="field-row"><div class="field"><label>'+distLbl+'</label><input type="number" step="0.1" min="0" id="notchDist" value="'+state.notchForm.dist+'"></div>'+
           '<div class="field"><label>Depth ('+state.unit+')</label><input type="number" step="0.01" min="0.01" id="notchDepth" value="'+state.notchForm.depth+'"></div></div>'+
           (state.notchForm.type==='v' ? '<div class="field"><label>Width ('+state.unit+')</label><input type="number" step="0.01" min="0.01" id="notchWidth" value="'+state.notchForm.width+'"></div>' : '')+
-          '<div class="empty-hint" style="margin:6px 0 8px">Distance is measured <b>from the chosen end</b> of this edge — the start corner is the left button, the end corner is the right button.</div>'+
-          '<div class="btn-row">'+
-            '<button class="btn primary" id="addNotchFromLeft">'+(editing?'Save from left':'Add notch from left')+'</button>'+
-            '<button class="btn primary" id="addNotchFromRight">'+(editing?'Save from right':'Add notch from right')+'</button>'+
-          '</div>';
-        if(editing && state.gradeSizes.length>1){
-          html += '<div class="divider"></div><h3 style="margin:0 0 8px;font-size:12px;font-weight:600">Notch grading — distance along edge</h3>';
-          html += gradeNotchRuleTableHTML(s, editing.index);
+          '<div class="empty-hint">Distance is measured from the chosen end of this edge.</div>'+
+          '<div class="btn-row"><button class="btn primary" id="addNotchFromLeft">'+(ed?'Save left':'Add from left')+'</button>'+
+          '<button class="btn primary" id="addNotchFromRight">'+(ed?'Save right':'Add from right')+'</button></div>';
+        html += panelCardHTML('Notch placement', nb, {hint:'Click an edge to place a notch, or click an existing notch to edit it.'});
+        if(ed && state.gradeSizes.length > 1){
+          html += panelCardHTML('Notch grading', gradeNotchRuleTableHTML(s, ed.index), {hint:'Distance adjustment per size along this edge.'});
         }
-        const onThis = s.notches.map((nt,ni)=>({nt,ni})).filter(({nt})=>nt.edgeIndex===i);
-        if(onThis.length){
-          html += '<div class="divider"></div><h2>Notches on this edge</h2>';
-          if(seamCm!==null && onThis.some(({nt})=>Math.abs(pxToCm(nt.depth)-seamCm)>0.01)){
-            html += '<button class="btn" id="matchAllNotchDepths" style="margin-bottom:8px">Set all these to seam depth ('+seamCm.toFixed(2)+' '+state.unit+')</button>';
+        const edgeNotches = s.notches.map((nt, ni)=>({nt, ni})).filter(({nt})=>nt.edgeIndex===ei);
+        if(edgeNotches.length){
+          let nlHtml = '';
+          if(edgeSeamCm !== null && edgeNotches.some(({nt})=>Math.abs(pxToCm(nt.depth)-edgeSeamCm)>0.01)){
+            nlHtml += '<button class="btn" id="matchAllNotchDepths">Set all to seam depth ('+edgeSeamCm.toFixed(2)+' '+state.unit+')</button>';
           }
-          onThis.forEach(({nt,ni})=>{
-            const typeLabel = {v:'V',u:'U',t:'T',i:'I'}[nt.type||'v'];
-            const offSeam = seamCm!==null && Math.abs(pxToCm(nt.depth)-seamCm)>0.01;
-            const isEditing = editing && editing.index===ni;
-            html += '<div class="shape-row" style="'+(isEditing?'outline:1px solid #ffd23f':'')+'"><a href="#" data-edit-notch="'+ni+'" class="name" style="cursor:pointer;'+(isEditing?'color:#ffd23f':'')+'">'+typeLabel+' — '+pxToCm(arcLengthPxAtT(s,i,nt.t)).toFixed(1)+' '+state.unit+' in, depth '+pxToCm(nt.depth).toFixed(2)+'</a>'+
-              (offSeam ? ' <a href="#" data-match-notch="'+ni+'" style="color:var(--accent)">match seam</a>' : '')+
+          nlHtml += '<div class="shape-list">'+edgeNotches.map(({nt, ni})=>{
+            const tChar = {v:'V', u:'U', t:'T', i:'I'}[nt.type||'v'];
+            const mismatch = edgeSeamCm !== null && Math.abs(pxToCm(nt.depth)-edgeSeamCm)>0.01;
+            return '<div class="shape-row'+(ed && ed.index===ni?' selected':'')+'"><a href="#" data-edit-notch="'+ni+'" class="name" style="cursor:pointer;text-decoration:none;color:inherit">'+
+              tChar+' — '+pxToCm(arcLengthPxAtT(s, ei, nt.t)).toFixed(1)+' '+state.unit+' in, depth '+pxToCm(nt.depth).toFixed(2)+'</a>'+
+              (mismatch?' <a href="#" data-match-notch="'+ni+'" style="color:var(--accent-hover);font-size:10.5px;font-weight:600;flex-shrink:0">match</a>':'')+
               '<button class="del" data-rm-notch="'+ni+'" data-rm-notch-shape="'+s.id+'">✕</button></div>';
-          });
+          }).join('')+'</div>';
+          html += panelCardHTML('Notches on this edge', nlHtml, {badge: edgeNotches.length});
         }
+      } else {
+        html += panelCardHTML('Notches', '<div class="empty-hint">Click an edge on a piece to place a notch, or click an existing notch on the canvas to edit or grade it.</div>',
+          {hint:'Use <b>Distance from corner</b> for the base size and the grading table for other sizes.'});
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='blend'){
-      const bsel = state.blendSelection;
-      html += panelH2('Blend Curve', 'Click a piece, then click a start point and an end point along it. Every segment in between will be blended into one smooth flowing curve through all the points.');
-      if(bsel.shapeId){
-        const s = shapeById(bsel.shapeId);
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>'+
-          '<div class="field"><label>Points selected</label><div style="font-size:12px">'+bsel.indices.length+' / 2</div></div>'+
-          '<button class="btn primary" id="doBlend" '+(bsel.indices.length===2?'':'disabled')+'>Blend into smooth curve</button>'+
+      html += piecesCardHTML();
+    } else if(state.tool === 'blend'){
+      const bs = state.blendSelection;
+      let bb = '';
+      if(bs.shapeId){
+        const s = shapeById(bs.shapeId);
+        bb += panelKV('Piece', s?s.label:'—', {accent:true}) +
+          panelKV('Points selected', bs.indices.length+' / 2') +
+          '<button class="btn primary" id="doBlend" '+(bs.indices.length===2?'':'disabled')+'>Blend into smooth curve</button>'+
           '<button class="btn" id="resetBlend">Reset selection</button>';
+      } else {
+        bb += '<div class="empty-hint">Click a piece, then click a start point and an end point along it to blend segments into one smooth curve.</div>';
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(toolIsGradeFamily()){
-      const showMeasurePanel = state.tool==='measure' ||
-        (state.measureEnabled && (state.measurePickArmed || state.measurePoints.length > 0));
-      if(showMeasurePanel){
+      html += panelCardHTML('Blend curve', bb, {hint:'Click a piece, then click a start point and an end point along it. Every segment in between will be blended into one smooth flowing curve through all the points.'}) + piecesCardHTML();
+    } else if(toolIsGradeFamily()){
+      if(state.tool === 'measure' || (state.measureEnabled && (state.measurePickArmed || state.measurePoints.length > 0))){
         html += measurePanelSectionHTML();
-        html += '<div class="divider"></div>';
       }
-      const gradeTargetActive = shape && (
-        (state.selectedEdge && state.selectedEdge.shapeId===shape.id) ||
+      const hasSel = shape && (
+        (state.selectedEdge && state.selectedEdge.shapeId === shape.id) ||
         state.selectedGradeButton != null ||
         state.selectedGradeCutline ||
         state.selectedGradeNotch != null ||
         state.selectedPointIndex !== null ||
-        (state.gradeMultiCorners.length && state.selectedShapeId===shape.id)
+        (state.gradeMultiCorners.length && state.selectedShapeId === shape.id)
       );
-      const gradeIntro = !shape
-        ? 'Click a piece, then click a <b>corner</b>, <b>notch</b>, <b>button marker</b> (purple X), <b>cut-line point</b>, or an <b>edge</b> to edit grade steps.<br><br>Use <b>Exclude from grading</b> on any point to keep it fixed at the base size (e.g. the middle point of a 3-point line) while other points grade.<br><br>Drag a <b>selection box</b> on empty canvas (or over the piece) to select several corners at once — Step X/Y applies to every selected point. A box around a <b>button</b> and a coincident <b>cut-line point</b> selects both together. Hold <b>Shift</b> and click to add/remove a corner.<br><br>Dashed coloured <b>loops</b> = piece outline — grade <b>corners</b> to scale the piece.'
-        : (!gradeTargetActive
-          ? 'Click a corner, <b>button marker</b> (purple X), cut-line point, notch, edge, or drag a box to select multiple corners (or a button and its cut-line point together).'
-          : 'Edit Step X/Y for the selected corner, button, cut-line point, edge, or notch below.');
-      html += panelH2('Grading — Rule Editor', gradeIntro);
-      if(shape) if(state.selectedEdge && state.selectedEdge.shapeId===shape.id){
-        const ei = state.selectedEdge.index;
-        const n = shape.points.length;
-        const pEnd = shape.closed ? (ei+1)%n : ei+1;
-        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — edge '+(ei+1)+'</div></div>';
-        html += edgeLengthResultBoxHTML(shape, ei);
-        if(!shape.closed && pEnd>=n){
-          html += '<div class="empty-hint" style="color:var(--warn)">Open pieces have no closing edge — pick an interior edge or click a corner point instead.</div>';
-        } else {
-          html += '<h3 style="margin:14px 0 6px;font-size:12px;font-weight:600">Start corner — point '+(ei+1)+'</h3>';
-          html += gradePointRuleTableHTML(shape, ei, {withCopy:false});
-          html += '<h3 style="margin:14px 0 6px;font-size:12px;font-weight:600">End corner — point '+(pEnd+1)+'</h3>';
-          html += gradePointRuleTableHTML(shape, pEnd, {withCopy:false});
-        }
-        html += '<button class="btn" id="clearGradeEdgeSel" style="margin-top:8px">Clear edge selection</button>';
-      } else if(state.selectedGradeButton != null && shape.buttonPoints && shape.buttonPoints[state.selectedGradeButton]){
-        const bp = shape.buttonPoints[state.selectedGradeButton];
-        const gluedCl = state.selectedGradeCutline || (state.selectMultiCutlinePoints[0] || null);
-        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — '+bp.label+
-          (gluedCl ? ' + cut line '+(gluedCl.li+1)+' point '+(gluedCl.pi+1) : '')+'</div></div>';
-        if(gluedCl) html += '<div class="empty-hint">Button and cut-line point are selected together. Step X/Y applies to both.</div>';
-        html += gradePointRuleTableHTML(shape, null, {buttonIdx: state.selectedGradeButton, withCopy:false});
-        html += '<button class="btn" id="clearGradeSubSel" style="margin-top:8px">Clear selection</button>';
-      } else if(state.selectedGradeCutline && shape.internalLines && shape.internalLines[state.selectedGradeCutline.li]){
-        const {li, pi} = state.selectedGradeCutline;
-        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — cut line '+(li+1)+', point '+(pi+1)+'</div></div>';
-        html += gradePointRuleTableHTML(shape, null, {cutline: {li, pi}, withCopy:false});
-        html += '<button class="btn" id="clearGradeSubSel" style="margin-top:8px">Clear selection</button>';
-      } else if(state.selectedGradeNotch != null && shape.notches && shape.notches[state.selectedGradeNotch]){
-        const ni = state.selectedGradeNotch;
-        const nt = shape.notches[ni];
-        const edgeLenCm = pxToCm(edgeArcLengthPx(shape, nt.edgeIndex));
-        const distCm = +(nt.t * edgeLenCm).toFixed(2);
-        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — notch on edge '+(nt.edgeIndex+1)+'</div></div>';
-        html += '<div class="field"><label>Base position</label><div style="font-size:12px">'+distCm+' '+state.unit+' from edge start</div></div>';
-        html += '<h3 style="margin:8px 0 6px;font-size:12px;font-weight:600">Notch distance grading</h3>';
-        html += gradeNotchRuleTableHTML(shape, ni);
-        html += '<button class="btn" id="clearGradeSubSel" style="margin-top:8px">Clear selection</button>';
-      } else if(state.selectedPointIndex===null && !(state.gradeMultiCorners.length && state.selectedShapeId===shape.id)){
-        html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+'</div></div>';
-      } else {
-        const multi = gradeCornerEditIndices(shape);
-        const pIdx = multi.length ? multi[0] : state.selectedPointIndex;
-        if(multi.length > 1){
-          html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — points '+
-            multi.map(i=>i+1).join(', ')+' ('+multi.length+' selected)</div></div>';
-        } else {
-          html += '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+shape.label+' — point '+(pIdx+1)+'</div></div>';
-        }
-        html += gradePointRuleTableHTML(shape, pIdx);
-        if(multi.length > 1){
-          html += '<button class="btn" id="clearGradeMulti" style="margin-top:8px">Clear point selection</button>';
-        }
-      }
-      html += '<div class="divider"></div>'+panelH2('Size range', 'Select the radio button to set which size is the base/sample — its grade values are fixed at 0/0.');
-      state.gradeSizes.forEach((sz,si)=>{
-        const isBase = si===state.baseSizeIndex;
-        html += '<div class="field-row" style="align-items:center"><div class="field" style="margin-bottom:6px;flex:0 0 22px"><input type="radio" name="baseSize" data-base-pick="'+si+'" '+(isBase?'checked':'')+' style="accent-color:var(--accent)"></div>'+
-          '<div class="field" style="margin-bottom:6px"><input type="text" data-size-name="'+si+'" value="'+sz.name+'"></div>'+
-          '<button class="rm" data-size-rm="'+si+'" style="margin-bottom:6px">✕</button></div>';
-      });
-      html += '<div class="btn-row"><button class="btn" id="addSizeAbove">Add above</button><button class="btn" id="addSizeBelow">Add below</button></div>';
+      const gradeTip = shape
+        ? (hasSel ? 'Edit Step X/Y for the selected corner, button, cut-line point, edge, or notch below.'
+          : 'Click a corner, <b>button marker</b> (purple X), cut-line point, notch, edge, or drag a box to select multiple corners (or a button and its cut-line point together).')
+        : 'Click a piece, then click a <b>corner</b>, <b>notch</b>, <b>button marker</b> (purple X), <b>cut-line point</b>, or an <b>edge</b> to edit grade steps.<br><br>Use <b>Exclude from grading</b> on any point to keep it fixed at the base size (e.g. the middle point of a 3-point line) while other points grade.<br><br>Drag a <b>selection box</b> on empty canvas (or over the piece) to select several corners at once — Step X/Y applies to every selected point. A box around a <b>button</b> and a coincident <b>cut-line point</b> selects both together. Hold <b>Shift</b> and click to add/remove a corner.<br><br>Dashed coloured <b>loops</b> = piece outline — grade <b>corners</b> to scale the piece.';
+      let ruleBadge = 'Rule Editor';
+      let ruleCard = '';
       if(shape){
-        html += '<div class="divider"></div>'+panelH2('Optional: cut pieces', 'The nested outlines above are just a preview. If you actually need separate, individually-cuttable pieces for each size (e.g. to lay out on fabric), generate them here.')+
-          '<button class="btn primary" id="genGrade">Generate separate cut pieces</button>';
+        if(state.selectedEdge && state.selectedEdge.shapeId === shape.id){
+          const ei = state.selectedEdge.index;
+          const nPts = shape.points.length;
+          const endIdx = shape.closed ? (ei + 1) % nPts : (ei + 1);
+          ruleBadge = 'Edge '+(ei+1);
+          let eb = edgeLengthResultBoxHTML(shape, ei);
+          if(!shape.closed && endIdx >= nPts){
+            eb += '<div class="empty-hint" style="color:var(--warn)">Open pieces have no closing edge — pick an interior edge or click a corner point instead.</div>';
+          } else {
+            eb += '<h3 class="grade-subhead">Start corner — point '+(ei+1)+'</h3>' +
+              gradePointRuleTableHTML(shape, ei, {withCopy:false}) +
+              '<h3 class="grade-subhead">End corner — point '+(endIdx+1)+'</h3>' +
+              gradePointRuleTableHTML(shape, endIdx, {withCopy:false});
+          }
+          eb += '<button class="btn" id="clearGradeEdgeSel" style="margin-top:8px;margin-bottom:0">Clear edge selection</button>';
+          ruleCard = '<div class="panel-section"><div class="panel-section-head panel-section-head--row"><span>Edge '+(ei+1)+' grading</span>'+panelInfoIcon('Edit Step X/Y on both endpoints of this edge.')+'</div><div class="panel-section-body">'+eb+'</div></div>';
+        } else if(state.selectedGradeButton != null && shape.buttonPoints && shape.buttonPoints[state.selectedGradeButton]){
+          const bp = shape.buttonPoints[state.selectedGradeButton];
+          const paired = state.selectedGradeCutline || state.selectMultiCutlinePoints[0] || null;
+          ruleBadge = bp.label + (paired ? ' + cut pt' : '');
+          const bTip = (paired ? '<b>Button and cut-line point are selected together.</b> Step X/Y applies to both.<br><br>' : '')+
+            'Same Step X/Y convention as corner grading. With all steps at <b>0</b>, this button follows the nearest <b>corner</b> grade and moves with the piece. Coloured X marks on the canvas show each size.';
+          let bb = gradePointRuleTableHTML(shape, null, {buttonIdx: state.selectedGradeButton, withCopy:false}) +
+            '<button class="btn" id="clearGradeSubSel" style="margin-top:8px;margin-bottom:0">Clear selection</button>';
+          ruleCard = '<div class="panel-section"><div class="panel-section-head panel-section-head--row"><span>'+bp.label+'</span>'+panelInfoIcon(bTip)+'</div><div class="panel-section-body">'+bb+'</div></div>';
+        } else if(state.selectedGradeCutline && shape.internalLines && shape.internalLines[state.selectedGradeCutline.li]){
+          const {li, pi} = state.selectedGradeCutline;
+          ruleBadge = 'Cut '+(li+1)+' · pt '+(pi+1);
+          const cTip = 'Same Step X/Y convention as corner grading. Only <b>this</b> cut-line point moves when you add steps here. Points with all steps at 0 follow the nearest <b>corner</b> (or piece proportion). Use <b>Exclude from grading</b> to pin a point at base size.';
+          let cb = gradePointRuleTableHTML(shape, null, {cutline:{li, pi}, withCopy:false}) +
+            '<button class="btn" id="clearGradeSubSel" style="margin-top:8px;margin-bottom:0">Clear selection</button>';
+          ruleCard = '<div class="panel-section"><div class="panel-section-head panel-section-head--row"><span>Cut line '+(li+1)+' · point '+(pi+1)+'</span>'+panelInfoIcon(cTip)+'</div><div class="panel-section-body">'+cb+'</div></div>';
+        } else if(state.selectedGradeNotch != null && shape.notches && shape.notches[state.selectedGradeNotch]){
+          const ni = state.selectedGradeNotch;
+          const nt = shape.notches[ni];
+          const edgeLenCm = pxToCm(edgeArcLengthPx(shape, nt.edgeIndex));
+          const basePos = +(nt.t * edgeLenCm).toFixed(2);
+          const fromStart = pxToCm(arcLengthPxAtT(shape, nt.edgeIndex, nt.t));
+          ruleBadge = 'Notch · edge '+(nt.edgeIndex+1);
+          const nTip = 'Base/sample uses <b>Distance from edge start</b> in the notch form ('+fromStart.toFixed(2)+' '+state.unit+'). <b>Adjust size</b> moves the notch on <b>that dashed grade line only</b> — leave <b>0</b> to follow corner grading.';
+          const nBody = '<div class="grade-meta-row"><span>Base position</span><strong>'+basePos+' '+state.unit+'</strong></div>'+
+            gradeNotchRuleTableHTML(shape, ni) +
+            '<button class="btn" id="clearGradeSubSel" style="margin-top:8px;margin-bottom:0">Clear selection</button>';
+          ruleCard = '<div class="panel-section"><div class="panel-section-head panel-section-head--row"><span>Notch distance grading</span>'+panelInfoIcon(nTip)+'</div><div class="panel-section-body">'+nBody+'</div></div>';
+        } else if(state.selectedPointIndex !== null || (state.gradeMultiCorners.length && state.selectedShapeId === shape.id)){
+          const corners = gradeCornerEditIndices(shape);
+          const lead = corners.length ? corners[0] : state.selectedPointIndex;
+          ruleBadge = corners.length > 1 ? corners.length+' points' : 'Point '+(lead+1);
+          const title = corners.length > 1 ? 'Points '+corners.map(i=>i+1).join(', ') : 'Point '+(lead+1);
+          const pTip = 'Step X/Y is the increment from the <b>neighbouring size</b> in the list (not from base). The Total column is cumulative from base.<br><br>Tick sizes, click <b>Copy X &amp; Y</b>, select another point, then <b>Paste</b>.';
+          let pb = gradePointRuleTableHTML(shape, lead);
+          if(corners.length > 1) pb += '<button class="btn" id="clearGradeMulti" style="margin-top:8px;margin-bottom:0">Clear point selection</button>';
+          ruleCard = '<div class="panel-section"><div class="panel-section-head panel-section-head--row"><span>'+title+'</span>'+panelInfoIcon(pTip)+'</div><div class="panel-section-body">'+pb+'</div></div>';
+        }
       }
-      html += '<div class="divider"></div><button class="btn" id="nestAll">Pack pieces into rows (cutting layout)</button>'+
-        panelHintIcon('Packs actual pieces on the canvas tightly into rows to preview fabric-efficient layout.');
-      html += '<div class="divider"></div>'+panelH2('Fabric Yield', 'Estimates efficiency from the pieces\' current layout footprint on the canvas — pack them first for a meaningful number.')+
-        '<button class="btn" id="calcYield">Calculate fabric yield</button>';
+      if(shape){
+        const swatch = '<span class="panel-piece-swatch" style="background:'+(shape.color || '#1a2230')+'"></span>';
+        html += '<div class="panel-piece-banner"><div class="panel-piece-banner-main">'+swatch+'<span class="panel-piece-name">'+shape.label+'</span></div><div class="panel-piece-banner-meta"><span class="panel-head-badge">'+ruleBadge+'</span>'+panelInfoIcon(gradeTip)+'</div></div>';
+      } else {
+        html += '<div class="panel-piece-banner panel-piece-banner--empty"><div class="panel-piece-banner-main"><span class="panel-piece-name">Grading — Rule Editor</span></div><div class="panel-piece-banner-meta"><span class="panel-piece-dims">No piece</span>'+panelInfoIcon(gradeTip)+'</div></div>';
+      }
+      html += ruleCard;
+      const baseSz = state.gradeSizes[state.baseSizeIndex];
+      const baseBadge = baseSz ? 'Base: '+escHtml(baseSz.name) : state.gradeSizes.length+' sizes';
+      const srOpen = gradeSecOpen.sizeRange !== null ? gradeSecOpen.sizeRange : !hasSel;
+      html += '<details class="panel-more panel-section-details" data-grade-sec="sizeRange"'+(srOpen?' open':'')+'>'+
+        '<summary><span>Size range</span><span class="panel-head-meta"><span class="panel-head-badge" data-grade-base-badge="1">'+baseBadge+'</span>'+panelInfoIcon('Select the radio button to set which size is the base/sample — its grade values are fixed at 0/0.')+'</span></summary>'+
+        '<div class="panel-more-body"><div class="grade-size-list">';
+      state.gradeSizes.forEach((sz, si)=>{
+        const isB = si === state.baseSizeIndex;
+        html += '<div class="grade-size-row'+(isB?' is-base':'')+'">'+
+          '<input type="radio" class="grade-size-radio" name="baseSize" data-base-pick="'+si+'" '+(isB?'checked':'')+' title="Set as base size">'+
+          '<input type="text" class="grade-size-input" data-size-name="'+si+'" value="'+escHtml(sz.name)+'" aria-label="Size name">'+
+          (isB ? '<span class="grade-size-base-pill">Base</span>' : '')+
+          '<button type="button" class="grade-size-rm" data-size-rm="'+si+'" title="Remove size">✕</button></div>';
+      });
+      html += '</div><div class="btn-row grade-size-actions"><button type="button" class="btn grade-size-add-btn" id="addSizeAbove">+ Add above</button><button type="button" class="btn grade-size-add-btn" id="addSizeBelow">+ Add below</button></div></div></details>';
+      if(shape){
+        html += '<div class="panel-section"><div class="panel-section-head panel-section-head--row"><span>Cut pieces</span><span class="panel-head-meta"><span class="panel-head-badge">Optional</span>'+
+          panelInfoIcon('The nested outlines above are just a preview. If you actually need separate, individually-cuttable pieces for each size (e.g. to lay out on fabric), generate them here.')+'</span></div>'+
+          '<div class="panel-section-body"><button class="btn primary" id="genGrade" style="margin-bottom:0">Generate separate cut pieces</button></div></div>';
+      }
+      const lyOpen = !!gradeSecOpen.layoutYield || !!state.yieldResult;
+      html += '<details class="panel-more panel-section-details" data-grade-sec="layoutYield"'+(lyOpen?' open':'')+'>'+
+        '<summary><span>Cutting layout &amp; yield</span><span class="panel-head-meta">'+
+        panelInfoIcon("<b>Pack pieces into rows</b> arranges actual pieces tightly into rows to preview fabric-efficient layout.<br><br><b>Calculate fabric yield</b> estimates efficiency from the pieces' current layout footprint on the canvas — pack them first for a meaningful number.")+
+        '</span></summary><div class="panel-more-body">'+
+        '<button class="btn" id="nestAll">Pack pieces into rows</button>'+
+        '<button class="btn" id="calcYield" style="margin-bottom:0">Calculate fabric yield</button>';
       if(state.yieldResult){
         const yr = state.yieldResult;
-        html += '<div class="result-box"><div class="metric"><span class="k">Total piece area</span><span class="v">'+yr.pieceArea.toFixed(1)+' '+state.unit+'\u00b2</span></div>'+
-          '<div class="metric"><span class="k">Layout footprint</span><span class="v">'+yr.layoutW.toFixed(1)+' \u00d7 '+yr.layoutH.toFixed(1)+' '+state.unit+'</span></div>'+
-          '<div class="metric"><span class="k">Footprint area</span><span class="v">'+yr.layoutArea.toFixed(1)+' '+state.unit+'\u00b2</span></div>'+
+        html += '<div class="result-box" style="margin-top:8px">'+
+          '<div class="metric"><span class="k">Total piece area</span><span class="v">'+yr.pieceArea.toFixed(1)+' '+state.unit+'²</span></div>'+
+          '<div class="metric"><span class="k">Layout footprint</span><span class="v">'+yr.layoutW.toFixed(1)+' × '+yr.layoutH.toFixed(1)+' '+state.unit+'</span></div>'+
+          '<div class="metric"><span class="k">Footprint area</span><span class="v">'+yr.layoutArea.toFixed(1)+' '+state.unit+'²</span></div>'+
           '<div class="metric"><span class="k">Efficiency</span><span class="v">'+yr.efficiency.toFixed(1)+'%</span></div></div>';
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='mirror'){
-      html += panelH2('Mirror Pattern', '1. Click a piece, then click <b>two corners</b> on the fold/mirror axis (violet points).<br>2. Or drag on empty canvas to draw the axis.<br>3. Click <b>Finish axis line</b>, then mirror live or open the full pattern.');
-      const mirrorSource = mirrorToolSourceShape();
-      if(mirrorSource){
-        const s = mirrorSource;
-        html += '<div class="divider"></div><div class="field"><label>Piece to mirror</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>';
-        if(hasLiveMirror(s.id)) html += liveMirrorPanelHTML(s);
-        const axisLine = activeMirrorAxisLine();
-        const finished = s && s.mirrorAxisFinished;
-        const axisMode = finished ? 'Finished — shown on piece' : (axisLine ? 'Drawn line (not finished)' : (state.mirrorAxis.length ? 'Corner points ('+state.mirrorAxis.length+'/2)' : '—'));
-        html += '<div class="field"><label>Mirror axis</label><div style="font-size:12px">'+axisMode+'</div></div>';
-        const ready = mirrorToolAxisReady();
+      html += '</div></details>';
+      const pcOpen = !!gradeSecOpen.pieces || !shape;
+      html += '<details class="panel-more panel-section-details" data-grade-sec="pieces"'+(pcOpen?' open':'')+'>'+
+        '<summary><span>Pieces</span><span class="panel-head-meta"><span class="panel-head-badge">'+state.shapes.length+'</span></span></summary>'+
+        '<div class="panel-more-body">'+shapeListHTML()+'</div></details>';
+    } else if(state.tool === 'mirror'){
+      const src = mirrorToolSourceShape();
+      let mb = '';
+      if(src){
+        const ln = activeMirrorAxisLine();
+        const finished = !!(src && src.mirrorAxisFinished);
+        const axisLabel = finished ? 'Finished' : (ln ? 'Drawn line' : (state.mirrorAxis.length ? 'Corners ('+state.mirrorAxis.length+'/2)' : '—'));
+        const axisReady = state.mirrorAxis.length === 2 || !!ln;
+        mb += panelKV('Piece', src?src.label:'—', {accent:true}) + panelKV('Mirror axis', axisLabel);
         if(finished){
-          html += '<div class="empty-hint" style="color:var(--accent)">Mirror mark locked: solid violet on the fold edge, dotted violet outside — stays for the patternmaster.</div>'+
+          mb += '<div class="panel-alert panel-alert--info">Mirror mark locked: solid violet on fold edge, dotted violet outside.</div>'+
             '<button type="button" class="btn" id="editMirrorAxis">Edit axis line</button>';
-        } else if(ready){
-          if(axisLine){
-            const len = pxToCm(Math.hypot(axisLine.B.x-axisLine.A.x, axisLine.B.y-axisLine.A.y));
-            html += '<div class="empty-hint">Line length '+len.toFixed(2)+' '+state.unit+'. Click <b>Finish</b> to lock it in place.</div>';
-          }
-          html += '<button type="button" class="btn primary" id="finishMirrorAxis">Finish axis line</button>';
+        } else if(axisReady){
+          if(ln) mb += '<div class="empty-hint">Line length '+pxToCm(Math.hypot(ln.B.x-ln.A.x, ln.B.y-ln.A.y)).toFixed(2)+' '+state.unit+'. Click <b>Finish</b> to lock it in place.</div>';
+          mb += '<button type="button" class="btn primary" id="finishMirrorAxis">Finish axis line</button>';
         } else {
-          html += '<div class="empty-hint">Drag on the piece (or empty canvas) to place the mirror line.</div>';
+          mb += '<div class="empty-hint">Click two corners on the fold edge or drag on canvas to draw the axis.</div>';
         }
-        const linkedHint = state.mirrorAxisLine
-          ? 'To open the full pattern later, draw the axis along the fold edge (parallel to that edge). Linked mirrors update when you edit the original.'
-          : 'For a linked mirror, axis points must be adjacent (one edge). Editing the original with the Select tool keeps the mirror in sync.';
-        const canLink = ready && !hasLiveMirror(s.id);
-        html += '<button class="btn primary" id="doMirrorLinked" '+(canLink?'':'disabled')+'>Mirror (linked — updates live)</button>'+
-          panelHintIcon(linkedHint)+
-          '<button class="btn" id="doMirrorCopy" '+(ready?'':'disabled')+'>Mirror (one-off copy)</button>'+
-          '<button class="btn" id="resetMirror">Reset axis</button>';
-      }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='merge'){
-      const m = state.merge;
-      html += panelH2('Merge Pieces', 'On each piece, click the shared seam <b>1st corner</b> then <b>2nd</b>. <b>Merge</b> sticks A 1st↔B 1st (and 2nd↔2nd), flipping B’s winding or reflecting outward when needed. <b>Combine</b> welds one outline.');
-      html += '<div class="divider"></div>';
-      const aName = m.aShapeId ? (shapeById(m.aShapeId)?shapeById(m.aShapeId).label:'—') : '—';
-      const bName = m.bShapeId ? (shapeById(m.bShapeId)?shapeById(m.bShapeId).label:'—') : '—';
-      html += '<div class="field"><label>Piece A</label><div style="font-size:12px;color:var(--accent)">'+aName+' — point '+(m.aIdx.length?m.aIdx.map(i=>i+1).join(' → ')+' (1st→2nd click)':'(click 2 corners)')+'</div></div>';
-      html += '<div class="field"><label>Piece B</label><div style="font-size:12px;color:var(--accent)">'+bName+' — point '+(m.bIdx.length?m.bIdx.map(i=>i+1).join(' → ')+' (1st→2nd click)':'(click 2 corners)')+'</div></div>';
-      if(m.mergeError) html += '<div class="empty-hint" style="color:var(--warn)">'+m.mergeError+'</div>';
-      const combineReady = mergeCombineReady(m);
-      const joinReady = m.aIdx.length===2 && m.bIdx.length===2 && !m.joined;
-      const joinedPair = findJoinedMergePair(m.aShapeId || state.selectedShapeId);
-      const isJoinedAlign = !!(m.joined || (joinedPair && joinedPair.A.mergePartnerId === joinedPair.B.id));
-      const mergedSel = shapeById(state.selectedShapeId);
-      const isCombinedPiece = !!(mergedSel && mergedSel.uncombinePair);
-      if(isCombinedPiece){
-        html += '<div class="empty-hint" style="color:var(--accent)">Combined outline — click <b>Uncombine</b> to restore the two original pieces (aligned).</div>';
-      } else if(isJoinedAlign){
-        html += '<div class="empty-hint" style="color:var(--accent)">Stuck — <b>Combine</b> welds one outline (A 1st↔B 1st). Unequal seam lengths add a matching point on the longer edge.</div>';
-        if(mergeUnmergeReady(m)){
-          html += '<div class="empty-hint">Unmerge — corner '+(m.unmergePick.idx+1)+' on '+(shapeById(m.unmergePick.shapeId)?shapeById(m.unmergePick.shapeId).label:'piece')+' selected.</div>';
-        } else {
-          html += '<div class="empty-hint">To <b>Unmerge</b>, click a corner on either aligned piece first.</div>';
-        }
-      }
-      if(isCombinedPiece){
-        html += '<button type="button" class="btn primary" id="doUncombine">Uncombine (back to 2 pieces)</button>';
-      } else if(isJoinedAlign){
-        const unmergeReady = mergeUnmergeReady(m);
-        html += '<button type="button" class="btn primary" id="doMergeCombine" '+(combineReady?'':'disabled')+'>Combine (weld one outline)</button>';
-        html += '<button type="button" class="btn" id="doUnmerge" '+(unmergeReady?'':'disabled')+'>Unmerge (split alignment)</button>';
+        mb += '<button class="btn primary" id="doMirrorLinked" '+(axisReady && !hasLiveMirror(src.id)?'':'disabled')+'>Mirror (linked — live)</button>'+
+          '<div class="btn-row"><button class="btn" id="doMirrorCopy" '+(axisReady?'':'disabled')+'>One-off copy</button><button class="btn" id="resetMirror">Reset axis</button></div>';
       } else {
-        html += '<button type="button" class="btn primary" id="doMergeJoin" '+(joinReady?'':'disabled')+'>Merge (stick pieces)</button>';
-        if(m.aIdx.length === 2 && m.bIdx.length === 2 && !m.joined){
-          html += '<div class="empty-hint">Merge moves B to the seam only. Use <b>Combine</b> after that for one piece.</div>';
+        mb += '<div class="empty-hint">Click a piece, then pick two fold corners or drag a mirror axis line.</div>';
+      }
+      const mHint = state.mirrorAxisLine
+        ? '1. Click a piece, then click <b>two corners</b> or drag to draw the axis.<br>2. Click <b>Finish axis line</b>, then mirror.<br><br>To open the full pattern later, draw the axis along the fold edge.'
+        : '1. Click a piece, then click <b>two corners</b> on the fold/mirror axis (violet points).<br>2. Or drag to draw the axis.<br>3. Click <b>Finish axis line</b>, then mirror live or one-off copy.';
+      html += panelCardHTML('Mirror pattern', mb, {hint: mHint});
+      if(src && hasLiveMirror(src.id)) html += liveMirrorPanelHTML(src);
+      html += piecesCardHTML();
+    } else if(state.tool === 'merge'){
+      const mg = state.merge;
+      const aLbl = mg.aShapeId && shapeById(mg.aShapeId) ? shapeById(mg.aShapeId).label : '—';
+      const bLbl = mg.bShapeId && shapeById(mg.bShapeId) ? shapeById(mg.bShapeId).label : '—';
+      let mgb = panelKV('Piece A', aLbl+' · '+(mg.aIdx.length ? mg.aIdx.map(i=>i+1).join(' → ') : 'click 2 pts'), {accent:true})+
+        panelKV('Piece B', bLbl+' · '+(mg.bIdx.length ? mg.bIdx.map(i=>i+1).join(' → ') : 'click 2 pts'), {accent:true});
+      if(mg.mergeError) mgb += '<div class="panel-alert panel-alert--danger">'+mg.mergeError+'</div>';
+      const canComb = mergeSeamPicksValid(mg);
+      const canJoin = mg.aIdx.length === 2 && mg.bIdx.length === 2 && !mg.joined;
+      const joinedPair = findJoinedMergePair(mg.aShapeId || state.selectedShapeId);
+      const isJoined = !!(mg.joined || (joinedPair && joinedPair.A.mergePartnerId === joinedPair.B.id));
+      const curSel = shapeById(state.selectedShapeId);
+      if(curSel && curSel.uncombinePair){
+        mgb += '<div class="panel-alert panel-alert--info">Combined outline — click <b>Uncombine</b> to restore the two original pieces.</div>'+
+          '<button type="button" class="btn primary" id="doUncombine">Uncombine (2 pieces)</button>';
+      } else if(isJoined){
+        const hasUnmPick = !!(mg.unmergePick && shapeById(mg.unmergePick.shapeId));
+        mgb += '<div class="panel-alert panel-alert--info">Stuck — <b>Combine</b> welds one outline. '+(hasUnmPick?'Corner '+(mg.unmergePick.idx+1)+' selected for Unmerge.':'Click a corner first to Unmerge.')+'</div>'+
+          '<button type="button" class="btn primary" id="doMergeCombine" '+(canComb?'':'disabled')+'>Combine (weld outline)</button>'+
+          '<button type="button" class="btn" id="doUnmerge" '+(hasUnmPick?'':'disabled')+'>Unmerge alignment</button>';
+      } else {
+        mgb += '<button type="button" class="btn primary" id="doMergeJoin" '+(canJoin?'':'disabled')+'>Merge (stick pieces)</button>';
+        if(mg.aIdx.length === 2 && mg.bIdx.length === 2 && !mg.joined){
+          mgb += '<div class="empty-hint">Merge moves B to the seam only. Use <b>Combine</b> after that for one piece.</div>';
         }
       }
-      html += '<button type="button" class="btn" id="resetMerge">Reset selection</button>';
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='fold'){
-      const fs = state.foldSelection;
-      const s = fs.shapeId ? shapeById(fs.shapeId) : null;
-      html += panelH2('Fold Line', 'Mark an edge as "place on fold" — click a piece, then two of its adjacent points to pick the edge. That edge gets a fold symbol instead of a boundary, carries no seam allowance, and needs no mirrored copy.');
-      const name = s ? s.label : '—';
+      mgb += '<button type="button" class="btn" id="resetMerge">Reset selection</button>';
+      html += panelCardHTML('Merge pieces', mgb, {hint:'On each piece, click the shared seam <b>1st corner</b> then <b>2nd</b>. <b>Merge</b> sticks A 1st↔B 1st (and 2nd↔2nd). <b>Combine</b> welds one outline.'}) + piecesCardHTML();
+    } else if(state.tool === 'fold'){
+      const fs = state.foldSelection, s = fs.shapeId ? shapeById(fs.shapeId) : null;
+      let fb = '';
       if(s){
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+' ('+fs.indices.length+'/2 points)</div></div>';
-        if(fs.foldError) html += '<div class="empty-hint" style="color:var(--warn)">'+fs.foldError+'</div>';
-        html += '<button class="btn primary" id="doFold" '+(fs.indices.length===2?'':'disabled')+'>Mark as fold line</button>'+
+        fb += panelKV('Piece', s.label+' ('+fs.indices.length+'/2 pts)', {accent:true});
+        if(fs.foldError) fb += '<div class="panel-alert panel-alert--danger">'+fs.foldError+'</div>';
+        fb += '<button class="btn primary" id="doFold" '+(fs.indices.length===2?'':'disabled')+'>Mark as fold line</button>'+
           '<button class="btn" id="resetFold">Reset selection</button>';
-        if(s.foldEdge!==null){
-          html += '<div class="divider"></div><div class="empty-hint">This piece currently has a fold line on edge '+(s.foldEdge+1)+'.</div>'+
-            '<button class="btn primary" id="openFoldedPattern">Open full pattern (merge into one piece)</button>'+
-            '<button class="btn" id="doUnfold">Unfold (remove fold line)</button>';
-        }
+      } else {
+        fb += '<div class="empty-hint">Click a piece, then click two adjacent corners to mark the fold edge.</div>';
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='foldunfold'){
+      html += panelCardHTML('Fold line', fb, {hint:'Mark an edge as "place on fold" — that edge gets a fold symbol, carries no seam allowance, and needs no mirrored copy.'});
+      if(s && s.foldEdge !== null){
+        html += panelCardHTML('Active fold edge',
+          panelKV('Fold edge', 'Edge '+(s.foldEdge+1), {accent:true})+
+          '<button class="btn primary" id="openFoldedPattern">Open full pattern</button>'+
+          '<button class="btn" id="doUnfold">Unfold (remove fold line)</button>');
+      }
+      html += piecesCardHTML();
+    } else if(state.tool === 'foldunfold'){
       const fc = state.foldCrop;
-      const foldedPiece = shapeWithFoldInfo(fc.shapeId);
-      const s = foldedPiece || (fc.shapeId!==null ? shapeById(fc.shapeId) : null);
-      html += panelH2('Fold / Unfold', 'Click a piece, then click two of its points to set a fold line. Fold mirrors one side over that line. You can adjust the folded flap while it is folded; <b>Unfold</b> mirrors it back flat and keeps those edits.');
-      if(foldedPiece){
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+foldedPiece.label+'</div></div>'+
-          '<div class="empty-hint" style="color:#ffd23f">This piece is currently folded.</div>'+
-          (!state.drag && shapeSelfIntersects(foldedPiece) ? '<div class="empty-hint" style="color:var(--warn);background:rgba(232,97,124,.1);border:1px solid var(--warn);border-radius:6px;padding:8px;margin-bottom:12px">\u26a0 The folded boundary crosses itself \u2014 use <b>Unfold</b>, then fold again with the other side selected if needed.</div>' : '')+
+      const folded = shapeWithFoldInfo(fc.shapeId);
+      const s = folded || (fc.shapeId !== null ? shapeById(fc.shapeId) : null);
+      let fcb = '';
+      if(folded){
+        fcb += panelKV('Piece', folded.label, {accent:true})+
+          '<div class="panel-alert panel-alert--warn">This piece is currently folded.</div>'+
+          (!state.drag && shapeSelfIntersects(folded) ? '<div class="panel-alert panel-alert--danger">⚠ The folded boundary crosses itself — use <b>Unfold</b>, then fold again with the other side selected.</div>' : '')+
           '<button class="btn primary" id="doUnfoldCrop">Unfold</button>';
       } else if(s){
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' ('+fc.indices.length+'/2 points)</div></div>'+
-          (fc.foldError ? '<div class="empty-hint" style="color:var(--warn)">'+fc.foldError+'</div>' : '');
-        if(fc.indices.length===2){
+        fcb += panelKV('Piece', s.label+' ('+fc.indices.length+'/2 pts)', {accent:true})+
+          (fc.foldError ? '<div class="panel-alert panel-alert--danger">'+fc.foldError+'</div>' : '');
+        if(fc.indices.length === 2){
           const {forward, backward} = foldSets(s, fc.indices[0], fc.indices[1]);
-          html += '<div class="field"><label>Which side folds over?</label><div class="empty-hint">The highlighted points on the canvas are the side that will move.</div>'+
-            '<div class="toggle2">'+
-              '<button data-fold-side="forward" class="'+(fc.side==='forward'?'active':'')+'">This side ('+forward.length+' pts)</button>'+
-              '<button data-fold-side="backward" class="'+(fc.side==='backward'?'active':'')+'">Other side ('+backward.length+' pts)</button>'+
-            '</div></div>';
+          fcb += '<div class="field"><label>Side to fold over</label><div class="toggle2">'+
+            '<button data-fold-side="forward" class="'+(fc.side==='forward'?'active':'')+'">This side ('+forward.length+')</button>'+
+            '<button data-fold-side="backward" class="'+(fc.side==='backward'?'active':'')+'">Other side ('+backward.length+')</button></div></div>';
         }
-        html += '<button class="btn primary" id="doFoldCrop" '+(fc.indices.length===2 && fc.side?'':'disabled')+'>Fold</button>'+
-          '<button class="btn" id="resetFoldCrop">Reset selection</button>';
+        fcb += '<div class="btn-row"><button class="btn primary" id="doFoldCrop" '+(fc.indices.length===2 && fc.side?'':'disabled')+'>Fold</button><button class="btn" id="resetFoldCrop">Reset</button></div>';
+      } else {
+        fcb += '<div class="empty-hint">Click a piece, then click two of its points to set a fold line.</div>';
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='slash'){
-      const sl = state.slash;
-      html += panelH2('Slash &amp; Spread', 'Click a piece, then click two of its points to define the slash line. The boundary on one side of that line will be spread apart to add fullness (flare, pleat, gathers).');
-      const name = sl.shapeId ? (shapeById(sl.shapeId)?shapeById(sl.shapeId).label:'—') : '—';
-      if(sl.shapeId){
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+' ('+sl.indices.length+'/2 points)</div></div>'+
+      html += panelCardHTML('Fold / Unfold', fcb, {hint:'Fold mirrors one side over the picked line. Adjust the flap while folded, then <b>Unfold</b> back flat keeping edits.'}) + piecesCardHTML();
+    } else if(state.tool === 'slash'){
+      const sl = state.slash, sLabel = sl.shapeId && shapeById(sl.shapeId) ? shapeById(sl.shapeId).label : '—';
+      const slb = sl.shapeId
+        ? panelKV('Piece', sLabel+' ('+sl.indices.length+'/2 pts)', {accent:true})+
           '<div class="field"><label>Spread amount ('+state.unit+')</label><input type="number" step="0.1" id="slashAmount" value="'+sl.amount+'"></div>'+
-          panelHintIcon('Positive spreads one way, negative the other.')+
-          '<button class="btn primary" id="doSlash" '+(sl.indices.length===2?'':'disabled')+'>Slash &amp; spread</button>'+
-          '<button class="btn" id="resetSlash">Reset selection</button>';
-      }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='split'){
-      const sp = state.split;
-      html += panelH2('Split Piece', 'Click a piece, click a start point, then optionally click extra points anywhere to shape the cut line, then click an end point (on the same piece) to finish. A straight click-to-click cut still works if you skip the extra points.');
-      const name = sp.shapeId ? (shapeById(sp.shapeId)?shapeById(sp.shapeId).label:'—') : '—';
+          '<div class="btn-row"><button class="btn primary" id="doSlash" '+(sl.indices.length===2?'':'disabled')+'>Slash &amp; spread</button><button class="btn" id="resetSlash">Reset</button></div>'
+        : '<div class="empty-hint">Click a piece, then click two of its points to define the slash line.</div>';
+      html += panelCardHTML('Slash & spread', slb, {hint:'Positive spreads one way, negative the other to add fullness (flare, pleat, gathers).'}) + piecesCardHTML();
+    } else if(state.tool === 'split'){
+      const sp = state.split, sLabel = sp.shapeId && shapeById(sp.shapeId) ? shapeById(sp.shapeId).label : '—';
+      let spb = '';
       if(sp.shapeId){
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
-          '<div class="field"><label>Start point</label><div style="font-size:12px">'+(sp.startIdx!==null?'vertex '+(sp.startIdx+1):'click a vertex')+'</div></div>';
+        spb += panelKV('Piece', sLabel, {accent:true})+
+          panelKV('Start point', sp.startIdx!==null ? 'Vertex '+(sp.startIdx+1) : 'Click a vertex');
         if(sp.startIdx!==null && sp.endIdx===null){
-          html += '<div class="toggle2"><button id="splitSegStraight" class="'+(!sp.curveMode?'active':'')+'">Straight</button><button id="splitSegCurve" class="'+(sp.curveMode?'active':'')+'">Smooth curve</button></div>'+
-            '<div class="field"><label>Shape points added</label><div style="font-size:12px">'+sp.midPoints.length+'</div></div>'+
-            '<button class="btn" id="undoSplitPt" '+(sp.midPoints.length?'':'disabled')+'>Undo last shape point</button>'+
-            panelHintIcon('Click the end vertex on this same piece to finish, or keep adding points to shape the cut.');
+          spb += '<div class="toggle2"><button id="splitSegStraight" class="'+(sp.curveMode?'':'active')+'">Straight</button><button id="splitSegCurve" class="'+(sp.curveMode?'active':'')+'">Smooth curve</button></div>'+
+            panelKV('Shape points', sp.midPoints.length)+
+            '<button class="btn" id="undoSplitPt" '+(sp.midPoints.length?'':'disabled')+'>Undo last point</button>';
         }
         if(sp.endIdx!==null){
-          html += '<div class="field"><label>End point</label><div style="font-size:12px">vertex '+(sp.endIdx+1)+'</div></div>'+
+          spb += panelKV('End point', 'Vertex '+(sp.endIdx+1), {accent:true})+
             '<button class="btn primary" id="doSplit">Split into two pieces</button>';
         }
-        html += '<button class="btn" id="resetSplit">Reset selection</button>';
-      }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='offset'){
-      const of = state.offsetSel;
-      html += panelH2('Offset / Parallel Copy', 'Click an edge to set just that edge\\\'s offset, or click a first point then a second point along the same piece to set the offset across every edge between them, going clockwise — different sections can have different amounts before you create one copy that follows them all. Positive expands outward, negative shrinks inward.');
-      if(state.selectedEdge && of.shapeId===state.selectedEdge.shapeId){
-        const s = shapeById(state.selectedEdge.shapeId);
-        const i = state.selectedEdge.index;
-        const curPx = of.edgeAmounts[i];
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+' — edge '+(i+1)+'</div></div>'+
-          '<div class="field"><label>Offset ('+state.unit+')</label><input type="number" step="0.1" id="offsetEdgeVal" value="'+(curPx?pxToCm(curPx).toFixed(2):'1.5')+'"></div>'+
-          '<button class="btn primary" id="applyOffsetEdge">Apply to this edge</button>'+
-          (curPx ? '<button class="btn danger" id="removeOffsetEdge">Remove from this edge</button>' : '');
-      }
-      if(of.rangeIndices.length){
-        const s = shapeById(of.shapeId);
-        html += '<div class="divider"></div><h2>Offset Range (2 points)</h2>'+
-          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'\u2014')+'</div></div>'+
-          '<div class="field"><label>Points selected</label><div style="font-size:12px">'+of.rangeIndices.length+' / 2</div></div>';
-        if(s && of.rangeIndices.length===2){
-          const edges = seamRangeEdgeIndices(s, of.rangeIndices[0], of.rangeIndices[1]);
-          html += '<div class="field"><label>Edges covered</label><div style="font-size:12px">'+edges.length+' edge'+(edges.length===1?'':'s')+' (clockwise from the first point)</div></div>'+
-            '<div class="field"><label>Offset ('+state.unit+')</label><input type="number" step="0.1" id="offsetRangeVal" value="1.5"></div>'+
-            '<button class="btn primary" id="applyOffsetRange">Apply to these '+edges.length+' edges</button>';
-        }
-        html += '<button class="btn" id="resetOffsetRange">Reset range selection</button>';
-      }
-      if(of.shapeId){
-        const s = shapeById(of.shapeId);
-        const setCount = Object.keys(of.edgeAmounts).length;
-        html += '<div class="divider"></div><div class="field"><label>Set so far</label><div style="font-size:12px">'+setCount+' / '+(s?segCount(s):0)+' edges (edges left unset get 0 \u2014 no offset there)</div></div>'+
-          '<div class="field"><label>Offset all edges ('+state.unit+')</label><input type="number" step="0.1" id="offsetUniformVal" value="'+(state.offsetSel.uniformCm ?? 1.5)+'"></div>'+
-          '<button class="btn" id="applyOffsetAll">Apply this amount to every edge</button>'+
-          '<button class="btn primary" id="doOffset">Create offset copy</button>'+
-          (setCount ? '<button class="btn" id="clearOffsetAmounts">Clear all amounts</button>' : '');
-      }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='align'){
-      const al = state.alignSel;
-      const hasLine = al.shapeId!==null && (al.edgeIndex!==null || al.cutlineIndex!=null);
-      html += panelH2('Align line', 'Click a <b>corner</b>, <b>edge</b>, or <b>internal cut line</b>. Enter the target angle (°), then <b>Apply</b>. Edges rotate the whole piece; cut lines rotate only that line. <span style="color:var(--muted)">0° = horizontal right, 90° = down.</span>');
-      if(hasLine){
-        const s = shapeById(al.shapeId);
-        const cur = s ? currentAlignLineDeg(s, al) : 0;
-        const curR = Math.round(cur * 10) / 10;
-        if(!Number.isFinite(al.targetDeg)) al.targetDeg = curR;
-        const lineLabel = al.cutlineIndex!=null
-          ? 'cut line '+(al.cutlineIndex+1)
-          : 'edge '+(al.edgeIndex+1);
-        html += '<div class="divider"></div>'+
-          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s ? s.label : '—')+' · '+lineLabel+'</div></div>'+
-          '<div class="field"><label>Current angle</label><div style="font-size:12px">'+curR+'°</div></div>'+
-          '<div class="field"><label>Target angle (°)</label><input type="number" step="0.1" id="alignTargetDeg" value="'+(al.targetDeg!=null?al.targetDeg:curR)+'"></div>'+
-          '<div class="btn-row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">'+
-          [0,45,90,135,180,-90].map(deg=>'<button type="button" class="btn" data-align-preset="'+deg+'">'+deg+'°</button>').join('')+
-          '</div>'+
-          '<button class="btn primary" id="doAlign">Apply</button>'+
-          '<button class="btn" id="resetAlignEdge">Clear line pick</button>';
+        spb += '<button class="btn" id="resetSplit">Reset selection</button>';
       } else {
-        html += panelHintIcon('Click directly on an edge or cut line (cyan highlight). Tip: zoom in so the edge is easy to hit.');
+        spb += '<div class="empty-hint">Click a piece, pick a start vertex, optionally add shape points, then click an end vertex.</div>';
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='distribute'){
+      html += panelCardHTML('Split piece', spb, {hint:'Click a piece, start point, optional curve/shape points, and an end point on the same piece to split it.'}) + piecesCardHTML();
+    } else if(state.tool === 'offset'){
+      const os = state.offsetSel;
+      if(!os.shapeId && !(state.selectedEdge && os.shapeId === state.selectedEdge.shapeId) && !os.rangeIndices.length){
+        html += panelCardHTML('Offset / parallel copy', '<div class="empty-hint">Click an edge or pick two points on a piece to set per-edge or uniform offset amounts.</div>',
+          {hint:'Positive expands outward, negative shrinks inward.'});
+      }
+      if(state.selectedEdge && os.shapeId === state.selectedEdge.shapeId){
+        const s = shapeById(state.selectedEdge.shapeId), ei = state.selectedEdge.index, amt = os.edgeAmounts[ei];
+        html += panelCardHTML('Edge offset',
+          panelKV('Edge', s.label+' — edge '+(ei+1), {accent:true})+
+          '<div class="field"><label>Offset ('+state.unit+')</label><input type="number" step="0.1" id="offsetEdgeVal" value="'+(amt?pxToCm(amt).toFixed(2):'1.5')+'"></div>'+
+          '<button class="btn primary" id="applyOffsetEdge">Apply to this edge</button>'+
+          (amt?'<button class="btn danger" id="removeOffsetEdge">Remove edge offset</button>':''));
+      }
+      if(os.rangeIndices.length){
+        const s = shapeById(os.shapeId);
+        let orb = panelKV('Piece', s?s.label:'—', {accent:true}) + panelKV('Points', os.rangeIndices.length+' / 2');
+        if(s && os.rangeIndices.length === 2){
+          const edges = offsetRangeEdgeIndices(s, os.rangeIndices[0], os.rangeIndices[1]);
+          orb += panelKV('Edges covered', edges.length+' (CW)')+
+            '<div class="field"><label>Offset ('+state.unit+')</label><input type="number" step="0.1" id="offsetRangeVal" value="1.5"></div>'+
+            '<button class="btn primary" id="applyOffsetRange">Apply to '+edges.length+' edges</button>';
+        }
+        orb += '<button class="btn" id="resetOffsetRange">Reset range</button>';
+        html += panelCardHTML('Offset range', orb);
+      }
+      if(os.shapeId){
+        const s = shapeById(os.shapeId), cnt = Object.keys(os.edgeAmounts).length;
+        html += panelCardHTML('Offset copy',
+          panelKV('Edges configured', cnt+' / '+(s?segCount(s):0))+
+          '<div class="field"><label>Offset all edges ('+state.unit+')</label><input type="number" step="0.1" id="offsetUniformVal" value="'+(state.offsetSel.uniformCm??1.5)+'"></div>'+
+          '<button class="btn" id="applyOffsetAll">Apply to every edge</button>'+
+          '<button class="btn primary" id="doOffset">Create offset copy</button>'+
+          (cnt?'<button class="btn" id="clearOffsetAmounts">Clear all amounts</button>':''),
+          {hint:'Positive expands outward, negative shrinks inward. Unset edges get 0 offset.'});
+      }
+      html += piecesCardHTML();
+    } else if(state.tool === 'align'){
+      const al = state.alignSel;
+      let ab = '';
+      if(al.shapeId === null || (al.edgeIndex === null && al.cutlineIndex == null)){
+        ab += '<div class="empty-hint">Click directly on an edge or cut line on the canvas to set its target angle.</div>';
+      } else {
+        const s = shapeById(al.shapeId);
+        const curDeg = s ? currentAlignLineDeg(s, al) : 0;
+        const curRound = Math.round(curDeg * 10) / 10;
+        if(!Number.isFinite(al.targetDeg)) al.targetDeg = curRound;
+        const what = al.cutlineIndex != null ? 'cut line '+(al.cutlineIndex+1) : 'edge '+(al.edgeIndex+1);
+        ab += panelKV('Target', (s?s.label:'—')+' · '+what, {accent:true})+
+          panelKV('Current angle', curRound+'°')+
+          '<div class="field"><label>Target angle (°)</label><input type="number" step="0.1" id="alignTargetDeg" value="'+(al.targetDeg!=null?al.targetDeg:curRound)+'"></div>'+
+          '<div class="btn-grid-3">'+[0,45,90,135,180,-90].map(d=>'<button type="button" class="btn" data-align-preset="'+d+'">'+d+'°</button>').join('')+'</div>'+
+          '<div class="btn-row"><button class="btn primary" id="doAlign">Apply</button><button class="btn" id="resetAlignEdge">Clear</button></div>';
+      }
+      html += panelCardHTML('Align line', ab, {hint:'Click a <b>corner</b>, <b>edge</b>, or <b>internal cut line</b>. Enter the target angle (°), then <b>Apply</b>. 0° = horizontal right, 90° = down.'}) + piecesCardHTML();
+    } else if(state.tool === 'distribute'){
       const ds = state.distributeSel;
-      html += panelH2('Distribute Points', 'Click a piece, then click <b>two corners</b>. Enter how many <b>new</b> points to add between them (your two picks stay as they are), then <b>Apply</b>. Spacing is equal along the line. When the corners share one edge, points follow that edge; otherwise each new point snaps to the outline where the line meets it.');
+      let db = '';
       if(ds.shapeId){
         const s = shapeById(ds.shapeId);
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+' ('+ds.indices.length+'/2 points)</div></div>';
-        if(ds.indices.length===2){
-          const distCm = pxToCm(dist(s.points[ds.indices[0]], s.points[ds.indices[1]]));
-          html += '<div class="field"><label>Line length</label><div style="font-size:12px">'+distCm.toFixed(2)+' '+state.unit+'</div></div>';
-        }
-        html += '<div class="field"><label>Number of new points (between ends)</label><input type="number" step="1" min="1" id="distributePointCount" value="'+ds.pointCount+'"></div>'+
-          '<button class="btn primary" id="doDistribute" '+(ds.indices.length===2?'':'disabled')+'>Distribute points</button>'+
-          '<button class="btn" id="resetDistribute">Reset selection</button>';
+        db += panelKV('Piece', (s?s.label:'—')+' ('+ds.indices.length+'/2 pts)', {accent:true});
+        if(ds.indices.length === 2) db += panelKV('Span length', pxToCm(dist(s.points[ds.indices[0]], s.points[ds.indices[1]])).toFixed(2)+' '+state.unit);
+        db += '<div class="field"><label>New points (between ends)</label><input type="number" step="1" min="1" id="distributePointCount" value="'+ds.pointCount+'"></div>'+
+          '<div class="btn-row"><button class="btn primary" id="doDistribute" '+(ds.indices.length===2?'':'disabled')+'>Distribute</button><button class="btn" id="resetDistribute">Reset</button></div>';
+      } else {
+        db += '<div class="empty-hint">Click a piece, then click <b>two corners</b> to add evenly spaced points between them.</div>';
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='array'){
+      html += panelCardHTML('Distribute points', db, {hint:'Spacing is equal along the edge or straight line between the two picked corners.'}) + piecesCardHTML();
+    } else if(state.tool === 'array'){
       const af = state.arrayForm;
-      const nAll = state.shapes.filter(s=>s.points?.length && !s.mirrorOf).length;
-      const nSel = state.multiSelect.length > 1 ? state.multiSelect.length : (state.selectedShapeId ? 1 : 0);
-      html += panelH2('Array / Assemble', 'Lay pieces out left-to-right on the <b>same canvas</b>. Each row spans at most the width below (default <b>0–200 cm</b> on that row); the next piece wraps to a new row. By default the block starts where your pieces sit now. Tip: hold <b>Space</b> and drag to pan the canvas anytime.');
-      html += '<div class="check-row"><input type="checkbox" id="arrayPinOrigin" '+(af.pinCanvasOrigin?'checked':'')+'><label for="arrayPinOrigin" style="margin:0">Place at canvas origin (0, 0)</label></div>';
+      const totalCount = state.shapes.filter(s=>s.points?.length && !s.mirrorOf).length;
+      const selCount = state.multiSelect.length > 1 ? state.multiSelect.length : (state.selectedShapeId ? 1 : 0);
+      let arb = '<label class="check-row"><input type="checkbox" id="arrayPinOrigin" '+(af.pinCanvasOrigin?'checked':'')+'><span>Place at canvas origin (0, 0)</span></label>';
       if(af.pinCanvasOrigin){
-        html += '<div class="field-row">'+
-          '<div class="field"><label>Start X ('+state.unit+')</label><input type="number" step="0.1" id="arrayStartX" value="'+(af.startXcm??0)+'"></div>'+
+        arb += '<div class="field-row"><div class="field"><label>Start X ('+state.unit+')</label><input type="number" step="0.1" id="arrayStartX" value="'+(af.startXcm??0)+'"></div>'+
           '<div class="field"><label>Start Y ('+state.unit+')</label><input type="number" step="0.1" id="arrayStartY" value="'+(af.startYcm??0)+'"></div></div>';
       }
-      html += '<div class="field"><label>Gap between pieces ('+state.unit+')</label><input type="number" step="0.1" min="0" id="arrayGap" value="'+(af.gapCm??2)+'"></div>'+
-        '<div class="field"><label>Max row width ('+state.unit+')</label><input type="number" step="1" min="1" id="arrayRowWidth" value="'+(af.rowWidthCm??200)+'"></div>'+
-        '<div class="field"><label>Gap between rows ('+state.unit+')</label><input type="number" step="0.1" min="0" id="arrayRowGap" value="'+(af.rowGapCm??3)+'"></div>';
-      if(nSel > 0){
-        html += '<div class="check-row"><input type="checkbox" id="arrayOnlySel" '+(af.onlySelection?'checked':'')+'><label for="arrayOnlySel" style="margin:0">Selected pieces only ('+nSel+')</label></div>';
-      } else {
-        af.onlySelection = false;
-      }
-      const nRun = af.onlySelection && nSel ? nSel : nAll;
-      html += '<button class="btn primary" id="doArray" '+(nRun?'':'disabled')+'>Assemble '+nRun+' piece'+(nRun===1?'':'s')+'</button>'+
-        panelHintIcon('Order follows the piece list below. Zoom/pan are unchanged — use View \u2192 Zoom fit if you want to reframe.')+
-        '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='transform'){
-      const tr = state.transformSel;
-      const transformHint = !tr.shapeId
-        ? '<b>Step 1 —</b> Click inside a piece or on its outline, or choose one from the list below.<br><br><b>Step 2 —</b> Set angle and scale, then press <b>Apply</b>. Optional: click a corner on that piece to change the pivot.'
-        : 'Set rotate / scale below, then <b>Apply</b>. Optional: click a corner on this piece to move the pivot away from centre.';
-      html += panelH2('Rotate &amp; Scale', transformHint);
-      if(tr.shapeId){
-        const name = shapeById(tr.shapeId) ? shapeById(tr.shapeId).label : '—';
-        html += ''+
-          '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
-          '<div class="field"><label>Pivot</label><div style="font-size:12px">'+(tr.pivotIdx!==null?('vertex '+(tr.pivotIdx+1)):'centre (default)')+'</div></div>'+
-          '<div class="field-row"><div class="field"><label>Rotate (°)</label><input type="number" step="1" id="transAngle" value="'+tr.angle+'"></div>'+
-          '<div class="field"><label>Scale (%)</label><input type="number" step="1" id="transScale" value="'+tr.scale+'"></div></div>'+
-          '<button class="btn primary" id="doTransform">Apply</button>'+
-          '<button class="btn" id="resetPivot">Reset pivot to centre</button>';
-      }
-      html += '<div class="divider"></div><h2>Pieces</h2>'+shapeListHTML();
-    }
-
-    else if(state.tool==='fillet'){
-      const fl = state.filletSel;
-      html += panelH2('Fillet Corner', 'Click a piece, then click a sharp corner (vertex) to round it off by a radius.');
-      const name = fl.shapeId ? (shapeById(fl.shapeId)?shapeById(fl.shapeId).label:'—') : '—';
-      if(fl.shapeId && fl.pointIdx!==null){
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+' — vertex '+(fl.pointIdx+1)+'</div></div>'+
+      arb += '<div class="field-row"><div class="field"><label>Piece gap ('+state.unit+')</label><input type="number" step="0.1" min="0" id="arrayGap" value="'+(af.gapCm??2)+'"></div>'+
+        '<div class="field"><label>Row gap ('+state.unit+')</label><input type="number" step="0.1" min="0" id="arrayRowGap" value="'+(af.rowGapCm??3)+'"></div></div>'+
+        '<div class="field"><label>Max row width ('+state.unit+')</label><input type="number" step="1" min="1" id="arrayRowWidth" value="'+(af.rowWidthCm??200)+'"></div>';
+      if(selCount > 0){
+        arb += '<label class="check-row"><input type="checkbox" id="arrayOnlySel" '+(af.onlySelection?'checked':'')+'><span>Selected pieces only ('+selCount+')</span></label>';
+      } else af.onlySelection = false;
+      const effCount = af.onlySelection && selCount ? selCount : totalCount;
+      arb += '<button class="btn primary" id="doArray" '+(effCount?'':'disabled')+'>Assemble '+effCount+' piece'+(effCount===1?'':'s')+'</button>';
+      html += panelCardHTML('Array / Assemble', arb, {hint:'Lay pieces out left-to-right into rows. Order follows the piece list below.'}) + piecesCardHTML();
+    } else if(state.tool === 'transform'){
+      const tf = state.transformSel;
+      const tHint = tf.shapeId ? 'Set rotate / scale below, then <b>Apply</b>. Click any corner on this piece to move the pivot.' : '<b>Step 1 —</b> Click a piece.<br><b>Step 2 —</b> Set angle and scale, then press <b>Apply</b>. Optional: click a corner to change the pivot.';
+      const tfb = tf.shapeId
+        ? panelKV('Piece', shapeById(tf.shapeId)?shapeById(tf.shapeId).label:'—', {accent:true})+
+          panelKV('Pivot', tf.pivotIdx!==null?'Vertex '+(tf.pivotIdx+1):'Centre')+
+          '<div class="field-row"><div class="field"><label>Rotate (°)</label><input type="number" step="1" id="transAngle" value="'+tf.angle+'"></div>'+
+          '<div class="field"><label>Scale (%)</label><input type="number" step="1" id="transScale" value="'+tf.scale+'"></div></div>'+
+          '<div class="btn-row"><button class="btn primary" id="doTransform">Apply</button><button class="btn" id="resetPivot">Reset pivot</button></div>'
+        : '<div class="empty-hint">Click a piece on the canvas or choose one below to rotate or scale it.</div>';
+      html += panelCardHTML('Rotate &amp; scale', tfb, {hint: tHint}) + piecesCardHTML();
+    } else if(state.tool === 'fillet'){
+      const fl = state.filletSel, sLabel = fl.shapeId && shapeById(fl.shapeId) ? shapeById(fl.shapeId).label : '—';
+      const flb = (fl.shapeId && fl.pointIdx !== null)
+        ? panelKV('Corner', sLabel+' · pt '+(fl.pointIdx+1), {accent:true})+
           '<div class="field"><label>Radius ('+state.unit+')</label><input type="number" step="0.1" min="0.1" id="filletRadius" value="'+fl.radius+'"></div>'+
-          '<button class="btn primary" id="doFillet">Round this corner</button>';
-      }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='dart'){
+          '<button class="btn primary" id="doFillet">Round this corner</button>'
+        : '<div class="empty-hint">Click a piece, then click a sharp corner (vertex) to round it by a radius.</div>';
+      html += panelCardHTML('Fillet corner', flb, {hint:'Click a piece, then click a sharp corner (vertex) to round it off by a radius.'}) + piecesCardHTML();
+    } else if(state.tool === 'dart'){
       const dt = state.dartSel;
-      if(!dt.mode) dt.mode='transfer';
-      const dartPanelTitle = state.ribbonToolId==='closeDart' ? 'Close / transfer dart' : 'Dart';
-      html += panelH2(dartPanelTitle)+
-        '<div class="sw-row" style="border-top:none;gap:6px">'+
-          '<button class="btn'+(dt.mode==='transfer'?' primary':'')+'" data-dart-mode="transfer" style="flex:1">Transfer existing</button>'+
-          '<button class="btn'+(dt.mode==='create'?' primary':'')+'" data-dart-mode="create" style="flex:1">Add new</button>'+
-        '</div>';
-      if(dt.mode==='transfer'){
-        html += panelHintIcon('Click a piece, click the existing dart\'s tip point (its apex), then click a point elsewhere on the boundary where the new dart should open. The piece rotates around that apex — the standard pattern-drafting \'slash and rotate\' method — so the old dart closes exactly and a new dart with the same angle and leg length opens at the new spot.');
-        const name = dt.shapeId ? (shapeById(dt.shapeId)?shapeById(dt.shapeId).label:'—') : '—';
+      if(!dt.mode) dt.mode = 'transfer';
+      const title = state.ribbonToolId === 'closeDart' ? 'Close / transfer dart' : 'Dart';
+      let dtb = '<div class="toggle2"><button type="button" class="'+(dt.mode==='transfer'?'active':'')+'" data-dart-mode="transfer">Transfer existing</button>'+
+        '<button type="button" class="'+(dt.mode==='create'?'active':'')+'" data-dart-mode="create">Add new</button></div>';
+      let dHint = '';
+      if(dt.mode === 'transfer'){
+        dHint = "Click a piece, click the existing dart's tip apex, then click a boundary point where the new dart should open.";
+        const sLabel = dt.shapeId && shapeById(dt.shapeId) ? shapeById(dt.shapeId).label : '—';
         if(dt.shapeId){
-          html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
-            '<div class="field"><label>Existing dart tip</label><div style="font-size:12px">'+(dt.tipIdx!==null?('vertex '+(dt.tipIdx+1)):'click the tip vertex')+'</div></div>'+
-            '<div class="field"><label>New dart location</label><div style="font-size:12px">'+(dt.newIdx!==null?('vertex '+(dt.newIdx+1)):'click a boundary point')+'</div></div>'+
-            '<button class="btn primary" id="doDart" '+(dt.tipIdx!==null && dt.newIdx!==null?'':'disabled')+'>Transfer dart</button>'+
-            '<button class="btn" id="resetDart">Reset selection</button>'+
-            panelHintIcon('Closes exactly when the dart\'s two legs are equal length (the normal case). If they\'re noticeably uneven, there may be a small gap or overlap at the fold — true it up with Select if needed.');
+          dtb += panelKV('Piece', sLabel, {accent:true})+
+            panelKV('Dart tip', dt.tipIdx!==null?'Vertex '+(dt.tipIdx+1):'Click tip vertex')+
+            panelKV('New location', dt.newIdx!==null?'Vertex '+(dt.newIdx+1):'Click boundary')+
+            '<div class="btn-row"><button class="btn primary" id="doDart" '+(dt.tipIdx!==null && dt.newIdx!==null?'':'disabled')+'>Transfer dart</button><button class="btn" id="resetDart">Reset</button></div>';
+        } else {
+          dtb += '<div class="empty-hint">Click a piece, then pick the dart apex and new boundary opening.</div>';
         }
       } else {
-        html += panelHintIcon('Click an edge on a piece to place a new dart on it, then type its exact position, intake (width) and length.');
-        if(dt.shapeId!==null && dt.edgeIdx!==null){
-          const s = shapeById(dt.shapeId);
-          const edgeLenCm = s ? +pxToCm(edgeArcLengthPx(s,dt.edgeIdx)).toFixed(2) : 0;
-          html += '<div class="divider"></div>'+
-            '<div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+(s?s.label:'—')+'</div></div>'+
-            '<div class="field"><label>Edge length</label><div style="font-size:12px">'+edgeLenCm+' '+state.unit+'</div></div>'+
-            '<div class="field"><label>Position on edge (from start, '+state.unit+')</label><input type="number" id="dartDist" step="0.1" value="'+dt.distVal+'"></div>'+
-            '<div class="field"><label>Intake / width ('+state.unit+')</label><input type="number" id="dartIntake" step="0.1" value="'+dt.intakeVal+'"></div>'+
-            '<div class="field"><label>Dart length ('+state.unit+')</label><input type="number" id="dartLength" step="0.1" value="'+dt.lengthVal+'"></div>'+
-            '<button class="btn primary" id="addDart">Add Dart</button>'+
-            '<button class="btn" id="resetDartCreate">Reset selection</button>';
+        dHint = 'Click an edge on a piece to place a new dart on it, then set position, intake width, and length.';
+        if(dt.shapeId !== null && dt.edgeIdx !== null){
+          const s = shapeById(dt.shapeId), edgeLenCm = s ? +pxToCm(edgeArcLengthPx(s, dt.edgeIdx)).toFixed(2) : 0;
+          dtb += panelKV('Piece', s?s.label:'—', {accent:true})+
+            panelKV('Edge length', edgeLenCm+' '+state.unit)+
+            '<div class="field"><label>Position from start ('+state.unit+')</label><input type="number" id="dartDist" step="0.1" value="'+dt.distVal+'"></div>'+
+            '<div class="field-row"><div class="field"><label>Intake ('+state.unit+')</label><input type="number" id="dartIntake" step="0.1" value="'+dt.intakeVal+'"></div>'+
+            '<div class="field"><label>Length ('+state.unit+')</label><input type="number" id="dartLength" step="0.1" value="'+dt.lengthVal+'"></div></div>'+
+            '<div class="btn-row"><button class="btn primary" id="addDart">Add dart</button><button class="btn" id="resetDartCreate">Reset</button></div>';
+        } else {
+          dtb += '<div class="empty-hint">Click an edge on a piece to place a new dart.</div>';
         }
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='button'){
-      const bs = state.buttonSel;
-      html += panelH2('Button / Internal Points', 'Click anywhere inside a piece to drop a marker instantly, or click its boundary to place one at an exact travel distance (which can run past that edge onto the next one). Click an existing marker to select it. Each one is gradable — its own X/Y step per size, just like a boundary point.');
-      const s = bs.shapeId ? shapeById(bs.shapeId) : null;
+      html += panelCardHTML(title, dtb, {hint: dHint}) + piecesCardHTML();
+    } else if(state.tool === 'button'){
+      const bs = state.buttonSel, s = bs.shapeId ? shapeById(bs.shapeId) : null;
+      let btb = '';
       if(s){
         if(!s.buttonPoints) s.buttonPoints = [];
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+s.label+'</div></div>';
-        if(bs.refEdgeIdx!==null){
-          const edgeLenCm = +pxToCm(edgeArcLengthPx(s,bs.refEdgeIdx)).toFixed(2);
-          const previewPx = pointAtBoundaryDistance(s, bs.refEdgeIdx, cmToPx(bs.travelVal));
-          html += '<div class="field"><label>Clicked edge length</label><div style="font-size:12px">'+edgeLenCm+' '+state.unit+'</div></div>'+
-            '<div class="field"><label>Travel along boundary from edge start ('+state.unit+')</label><input type="number" id="buttonTravel" step="0.1" value="'+bs.travelVal+'"></div>'+
-            (previewPx.clamped ? '<div class="empty-hint">That\u2019s past the end of this piece\u2019s boundary — it\u2019ll be placed at the very end.</div>' : (previewPx.edgeIdx!==bs.refEdgeIdx ? '<div class="empty-hint">That distance crosses onto a later edge \u2014 the point will land there, not on the edge you clicked.</div>' : ''))+
-            '<button class="btn primary" id="addButtonAtDistance">Add Point Here</button>'+
-            '<button class="btn" id="cancelButtonTravel">Cancel</button>'+
-            '<div class="divider"></div>';
+        btb += panelKV('Piece', s.label, {accent:true});
+        if(bs.refEdgeIdx !== null){
+          const edgeLenCm = +pxToCm(edgeArcLengthPx(s, bs.refEdgeIdx)).toFixed(2);
+          const preview = locatePointOnBoundaryByArcPos(s, bs.refEdgeIdx, cmToPx(bs.travelVal));
+          btb += panelKV('Edge length', edgeLenCm+' '+state.unit)+
+            '<div class="field"><label>Travel from edge start ('+state.unit+')</label><input type="number" id="buttonTravel" step="0.1" value="'+bs.travelVal+'"></div>'+
+            (preview.clamped ? '<div class="panel-alert panel-alert--warn">Past end of boundary — will clamp to the end.</div>' : (preview.edgeIdx !== bs.refEdgeIdx ? '<div class="panel-alert panel-alert--info">Crosses onto a later edge at this distance.</div>' : ''))+
+            '<div class="btn-row"><button class="btn primary" id="addButtonAtDistance">Add point</button><button class="btn" id="cancelButtonTravel">Cancel</button></div>';
         }
         if(s.buttonPoints.length){
-          html += '<div class="field"><label>Points on this piece</label></div>';
-          s.buttonPoints.forEach((bp,bi)=>{
-            const isSel = bs.selectedIdx===bi;
-            html += '<div class="field-row" style="align-items:center;gap:6px">'+
-              '<button class="btn'+(isSel?' primary':'')+'" data-select-button="'+bi+'" style="flex:1;text-align:left">'+bp.label+'</button>'+
-              '<button class="rm" data-rm-button="'+bi+'">\u2715</button></div>';
-          });
+          btb += '<div class="panel-subhead">Points on piece</div><div class="shape-list">'+
+            s.buttonPoints.map((bp, bi)=>'<div class="shape-row'+(bs.selectedIdx===bi?' selected':'')+'" data-select-button="'+bi+'"><span class="name">'+bp.label+'</span><button class="del" data-rm-button="'+bi+'">✕</button></div>').join('')+'</div>';
         } else {
-          html += '<div class="empty-hint">No points on this piece yet — click inside it on the canvas to add one.</div>';
+          btb += '<div class="empty-hint">No points yet — click inside this piece on the canvas to add one.</div>';
         }
-        const bp = (bs.selectedIdx!==null) ? s.buttonPoints[bs.selectedIdx] : null;
-        if(bp){
-          html += '<div class="divider"></div>'+
-            '<div class="field"><label>Label</label><input type="text" id="buttonLabel" value="'+bp.label+'"></div>'+
-            '<div class="field"><label>Position from origin ('+state.unit+')</label><div style="font-size:12px">'+pxToCm(bp.x).toFixed(2)+', '+pxToCm(bp.y).toFixed(2)+'</div></div>';
-          html += '<div class="divider"></div><h3 style="margin:0 0 8px">Per-size grade</h3>'+
-            '<table class="grade-table"><thead><tr><th>Size</th><th>Step X</th><th>Step Y</th><th>Total</th></tr></thead><tbody>';
-          state.gradeSizes.forEach((sz,si)=>{
-            const g = bp.pointGrade[si] || {dx:0,dy:0};
-            const isBase = si===state.baseSizeIndex;
-            const total = cumulativeGrade(bp.pointGrade, si, state.baseSizeIndex);
-            html += '<tr style="'+(isBase?'opacity:.55':'')+'">'+
-              '<td style="font-size:11px">'+sz.name+(isBase?' (base)':'')+'</td>'+
-              '<td><input type="number" step="0.1" id="gs-btn'+bs.selectedIdx+'-dx-'+si+'" data-bpg-dx="'+si+'" value="'+(isBase?0:pxToCm(g.dx).toFixed(2))+'" style="width:50px" '+(isBase?'disabled':'')+'></td>'+
-              '<td><input type="number" step="0.1" id="gs-btn'+bs.selectedIdx+'-dy-'+si+'" data-bpg-dy="'+si+'" value="'+(isBase?0:pxToCm(-g.dy).toFixed(2))+'" style="width:50px" '+(isBase?'disabled':'')+'></td>'+
-              '<td style="font-size:10px;color:var(--muted)">'+pxToCm(total.dx).toFixed(1)+', '+pxToCm(-total.dy).toFixed(1)+'</td></tr>';
-          });
-          html += '</tbody></table>'+
-            '<div class="empty-hint">Same convention as piece grading: Step X/Y is the increment from the neighbouring size in the list, and Total is the cumulative offset from base.</div>';
-        }
+      } else {
+        btb += '<div class="empty-hint">Click inside a piece to drop a marker, or click its boundary for an exact distance.</div>';
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='cutline'){
-      const cl = state.cutline;
-      html += panelH2('Internal Cut Line', 'Construction only — does <b>not</b> change the piece outline. Click the piece, then click points for the line (optional snap to corners). Drag the <b>red</b> handles to move it; <b>Shift</b> while dragging snaps to corners; corners stay fixed unless you move them with <b>Select</b>. Use <b>Draw</b> instead if you need to change the outer edge.');
-      const name = cl.shapeId ? (shapeById(cl.shapeId)?shapeById(cl.shapeId).label:'—') : '—';
+      html += panelCardHTML('Button / internal points', btb, {hint:'Each button marker is gradable with its own X/Y step per size.'});
+      const selBp = s && bs.selectedIdx !== null ? s.buttonPoints[bs.selectedIdx] : null;
+      if(selBp){
+        let bg = '<div class="field"><label>Label</label><input type="text" id="buttonLabel" value="'+selBp.label+'"></div>'+
+          panelKV('Origin pos', pxToCm(selBp.x).toFixed(2)+', '+pxToCm(selBp.y).toFixed(2)+' '+state.unit, {accent:true})+
+          '<div class="gr-matrix"><div class="gr-matrix-head"><span class="gr-mh-size">Size</span><span class="gr-mh-x"><i class="gr-dot gr-dot--x"></i>Step X</span><span class="gr-mh-y"><i class="gr-dot gr-dot--y"></i>Step Y</span><span class="gr-mh-tot">Total</span></div>';
+        state.gradeSizes.forEach((sz, si)=>{
+          const g = selBp.pointGrade[si] || {dx:0, dy:0};
+          const isB = si === state.baseSizeIndex;
+          const cum = cumulativeGrade(selBp.pointGrade, si, state.baseSizeIndex);
+          const tot = pxToCm(cum.dx).toFixed(1)+', '+pxToCm(-cum.dy).toFixed(1);
+          bg += isB
+            ? '<div class="gr-mrow is-base"><span class="gr-mr-size"><span>'+sz.name+'</span><span class="gr-base-pill">Base</span></span><span class="gr-mr-base-note">Anchor · '+tot+'</span></div>'
+            : '<div class="gr-mrow"><span class="gr-mr-size"><span>'+sz.name+'</span></span><span class="gr-mr-x"><input type="number" step="0.1" id="gs-btn'+bs.selectedIdx+'-dx-'+si+'" data-bpg-dx="'+si+'" value="'+pxToCm(g.dx).toFixed(2)+'"></span><span class="gr-mr-y"><input type="number" step="0.1" id="gs-btn'+bs.selectedIdx+'-dy-'+si+'" data-bpg-dy="'+si+'" value="'+pxToCm(-g.dy).toFixed(2)+'"></span><span class="gr-mr-tot">'+tot+'</span></div>';
+        });
+        bg += '</div>';
+        html += panelCardHTML(selBp.label+' · grading', bg, {hint:'Step X/Y is the increment from the neighbouring size; Total is cumulative from base.'});
+      }
+      html += piecesCardHTML();
+    } else if(state.tool === 'cutline'){
+      const cl = state.cutline, sLabel = cl.shapeId && shapeById(cl.shapeId) ? shapeById(cl.shapeId).label : '—';
       if(cl.shapeId){
         const s = shapeById(cl.shapeId);
-        html += '<div class="divider"></div><div class="field"><label>Piece</label><div style="font-size:12px;color:var(--accent)">'+name+'</div></div>'+
-          '<div class="toggle2"><button id="cutlineSegStraight" class="'+(!cl.curveMode?'active':'')+'">Straight</button><button id="cutlineSegCurve" class="'+(cl.curveMode?'active':'')+'">Smooth curve</button></div>'+
-          '<div class="field"><label>Points placed</label><div style="font-size:12px">'+cl.points.length+'</div></div>'+
-          '<button class="btn" id="undoCutPt" '+(cl.points.length?'':'disabled')+'>Undo last point</button>'+
-          '<button class="btn primary" id="finishCutline" '+(cl.points.length>=2?'':'disabled')+'>Finish line</button>'+
+        const clb = panelKV('Piece', sLabel, {accent:true})+
+          '<div class="toggle2"><button id="cutlineSegStraight" class="'+(cl.curveMode?'':'active')+'">Straight</button><button id="cutlineSegCurve" class="'+(cl.curveMode?'active':'')+'">Smooth curve</button></div>'+
+          panelKV('Points placed', cl.points.length)+
+          '<div class="btn-row"><button class="btn" id="undoCutPt" '+(cl.points.length?'':'disabled')+'>Undo pt</button><button class="btn primary" id="finishCutline" '+(cl.points.length>=2?'':'disabled')+'>Finish line</button></div>'+
           '<button class="btn" id="cancelCutline">Cancel</button>';
+        html += panelCardHTML('Internal cut line', clb, {hint:'Construction only — click points inside a piece, then Finish line. Drag red handles to adjust.'});
         if(s && s.internalLines && s.internalLines.length){
-          html += '<div class="divider"></div><h2>Lines on this piece</h2>';
-          s.internalLines.forEach((line,li)=>{
+          let linesHtml = '';
+          s.internalLines.forEach((line, li)=>{
             const matchIdx = matchLineToBoundary(s, line);
-            html += '<div class="shape-row"><span class="name">Cut line '+(li+1)+' ('+line.points.length+' pts)'+(matchIdx?'':' — ends not on boundary')+'</span><button class="del" data-rm-cutline="'+li+'" data-rm-cutline-shape="'+s.id+'">✕</button></div>'+
-              '<button class="btn" data-split-cutline="'+li+'" data-split-cutline-shape="'+s.id+'" '+(matchIdx?'':'disabled')+' style="margin-bottom:10px">Split into two pieces along this line</button>';
+            linesHtml += '<div class="shape-row" style="margin-bottom:5px"><span class="name">Cut line '+(li+1)+' ('+line.points.length+' pts)'+(matchIdx?'':' · open ends')+'</span><button class="del" data-rm-cutline="'+li+'" data-rm-cutline-shape="'+s.id+'">✕</button></div>'+
+              '<button class="btn" data-split-cutline="'+li+'" data-split-cutline-shape="'+s.id+'" '+(matchIdx?'':'disabled')+'>Split piece along line '+(li+1)+'</button>';
           });
+          html += panelCardHTML('Lines on this piece', linesHtml, {badge: s.internalLines.length});
         }
+      } else {
+        html += panelCardHTML('Internal cut line', '<div class="empty-hint">Click a piece, then click points inside it to draw an internal construction line.</div>',
+          {hint:'Construction only — does not alter the piece outline unless you split along it.'});
       }
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-
-
-    else if(state.tool==='trace2'){
-      const tr = state.trace;
-      html += panelH2('Trace 2', 'Click corners or edges on existing pieces to copy their outline. Click <b>red cut lines</b> the same way as Trace — each click adds the span along that line. Hold <b>Alt</b> to target a piece underneath. Finish <b>(closed)</b> for a new separate piece.');
-      html += '<div class="field"><label>Points traced</label><div style="font-size:12px">'+tr.points.length+'</div></div>'+
+      html += piecesCardHTML();
+    } else if(state.tool === 'trace2' || state.tool === 'trace'){
+      const tr = state.trace, isT2 = state.tool === 'trace2';
+      const tHint = isT2 ? 'Click corners or edges on existing pieces or red cut lines to trace them. Hold <b>Alt</b> to target a piece underneath.'
+        : 'Follow the piece outline only (not internal cut lines). Hold <b>Alt</b> to trace a piece underneath another.';
+      html += panelCardHTML(isT2?'Trace 2':'Trace',
+        panelKV('Points traced', tr.points.length, {accent: tr.points.length>0})+
         '<button class="btn" id="undoTraceEdge" '+(tr.points.length?'':'disabled')+'>Undo last edge</button>'+
         '<div class="btn-row"><button class="btn" id="finishTraceOpen" '+(tr.points.length>=2?'':'disabled')+'>Finish (open)</button>'+
         '<button class="btn primary" id="finishTraceClosed" '+(tr.points.length>=2?'':'disabled')+'>Finish (closed)</button></div>'+
-        '<button class="btn" id="cancelTrace" '+(tr.points.length?'':'disabled')+'>Cancel</button>';
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='trace'){
-      const tr = state.trace;
-      html += panelH2('Trace', 'Follow the <b>piece outline only</b> (not internal cut lines). Click an edge to copy the whole segment, or click corner to corner along the boundary. Hold <b>Alt</b> to trace a piece underneath another. Use <b>Trace 2</b> if you need cut lines too.');
-      html += '<div class="field"><label>Points traced</label><div style="font-size:12px">'+tr.points.length+'</div></div>'+
-        '<button class="btn" id="undoTraceEdge" '+(tr.points.length?'':'disabled')+'>Undo last edge</button>'+
-        '<div class="btn-row"><button class="btn" id="finishTraceOpen" '+(tr.points.length>=2?'':'disabled')+'>Finish (open)</button>'+
-        '<button class="btn primary" id="finishTraceClosed" '+(tr.points.length>=2?'':'disabled')+'>Finish (closed)</button></div>'+
-        '<button class="btn" id="cancelTrace" '+(tr.points.length?'':'disabled')+'>Cancel</button>';
-      html += '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    else if(state.tool==='marker'){
+        '<button class="btn" id="cancelTrace" '+(tr.points.length?'':'disabled')+'>Cancel</button>',
+        {hint: tHint}) + piecesCardHTML();
+    } else if(state.tool === 'marker'){
       const util = markerUtilization();
-      html += panelH2('Marker / Fabric Layout', 'Set fabric width, then add each piece with <b>+</b> in the list or <b>click the piece on the canvas</b> (one copy per click). Nest pieces in the <b>fabric marker popup</b> on the canvas (dashed rectangle). Export only includes <b>Placed on marker</b>.');
+      let mkTop = '';
       if(state.markerPopupHidden){
-        html += '<div class="empty-hint">Marker popup is hidden — switch to the Marker tool again or use <b>Show marker layout</b> below.</div>'+
-          '<button type="button" class="btn" id="showMarkerPopupBtn">Show marker layout</button>';
+        mkTop += '<div class="panel-alert panel-alert--info">Marker popup is hidden.</div><button type="button" class="btn" id="showMarkerPopupBtn">Show marker layout</button>';
       }
-      html += '<div class="field-row">'+
-        '<div class="field"><label>Fabric width ('+state.unit+')</label><input type="number" step="0.1" min="1" id="markerWidth" value="'+cmToDisplayUnit(state.marker.widthCm).toFixed(2)+'"></div>'+
-        '<div class="field"><label>Length ('+state.unit+')</label><input type="number" step="0.1" min="1" id="markerLength" value="'+cmToDisplayUnit(state.marker.lengthCm).toFixed(2)+'" '+(state.marker.lengthMode==='auto'?'disabled':'')+'></div>'+
-        '</div>'+
-        '<div class="check-row"><input type="checkbox" id="markerAutoLength" '+(state.marker.lengthMode==='auto'?'checked':'')+'><label for="markerAutoLength" style="margin:0">Auto-fit length to layout</label></div>';
+      mkTop += '<div class="field-row"><div class="field"><label>Fabric width ('+state.unit+')</label><input type="number" step="0.1" min="1" id="markerWidth" value="'+cmToDisplayUnit(state.marker.widthCm).toFixed(2)+'"></div>'+
+        '<div class="field"><label>Length ('+state.unit+')</label><input type="number" step="0.1" min="1" id="markerLength" value="'+cmToDisplayUnit(state.marker.lengthCm).toFixed(2)+'" '+(state.marker.lengthMode==='auto'?'disabled':'')+'></div></div>'+
+        '<label class="check-row"><input type="checkbox" id="markerAutoLength" '+(state.marker.lengthMode==='auto'?'checked':'')+'><span>Auto-fit length to layout</span></label>';
       if(util){
-        html += '<div class="result-box"><div class="metric"><span class="k">Fabric used</span><span class="v">'+util.pct.toFixed(1)+'%</span></div>'+
-          '<div class="metric"><span class="k">Marker size</span><span class="v">'+cmToDisplayUnit(state.marker.widthCm).toFixed(1)+' \u00d7 '+cmToDisplayUnit(state.marker.lengthCm).toFixed(1)+' '+state.unit+'</span></div></div>';
+        mkTop += panelKV('Fabric used', util.pct.toFixed(1)+'%', {accent:true})+
+          panelKV('Marker size', cmToDisplayUnit(state.marker.widthCm).toFixed(1)+' × '+cmToDisplayUnit(state.marker.lengthCm).toFixed(1)+' '+state.unit);
       }
-      html += '<div class="divider"></div><h2>Add pieces</h2>';
-      const realPieces = state.shapes.filter(s=>s.closed && !s.mirrorOf);
-      if(!realPieces.length){
-        html += '<div class="empty-hint">No closed pattern pieces yet \u2014 create one first with the Rectangle or Line/Curve tool.</div>';
-      } else {
-        html += '<div class="shape-list marker-add-list" style="max-height:170px">'+realPieces.map(s=>
-          '<div class="shape-row" style="cursor:pointer" data-add-to-marker="'+s.id+'" title="Add to marker"><span class="swatch" style="background:'+s.color+'"></span>'+
-          '<span class="name">'+s.label+'</span>'+
-          '<span class="del" style="color:var(--accent);font-size:15px;pointer-events:none">+</span></div>'
-        ).join('')+'</div>';
+      html += panelCardHTML('Marker layout', mkTop, {hint:'Set fabric width, add pieces below or click them on canvas, then nest inside the marker popup.'});
+      const closedPieces = state.shapes.filter(s=>s.closed && !s.mirrorOf);
+      const addHtml = closedPieces.length
+        ? '<div class="shape-list marker-add-list" style="max-height:150px">'+closedPieces.map(s=>'<div class="shape-row" style="cursor:pointer" data-add-to-marker="'+s.id+'" title="Add to marker"><span class="swatch" style="background:'+s.color+'"></span><span class="name">'+s.label+'</span><span class="del" style="color:var(--accent);font-size:15px;pointer-events:none">+</span></div>').join('')+'</div>'
+        : '<div class="empty-hint">No closed pattern pieces yet.</div>';
+      html += panelCardHTML('Add pieces', addHtml, {badge: closedPieces.length});
+      const placedHtml = state.marker.placements.length
+        ? '<div class="shape-list" style="max-height:150px">'+state.marker.placements.map(p=>{
+            const sh = shapeById(p.shapeId);
+            return '<div class="shape-row'+(p.id===state.marker.selectedId?' selected':'')+'" data-pick-placement="'+p.id+'"><span class="swatch" style="background:'+(sh?sh.color:'#888')+'"></span><span class="name">'+(sh?sh.label:'(missing piece)')+(p.mirror?' ⇄':'')+(p.rot?' '+p.rot+'°':'')+'</span><button class="del" data-del-placement="'+p.id+'">✕</button></div>';
+          }).join('')+'</div>'
+        : '<div class="empty-hint">Nothing placed yet — add a piece above to start nesting.</div>';
+      html += panelCardHTML('Placed on marker', placedHtml, {badge: state.marker.placements.length});
+      const selP = state.marker.selectedId ? markerPlacementById(state.marker.selectedId) : null;
+      if(selP){
+        html += panelCardHTML('Selected piece',
+          '<div class="field"><label>Rotation (°)</label><input type="number" step="1" id="placementRot" value="'+selP.rot+'"></div>'+
+          '<div class="btn-row"><button class="btn" id="rotL90">↺ 90°</button><button class="btn" id="rotR90">↻ 90°</button></div>'+
+          '<label class="check-row"><input type="checkbox" id="placementMirror" '+(selP.mirror?'checked':'')+'><span>Mirror (flip)</span></label>'+
+          '<div class="btn-row"><button class="btn" id="duplicatePlacement">Duplicate</button><button class="btn danger" id="deletePlacementBtn">Delete</button></div>');
       }
-      html += '<div class="divider"></div><h2>Placed on marker ('+state.marker.placements.length+')</h2>';
-      if(!state.marker.placements.length){
-        html += '<div class="empty-hint">Nothing placed yet \u2014 add a piece above, then drag it into position on the marker.</div>';
-      } else {
-        html += '<div class="shape-list" style="max-height:160px">'+state.marker.placements.map(p=>{
-          const s = shapeById(p.shapeId);
-          const sel = p.id===state.marker.selectedId ? ' selected' : '';
-          return '<div class="shape-row'+sel+'" data-pick-placement="'+p.id+'">'+
-            '<span class="swatch" style="background:'+(s?s.color:'#888')+'"></span>'+
-            '<span class="name">'+(s?s.label:'(missing piece)')+(p.mirror?' \u21c4':'')+(p.rot?' '+p.rot+'\u00b0':'')+'</span>'+
-            '<button class="del" data-del-placement="'+p.id+'">\u2715</button></div>';
-        }).join('')+'</div>';
-        const sel = state.marker.selectedId ? markerPlacementById(state.marker.selectedId) : null;
-        if(sel){
-          html += '<div class="divider"></div><h2>Selected piece</h2>'+
-            '<div class="field"><label>Rotation (\u00b0)</label><input type="number" step="1" id="placementRot" value="'+sel.rot+'"></div>'+
-            '<div class="btn-row"><button class="btn" id="rotL90" style="width:auto;flex:1">\u21ba 90\u00b0</button><button class="btn" id="rotR90" style="width:auto;flex:1">\u21bb 90\u00b0</button></div>'+
-            '<div class="check-row"><input type="checkbox" id="placementMirror" '+(sel.mirror?'checked':'')+'><label for="placementMirror" style="margin:0">Mirror (flip)</label></div>'+
-            '<div class="btn-row"><button class="btn" id="duplicatePlacement" style="width:auto;flex:1">Duplicate</button><button class="btn danger" id="deletePlacementBtn" style="width:auto;flex:1">Delete</button></div>';
-        }
-      }
-      html += '<div class="panel-sticky-footer"><div class="divider" style="margin-top:0"></div><h2>Plot</h2>'+
+      html += panelCardHTML('Plot &amp; export',
         '<button class="btn primary" id="exportMarkerPdfBtn">Export Marker PDF</button>'+
         '<button class="btn" id="exportMarkerHpglBtn">Export Cut Path (.plt / HPGL)</button>'+
-        '<button class="btn danger" id="resetMarkerBtn" style="margin-top:4px">Clear marker layout</button></div>';
+        '<button class="btn danger" id="resetMarkerBtn">Clear marker layout</button>');
+    } else if(state.tool === 'delete'){
+      html += panelCardHTML('Delete', '<div class="empty-hint">Click a vertex on the canvas to remove that point, or click a piece body/line to delete the whole piece.</div>',
+        {hint:'Removes the clicked vertex or entire piece.'}) + piecesCardHTML();
     }
-
-    else if(state.tool==='delete'){
-      html += panelH2('Delete', 'Click a vertex on the canvas to remove just that point, or click a piece\\\'s body/line to delete the whole piece.')+
-        '<div class="divider"></div>'+shapeListHTML();
-    }
-
-    const activeTool = TOOL_BY_ID[ribbonActiveToolId()] || TOOL_BY_ID[state.tool];
-    const badge = activeTool ? activeTool.label : (state.tool || '');
-    panel.innerHTML = '<div class="panel-properties-head"><span class="panel-properties-label">Properties</span><span class="panel-properties-tool">'+badge+'</span></div><div class="panel-properties-body">'+html+'</div>';
+    const activeToolDef = TOOL_BY_ID[ribbonActiveToolId()] || TOOL_BY_ID[state.tool];
+    const toolLabel = activeToolDef ? activeToolDef.label : (state.tool || '');
+    panel.innerHTML = '<div class="panel-properties-head"><span class="panel-properties-label">Properties</span><span class="panel-properties-tool">'+toolLabel+'</span></div><div class="panel-properties-body">'+html+'</div>';
     bindPanelEvents();
   }
-
   function bindPanelEvents(){
     const panel = document.getElementById('panelBody');
     if(!panel) return;
@@ -12165,6 +12784,15 @@
       });
     }
     wirePanelInfoTooltips(panel);
+    panel.querySelectorAll('details[data-grade-sec]').forEach(det=>{
+      det.addEventListener('toggle', ()=>{
+        const k = det.getAttribute('data-grade-sec');
+        if(k) gradeSecOpen[k] = det.open;
+      });
+    });
+    panel.querySelectorAll('.panel-section-details summary .panel-info-btn').forEach(btn=>{
+      btn.addEventListener('click', (e)=>{ e.preventDefault(); e.stopPropagation(); });
+    });
     const openGradingFromEdge = document.getElementById('openGradingFromEdge');
     if(openGradingFromEdge) openGradingFromEdge.addEventListener('click', ()=>{
       ribbonTab = 'production';
@@ -12376,11 +13004,26 @@
       if(i>-1){ const [s]=state.shapes.splice(i,1); state.shapes.unshift(s); render(); }
     });
     const pieceLabel = document.getElementById('pieceLabel');
-    if(pieceLabel) pieceLabel.addEventListener('change', ()=>{
-      const shape = shapeById(state.selectedShapeId);
-      if(shape) shape.label = pieceLabel.value || shape.label;
-      render();
-    });
+    if(pieceLabel){
+      pieceLabel.addEventListener('input', ()=>{
+        const shape = shapeById(state.selectedShapeId);
+        if(!shape || !pieceLabel.value.trim()) return;
+        shape.label = pieceLabel.value;
+        shape.customLabelSet = true;
+        syncShapeLabelDOM(shape);
+      });
+      pieceLabel.addEventListener('change', ()=>{
+        const shape = shapeById(state.selectedShapeId);
+        if(!shape) return;
+        if(!pieceLabel.value.trim()){
+          pieceLabel.value = shape.label;
+          return;
+        }
+        shape.label = pieceLabel.value;
+        shape.customLabelSet = true;
+        render();
+      });
+    }
     function applyInspectorTransform(){
       const shape = shapeById(state.selectedShapeId);
       if(!shape || !shape.closed) return;
@@ -12992,7 +13635,7 @@
       const s = shapeById(of.shapeId);
       const cm = parseFloat(document.getElementById('offsetRangeVal').value);
       if(s && !isNaN(cm)){
-        const edges = seamRangeEdgeIndices(s, of.rangeIndices[0], of.rangeIndices[1]);
+        const edges = offsetRangeEdgeIndices(s, of.rangeIndices[0], of.rangeIndices[1]);
         edges.forEach(i=> of.edgeAmounts[i] = cmToPx(cm));
       }
       of.rangeIndices = [];
@@ -13721,7 +14364,29 @@
       }
       render();
     }));
-    panel.querySelectorAll('[data-size-name]').forEach(el=>el.addEventListener('change', ()=>{ state.gradeSizes[+el.getAttribute('data-size-name')].name = el.value; }));
+    panel.querySelectorAll('[data-size-name]').forEach(el=>{
+      const si = +el.getAttribute('data-size-name');
+      el.addEventListener('input', ()=>{
+        const sz = state.gradeSizes[si];
+        if(!sz || !el.value.trim()) return;
+        sz.name = el.value;
+        if(si === state.baseSizeIndex){
+          const badge = panel.querySelector('[data-grade-base-badge]');
+          if(badge) badge.textContent = 'Base: ' + sz.name;
+        }
+        syncMeasureFloatPopup();
+      });
+      el.addEventListener('change', ()=>{
+        const sz = state.gradeSizes[si];
+        if(!sz) return;
+        if(!el.value.trim()){
+          el.value = sz.name;
+          return;
+        }
+        sz.name = el.value;
+        render();
+      });
+    });
     panel.querySelectorAll('[data-size-rm]').forEach(el=>el.addEventListener('click', ()=>{
       const si = +el.getAttribute('data-size-rm');
       state.gradeSizes.splice(si,1);
@@ -14179,7 +14844,26 @@
     return {x:p.x, y:p.y};
   }
   function markerPlacementById(id){ return state.marker.placements.find(p=>p.id===id); }
+  function syncFullPatternSourceTranslation(shape){
+    const G = shape && shape.fullPatternSource;
+    if(!G || !G.vertexTags || !G.vertexTags.length) return;
+    let offset = null;
+    for(let i=0; i<Math.min(shape.points.length, G.vertexTags.length); i++){
+      const tag = G.vertexTags[i];
+      if(!tag) continue;
+      const sourcePoints = tag.side==='A' ? G.srcPoints : G.mirrorPoints;
+      const p = shape.points[i], source = sourcePoints && sourcePoints[tag.idx];
+      if(!p || !source) continue;
+      const current = {x:p.x-source.x, y:p.y-source.y};
+      if(!offset) offset = current;
+      else if(Math.hypot(current.x-offset.x, current.y-offset.y) > cmToPxAbs(0.02)) return;
+    }
+    if(offset && Math.hypot(offset.x, offset.y) > cmToPxAbs(0.02)){
+      translateFullPatternSourceSnapshot(shape, offset.x, offset.y);
+    }
+  }
   function shapeFootprint(shape){
+    syncFullPatternSourceTranslation(shape);
     const cut = buildCutPath(shape);
     return {
       cut, net: buildNetPath(shape),
@@ -14243,6 +14927,7 @@
       if(cur.x>0 && cur.x+wCm > state.marker.widthCm){ cur.x=0; cur.y+=cur.rowH+gap; cur.rowH=0; }
       const pivotOffX = pxToCmAbs(fp.pivot.x - fp.bbox.x), pivotOffY = pxToCmAbs(fp.pivot.y - fp.bbox.y);
       const placement = {id: uid(), shapeId, rot:0, mirror:false, x: cur.x+pivotOffX, y: cur.y+pivotOffY};
+      clampMarkerPlacementToFabric(placement);
       state.marker.placements.push(placement);
       state.marker.selectedId = placement.id;
       cur.x += wCm + gap;
@@ -14254,6 +14939,7 @@
     const p = markerPlacementById(id);
     if(!p) return;
     const np = {...p, id:uid(), x:p.x+3, y:p.y+3};
+    clampMarkerPlacementToFabric(np);
     state.marker.placements.push(np);
     state.marker.selectedId = np.id;
     if(state.marker.lengthMode==='auto') fitMarkerLength();
@@ -14274,23 +14960,99 @@
     const markerAreaCm2 = state.marker.widthCm * state.marker.lengthCm;
     return {pieceAreaCm2, markerAreaCm2, pct: markerAreaCm2>0 ? (pieceAreaCm2/markerAreaCm2*100) : 0};
   }
-  // ---------- marker export (PDF + HPGL/.plt) ----------
-  // Draws every placement's cut path (seam allowance + notches already baked in), net line, grain
-  // axis and label onto a jsPDF doc sized exactly to the marker, in true cm — same physical-accuracy
-  // approach as the regular pattern PDF export.
+  function clampMarkerPlacementToFabric(p){
+    if(!p) return;
+    ensureMarkerOrigin();
+    const geo = markerPlacementGeometry(p);
+    if(!geo || !geo.cut.length) return;
+    const ox = state.marker.originPx.x, oy = state.marker.originPx.y;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    geo.cut.forEach(pt=>{
+      const xCm = pxToCmAbs(pt.x - ox), yCm = pxToCmAbs(pt.y - oy);
+      if(xCm < minX) minX = xCm;
+      if(xCm > maxX) maxX = xCm;
+      if(yCm < minY) minY = yCm;
+      if(yCm > maxY) maxY = yCm;
+    });
+    const hCm = maxY - minY;
+    if(maxX - minX <= state.marker.widthCm){
+      if(minX < 0) p.x += -minX;
+      else if(maxX > state.marker.widthCm) p.x -= (maxX - state.marker.widthCm);
+    } else if(minX < 0){
+      p.x += -minX;
+    }
+    if(minY < 0) p.y += -minY;
+    else if(state.marker.lengthMode === 'fixed' && hCm <= state.marker.lengthCm && maxY > state.marker.lengthCm){
+      p.y -= (maxY - state.marker.lengthCm);
+    }
+  }
+  function projectFileBaseName(){
+    return (documentName || 'pattern').trim().replace(/\.wcs$/i, '') || 'pattern';
+  }
+  function arrayBufferToBase64(buf){
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for(let i=0; i<bytes.length; i+=32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i+32768));
+    return btoa(bin);
+  }
+  async function saveFileViaHost(opts){
+    if(window.chrome && window.chrome.webview){
+      window.chrome.webview.postMessage({
+        type: 'exportFile',
+        title: opts.title || 'Save file',
+        filter: opts.filter || 'All files (*.*)|*.*',
+        defaultExt: opts.defaultExt || '',
+        suggestedName: opts.suggestedName || 'export',
+        isBase64: !!opts.isBase64,
+        content: opts.content
+      });
+      return;
+    }
+    const blob = opts.blob || new Blob([opts.content], {type: opts.mime || 'application/octet-stream'});
+    if(typeof window.showSaveFilePicker === 'function'){
+      try{
+        const ext = opts.defaultExt || '';
+        const handle = await window.showSaveFilePicker({
+          suggestedName: opts.suggestedName,
+          types: ext ? [{description: opts.title || 'Export file', accept: {[opts.mime || 'application/octet-stream']: [ext]}}] : undefined
+        });
+        const w = await handle.createWritable();
+        await w.write(blob);
+        await w.close();
+        return;
+      }catch(err){
+        if(err && err.name === 'AbortError') return;
+      }
+    }
+    const name = prompt('Save file as:', opts.suggestedName);
+    if(!name) return;
+    const dlName = opts.defaultExt && !name.toLowerCase().endsWith(opts.defaultExt.toLowerCase()) ? name + opts.defaultExt : name;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = dlName;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+  function savePdfViaHost(doc, suggestedName, title){
+    const ab = doc.output('arraybuffer');
+    saveFileViaHost({
+      title: title || 'Export PDF',
+      filter: 'PDF document (*.pdf)|*.pdf|All files (*.*)|*.*',
+      defaultExt: '.pdf',
+      suggestedName,
+      mime: 'application/pdf',
+      isBase64: true,
+      content: arrayBufferToBase64(ab),
+      blob: new Blob([ab], {type:'application/pdf'})
+    });
+  }
   function ensureMarkerHasPlacementsForExport(){
     if(state.marker.placements.length) return true;
     const sid = state.selectedShapeId;
     const sh = sid ? shapeById(sid) : null;
-    if(sh && sh.closed && !sh.mirrorOf){
-      addPieceToMarker(sh.id, 1);
-      return true;
-    }
+    if(sh && sh.closed && !sh.mirrorOf){ addPieceToMarker(sh.id, 1); return true; }
     const first = state.shapes.find(s=>s.closed && !s.mirrorOf);
-    if(first){
-      addPieceToMarker(first.id, 1);
-      return true;
-    }
+    if(first){ addPieceToMarker(first.id, 1); return true; }
     alert('Add at least one piece to the marker first — click + in the list or click a piece on the canvas.');
     return false;
   }
@@ -14318,40 +15080,31 @@
         for(let i=1;i<geo.net.length;i++) doc.line(...rel(geo.net[i-1]), ...rel(geo.net[i]));
         if(geo.shape.closed) doc.line(...rel(geo.net[geo.net.length-1]), ...rel(geo.net[0]));
       }
-      if(geo.grain){
-        doc.setDrawColor(80,80,80); doc.setLineWidth(0.02);
-        doc.line(...rel(geo.grain.a), ...rel(geo.grain.b));
-      }
+      if(geo.grain){ doc.setDrawColor(80,80,80); doc.setLineWidth(0.02); doc.line(...rel(geo.grain.a), ...rel(geo.grain.b)); }
       doc.setDrawColor(200,60,60); doc.setLineWidth(0.02);
       geo.notches.forEach(nt=> doc.line(...rel(nt.a), ...rel(nt.b)));
       doc.setDrawColor(90,90,90); doc.setLineWidth(0.016);
-      geo.internal.forEach(pts=>{
-        for(let i=1;i<pts.length;i++) doc.line(...rel(pts[i-1]), ...rel(pts[i]));
-      });
+      geo.internal.forEach(pts=>{ for(let i=1;i<pts.length;i++) doc.line(...rel(pts[i-1]), ...rel(pts[i])); });
       const [cx,cy] = rel(geo.labelPos);
       doc.setFontSize(9); doc.setTextColor(40,40,40);
-      doc.text(geo.shape.label+(p.mirror?' (mirrored)':'')+(p.rot?' '+p.rot+'\u00b0':''), cx, cy, {align:'center'});
+      doc.text(geo.shape.label+(p.mirror?' (mirrored)':'')+(p.rot?' '+p.rot+'°':''), cx, cy, {align:'center'});
     });
-    doc.save('marker-layout.pdf');
+    savePdfViaHost(doc, projectFileBaseName()+'-marker.pdf', 'Export Marker PDF');
   }
   function exportMarkerHpgl(){
     if(!ensureMarkerHasPlacementsForExport()) return;
     render();
-    const HU_PER_MM = 40; // standard HPGL plotter unit: 1/40 mm
+    const HU_PER_MM = 40;
     const ox = state.marker.originPx.x, oy = state.marker.originPx.y;
-    // HPGL Y increases upward, so flip relative to the marker's own origin (same convention the
-    // regular cut-path exporter uses relative to the page).
     const pathCmds = (pts, closed)=>{
       if(!pts || pts.length<2) return [];
       const rel = p => ({x:pxToCmAbs(p.x-ox), y:pxToCmAbs(p.y-oy)});
       const r0 = rel(pts[0]);
       const out = ['PU'+Math.round(r0.x*10*HU_PER_MM)+','+Math.round(-r0.y*10*HU_PER_MM)+';'];
       pts.slice(1).forEach(p=>{ const r=rel(p); out.push('PD'+Math.round(r.x*10*HU_PER_MM)+','+Math.round(-r.y*10*HU_PER_MM)+';'); });
-      if(closed){ out.push('PD'+Math.round(r0.x*10*HU_PER_MM)+','+Math.round(-r0.y*10*HU_PER_MM)+';'); }
+      if(closed) out.push('PD'+Math.round(r0.x*10*HU_PER_MM)+','+Math.round(-r0.y*10*HU_PER_MM)+';');
       return out;
     };
-    // vertical step between stacked label lines (piece name, then fabric/qty/ply), same spacing
-    // convention as the DXF text export
     const LABEL_STEP_PX = cmToPxAbs(0.7);
     const labelCmds = (pos, lines)=>{
       const out = [];
@@ -14363,8 +15116,6 @@
     };
     const L = state.hpglLayers;
     const byPen = {};
-    // pen 0 means "off / not exported" — skip those elements entirely instead of writing them
-    // into an SP0; group, which most HPGL viewers/plotters treat as no pen selected and drop.
     const emit = (pen, pts, closed)=>{
       if(pen===0) return;
       const c = pathCmds(pts, closed);
@@ -14373,13 +15124,13 @@
     state.marker.placements.forEach(p=>{
       const geo = markerPlacementGeometry(p);
       if(!geo) return;
-      emit(L.cut, geo.cut, !!geo.shape.closed);        // outer boundary — seam allowance + notch V-nicks baked in
-      emit(L.seam, geo.net, !!geo.shape.closed);        // net/stitch line
-      geo.notches.forEach(nt=> emit(L.notch, [nt.a, nt.b], false));  // notch tick marks
+      emit(L.cut, geo.cut, !!geo.shape.closed);
+      emit(L.seam, geo.net, !!geo.shape.closed);
+      geo.notches.forEach(nt=> emit(L.notch, [nt.a, nt.b], false));
       if(geo.grain) emit(L.grain, [geo.grain.a, geo.grain.b], false);
-      geo.internal.forEach(pts=> emit(L.internal, pts, false));      // any internal/style cut lines on the piece
+      geo.internal.forEach(pts=> emit(L.internal, pts, false));
       const crossPx = cmToPxAbs(0.35);
-      (geo.buttons||[]).forEach(pt=>{                                // button/internal marker points, drawn as a small X
+      (geo.buttons||[]).forEach(pt=>{
         emit(L.button, [{x:pt.x-crossPx,y:pt.y-crossPx},{x:pt.x+crossPx,y:pt.y+crossPx}], false);
         emit(L.button, [{x:pt.x+crossPx,y:pt.y-crossPx},{x:pt.x-crossPx,y:pt.y+crossPx}], false);
       });
@@ -14387,7 +15138,7 @@
         const labelLines = [(geo.shape.label||('Piece '+geo.shape.id)).replace(/[\r\n;]/g,' ')];
         if(geo.shape.pieceInfo){
           const info = [geo.shape.pieceInfo.fabric, geo.shape.pieceInfo.cutQty>1?('Cut '+geo.shape.pieceInfo.cutQty):'', geo.shape.pieceInfo.ply>1?('Ply '+geo.shape.pieceInfo.ply):'']
-            .filter(Boolean).join(' \u00b7 ').replace(/[\r\n;]/g,' ');
+            .filter(Boolean).join(' · ').replace(/[\r\n;]/g,' ');
           if(info) labelLines.push(info);
         }
         (byPen[L.text]=byPen[L.text]||[]).push(...labelCmds(geo.labelPos, labelLines));
@@ -14396,14 +15147,16 @@
     let out = 'IN;';
     Object.keys(byPen).sort((a,b)=>a-b).forEach(pen=>{ out += 'SP'+pen+';\n'+byPen[pen].join('\n')+'\n'; });
     out += 'PU;SP0;\n';
-    const blob = new Blob([out], {type:'text/plain'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = 'marker-cut-path.plt';
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    saveFileViaHost({
+      title: 'Export Marker Cut Path (.plt / HPGL)',
+      filter: 'HPGL Cut Path (*.plt)|*.plt|HPGL (*.hpgl)|*.hpgl|All files (*.*)|*.*',
+      defaultExt: '.plt',
+      suggestedName: projectFileBaseName()+'-marker-cut-path.plt',
+      mime: 'text/plain',
+      content: out,
+      isBase64: false
+    });
   }
-
   function updateStatus(){
     const toolDef = TOOL_BY_ID[state.tool];
     const toolLabel = toolDef ? toolDef.label : (state.tool || '');
@@ -14606,6 +15359,7 @@
           const dym = pos.y - state.drag.startMouse.y;
           p.x = state.drag.startX + pxToCmAbs(dxm);
           p.y = state.drag.startY + pxToCmAbs(dym);
+          clampMarkerPlacementToFabric(p);
           if(state.marker.lengthMode==='auto') fitMarkerLength();
         }
         scheduleRender();
@@ -15965,14 +16719,7 @@
     }
 
     if(state.tool==='delete'){
-      let pick = null;
-      if(target && target.getAttribute){
-        const ptShapeId = target.getAttribute('data-shape-point');
-        if(ptShapeId!==null && target.hasAttribute('data-point-index')){
-          pick = {action:'point', shapeId:+ptShapeId, index:+target.getAttribute('data-point-index')};
-        }
-      }
-      if(!pick) pick = resolveSelectClick(pos, target, e.altKey);
+      const pick = resolveDeleteClick(pos, target, e.altKey);
       if(pick && pick.action==='point'){
         const sh = shapeById(pick.shapeId);
         if(sh) deletePointAt(sh, pick.index);
@@ -16266,6 +17013,7 @@
       if(p){
         p.x = state.drag.startX + pxToCmAbs(dx);
         p.y = state.drag.startY + pxToCmAbs(dy);
+        clampMarkerPlacementToFabric(p);
         if(state.marker.lengthMode==='auto') fitMarkerLength();
       }
       scheduleRender(); return;
@@ -16709,7 +17457,7 @@
         doc.line(pxToCmAbs(A.x)+offX,pxToCmAbs(A.y)+offY,pxToCmAbs(B.x)+offX,pxToCmAbs(B.y)+offY);
       }
 
-      if(!shape.mirrorOf && !shape.isMirrorPiece){
+      if((!shape.mirrorOf && !shape.isMirrorPiece) || shape.customLabelSet){
         const c = centroid(shape.points);
         doc.setFontSize(10);
         doc.setTextColor(60,60,60);
@@ -16738,7 +17486,7 @@
     const offX = margin-bb.minX, offY = margin-bb.minY;
     const doc = new jsPDF({unit:'cm', format:[wCm,hCm]});
     drawShapesOnDoc(doc, offX, offY);
-    doc.save('pattern-export.pdf');
+    savePdfViaHost(doc, projectFileBaseName()+'.pdf', 'Export PDF');
   }
   function exportPdfTiled(){
     if(!window.jspdf){ alert('PDF library did not load — check your internet connection and try again.'); return; }
@@ -16748,8 +17496,8 @@
     const margin = 2;
     const wCm = (bb.maxX-bb.minX)+margin*2, hCm = (bb.maxY-bb.minY)+margin*2;
     const offX = margin-bb.minX, offY = margin-bb.minY;
-    const pageW = 21, pageH = 29.7; // A4 cm
-    const overlap = 1.5; // cm — tape pages together along this margin
+    const pageW = 21, pageH = 29.7;
+    const overlap = 1.5;
     const usableW = pageW - overlap, usableH = pageH - overlap;
     const cols = Math.max(1, Math.ceil(wCm/usableW)), rows = Math.max(1, Math.ceil(hCm/usableH));
     const doc = new jsPDF({unit:'cm', format:[pageW,pageH]});
@@ -16758,21 +17506,17 @@
       for(let c=0;c<cols;c++){
         if(!first) doc.addPage([pageW,pageH]);
         first = false;
-        const pageOffX = offX - c*usableW;
-        const pageOffY = offY - r*usableH;
-        drawShapesOnDoc(doc, pageOffX, pageOffY);
-        // registration crosses at the overlap corner so adjacent pages can be aligned
-        doc.setDrawColor(150,150,150); doc.setLineWidth(0.01); doc.setLineDashPattern([],0);
-        [[0.5,0.5],[pageW-0.5,0.5],[0.5,pageH-0.5],[pageW-0.5,pageH-0.5]].forEach(([cx,cy])=>{
-          doc.line(cx-0.2,cy,cx+0.2,cy); doc.line(cx,cy-0.2,cx,cy+0.2);
+        drawShapesOnDoc(doc, offX - c*usableW, offY - r*usableH);
+        doc.setDrawColor(150,150,150); doc.setLineWidth(0.01); doc.setLineDashPattern([], 0);
+        [[0.5,0.5],[pageW-0.5,0.5],[0.5,pageH-0.5],[pageW-0.5,pageH-0.5]].forEach(([x,y])=>{
+          doc.line(x-0.2,y,x+0.2,y); doc.line(x,y-0.2,x,y+0.2);
         });
         doc.setFontSize(8); doc.setTextColor(120,120,120);
-        doc.text('Row '+(r+1)+' / Col '+(c+1)+'  ('+rows+'x'+cols+' pages total)', 0.5, pageH-0.6);
+        doc.text('Row '+(r+1)+' / Col '+(c+1)+'  ('+(rows+'x'+cols)+' pages total)', 0.5, pageH-0.6);
       }
     }
-    doc.save('pattern-export-tiled.pdf');
+    savePdfViaHost(doc, projectFileBaseName()+'-tiled.pdf', 'Export Tiled PDF');
   }
-
   // ---------- cut path (seam-allowance line as the actual boundary, with notches carved in) ----------
   // Builds the real cutting outline for one piece: wherever an edge carries a seam allowance, the
   // outline follows that offset line (curved edges sampled along the true curve, not the chord);
@@ -17120,204 +17864,155 @@
     const L = state.hpglLayers;
     const w = window.open('', 'patternToolHpglPreview', 'width=760,height=640,resizable=yes,scrollbars=yes');
     if(!w){ alert('Your browser blocked the preview popup. Please allow popups for this page and try again.'); return; }
-
-    // Colored by ELEMENT TYPE here, not by pen number. Several types share pen 1 by default (cut,
-    // notches, grain), which would render them all in one identical color and make the preview
-    // look like a single tangled/broken shape even when the underlying geometry is fine — this is
-    // purely a preview clarity choice; the actual .plt file still groups strictly by pen number.
-    const TYPE_COLOR = {cut:'#ffffff', seam:'#4ecdc4', notch:'#e8617c', grain:'#ffd23f', internal:'#c9a4ff', button:'#ffd23f'};
-    const TYPE_LABEL = {cut:'Cut line', seam:'Internal seam line', notch:'Notches', grain:'Grain axis', internal:'Internal lines', button:'Button points'};
-    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-    const strokes = []; // {type, pen, d}
-    const usedTypes = new Set();
-    const addStroke = (type, pts, closed)=>{
+    const ELEMENT_COLORS = { cut:'#ffffff', seam:'#4ecdc4', notch:'#e8617c', grain:'#ffd23f', internal:'#c9a4ff', button:'#ffd23f' };
+    let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
+    const paths = [];
+    const seenTypes = new Set();
+    const addPath = (type, pts, closed)=>{
       if(!pts || pts.length<2) return;
-      usedTypes.add(type);
+      seenTypes.add(type);
       pts.forEach(p=>{ minX=Math.min(minX,p.x); minY=Math.min(minY,p.y); maxX=Math.max(maxX,p.x); maxY=Math.max(maxY,p.y); });
       let d = 'M '+pts.map(p=>p.x+' '+p.y).join(' L ');
       if(closed) d += ' Z';
-      strokes.push({type, pen:L[type], d});
+      paths.push({type, pen:L[type], d});
     };
-    state.shapes.forEach(shape=>{
-      addStroke('cut', buildCutPath(shape), !!shape.closed);
-      addStroke('seam', buildNetPath(shape), !!shape.closed);
-      shape.notches.forEach(nt=>{
-        const {point, nx, ny} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
-        const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
-        addStroke('notch', [point, {x:point.x+inx*nt.depth, y:point.y+iny*nt.depth}], false);
+    state.shapes.forEach(s=>{
+      addPath('cut', buildCutPath(s), !!s.closed);
+      addPath('seam', buildNetPath(s), !!s.closed);
+      s.notches.forEach(nt=>{
+        const {point, nx, ny} = edgePointAndNormal(s, nt.edgeIndex, nt.t);
+        const {nx:inx, ny:iny} = notchInwardNormal(s, nt.edgeIndex, nt.t, nx, ny);
+        addPath('notch', [point, {x:point.x+inx*nt.depth, y:point.y+iny*nt.depth}], false);
       });
-      if(shape.grainline) addStroke('grain', [shape.grainline.a, shape.grainline.b], false);
-      (shape.internalLines||[]).forEach(l=> addStroke('internal', sampleInternalLine(l), false));
-      (shape.buttonPoints||[]).forEach(bp=>{
+      if(s.grainline) addPath('grain', [s.grainline.a, s.grainline.b], false);
+      (s.internalLines||[]).forEach(l=> addPath('internal', sampleInternalLine(l), false));
+      (s.buttonPoints||[]).forEach(bp=>{
         const r = cmToPxAbs(0.3);
-        addStroke('button', [{x:bp.x-r,y:bp.y-r},{x:bp.x+r,y:bp.y+r}], false);
-        addStroke('button', [{x:bp.x+r,y:bp.y-r},{x:bp.x-r,y:bp.y+r}], false);
+        addPath('button', [{x:bp.x-r,y:bp.y-r},{x:bp.x+r,y:bp.y+r}], false);
+        addPath('button', [{x:bp.x+r,y:bp.y-r},{x:bp.x-r,y:bp.y+r}], false);
       });
     });
-    const pad = 20;
-    const vw = (maxX-minX)+pad*2, vh = (maxY-minY)+pad*2;
-    const svgPaths = strokes.map(s=>'<path d="'+s.d+'" stroke="'+TYPE_COLOR[s.type]+'" stroke-width="2" fill="none" vector-effect="non-scaling-stroke"/>').join('');
-    const legendKeys = TYPE_LABEL;
-    const legend = Object.keys(legendKeys).filter(k=>usedTypes.has(k)).map(k=>
-      '<div class="lg-row"><span class="lg-swatch" style="background:'+TYPE_COLOR[k]+'"></span>'+legendKeys[k]+' <span class="lg-pen">(pen '+L[k]+')</span></div>'
-    ).join('');
-
-    w.document.write('<!DOCTYPE html><html><head><title>HPGL Preview \u2014 Pattern Tool</title><style>'+
-      popupThemeCss()+
-      '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:\'Space Grotesk\',system-ui,sans-serif;font-size:12px;}'+
-      'h2{margin:0;font-size:14px;font-weight:600;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);display:flex;justify-content:space-between;align-items:center;}'+
-      '.wrap{display:flex;height:calc(100vh - 47px);}'+
-      '.canvas-area{flex:1;background:#e8ecf2;display:flex;align-items:center;justify-content:center;overflow:auto;}'+
-      '.side{width:200px;border-left:1px solid var(--line);padding:14px;flex-shrink:0;}'+
-      '.side h3{margin:0 0 10px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}'+
-      '.lg-row{display:flex;align-items:center;gap:8px;padding:5px 0;font-size:11.5px;}'+
-      '.lg-swatch{width:12px;height:12px;border-radius:3px;flex-shrink:0;}'+
-      '.lg-pen{color:var(--muted);}'+
-      'button{background:var(--accent);color:var(--on-accent);border:none;border-radius:6px;padding:7px 14px;font-family:inherit;font-size:11px;font-weight:600;cursor:pointer;}'+
-      '</style></head><body>'+
-      '<h2><span>HPGL Preview</span></h2>'+
-      '<div class="wrap"><div class="canvas-area"><svg viewBox="'+(minX-pad)+' '+(minY-pad)+' '+vw+' '+vh+'" style="width:95%;height:95%">'+svgPaths+'</svg></div>'+
-      '<div class="side"><h3>Pens used</h3>'+legend+
-      '<div style="margin-top:16px"><button id="dl">Download .plt</button></div>'+
-      '<div style="margin-top:10px;font-size:10.5px;color:var(--muted)">Colors here are by element type, for clarity. Types on the same pen number will plot in one physical color on the actual machine \u2014 pen \u2192 layer numbers are set in Settings \u2192 Export layer settings.</div>'+
-      '</div></div>'+
-      '</body></html>');
+    const vw = maxX-minX+40, vh = maxY-minY+40;
+    const pathTags = paths.map(p=>'<path d="'+p.d+'" stroke="'+ELEMENT_COLORS[p.type]+'" stroke-width="2" fill="none" vector-effect="non-scaling-stroke"/>').join('');
+    const labels = { cut:'Cut line', seam:'Internal seam line', notch:'Notches', grain:'Grain axis', internal:'Internal lines', button:'Button points' };
+    const legend = Object.keys(labels).filter(t=>seenTypes.has(t)).map(t=>'<div class="lg-row"><span class="lg-swatch" style="background:'+ELEMENT_COLORS[t]+'"></span>'+labels[t]+' <span class="lg-pen">(pen '+L[t]+')</span></div>').join('');
+    w.document.write('<!DOCTYPE html><html><head><title>HPGL Preview — Pattern Tool</title><style>'+popupThemeCss()+'*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:\'Space Grotesk\',system-ui,sans-serif;font-size:12px;}h2{margin:0;font-size:14px;font-weight:600;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);display:flex;justify-content:space-between;align-items:center;}.wrap{display:flex;height:calc(100vh - 47px);}.canvas-area{flex:1;background:#e8ecf2;display:flex;align-items:center;justify-content:center;overflow:auto;}.side{width:200px;border-left:1px solid var(--line);padding:14px;flex-shrink:0;}.side h3{margin:0 0 10px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}.lg-row{display:flex;align-items:center;gap:8px;padding:5px 0;font-size:11.5px;}.lg-swatch{width:12px;height:12px;border-radius:3px;flex-shrink:0;}.lg-pen{color:var(--muted);}button{background:var(--accent);color:var(--on-accent);border:none;border-radius:6px;padding:7px 14px;font-family:inherit;font-size:11px;font-weight:600;cursor:pointer;}</style></head><body><h2><span>HPGL Preview</span></h2><div class="wrap"><div class="canvas-area"><svg viewBox="'+(minX-20)+' '+(minY-20)+' '+vw+' '+vh+'" style="width:95%;height:95%">'+pathTags+'</svg></div><div class="side"><h3>Pens used</h3>'+legend+'<div style="margin-top:16px"><button id="dl">Save .plt…</button></div><div style="margin-top:10px;font-size:10.5px;color:var(--muted)">Colors here are by element type, for clarity. Types on the same machine number will plot in one physical color on the actual machine — pen → machine numbers are set in Settings → Export machine settings.</div></div></div></body></html>');
     w.document.close();
     w.document.getElementById('dl').addEventListener('click', ()=>{ exportHpgl(); });
   }
   function exportHpgl(){
     if(!state.shapes.length){ alert('No pattern pieces to export.'); return; }
-    const HU_PER_MM = 40; // standard HPGL plotter unit: 1/40 mm
-    const toHU = (px)=> Math.round(pxToCmAbs(px)*10*HU_PER_MM);
+    const toHu = px => Math.round(pxToCmAbs(px)*10*40);
     const L = state.hpglLayers;
-    // group raw PU/PD/LB commands by pen number, so each pen's commands stay contiguous in the
-    // output (SP<pen>; once, then everything for that pen) instead of constantly switching pens
     const byPen = {};
-    // pen 0 means "off / not exported" — skip those elements entirely instead of writing them into
-    // an SP0; group, which most HPGL viewers/plotters treat as no pen selected and silently drop.
-    const addStroke = (pen, pts, closed)=>{
-      if(pen===0 || !pts || pts.length<2) return;
-      (byPen[pen] = byPen[pen]||[]).push(
-        'PU'+toHU(pts[0].x)+','+toHU(-pts[0].y)+';',
-        ...pts.slice(1).map(p=>'PD'+toHU(p.x)+','+toHU(-p.y)+';'),
-        ...(closed ? ['PD'+toHU(pts[0].x)+','+toHU(-pts[0].y)+';'] : [])
+    const emitPoly = (pen, pts, closed)=>{
+      if(pen===0) return;
+      if(!pts || pts.length<2) return;
+      (byPen[pen]=byPen[pen]||[]).push(
+        'PU'+toHu(pts[0].x)+','+toHu(-pts[0].y)+';',
+        ...pts.slice(1).map(p=>'PD'+toHu(p.x)+','+toHu(-p.y)+';'),
+        ...(closed ? ['PD'+toHu(pts[0].x)+','+toHu(-pts[0].y)+';'] : [])
       );
     };
-    const addLabel = (pen, x, y, text)=>{
+    const emitLabel = (pen, xPx, yPx, text)=>{
       if(pen===0) return;
-      (byPen[pen] = byPen[pen]||[]).push('PU'+toHU(x)+','+toHU(-y)+';', 'LB'+text+'\u0003;');
+      (byPen[pen]=byPen[pen]||[]).push('PU'+toHu(xPx)+','+toHu(-yPx)+';', 'LB'+text+'\u0003;');
     };
-    state.shapes.forEach(shape=>{
-      addStroke(L.cut, buildCutPath(shape), !!shape.closed); // outer boundary, notch V-nicks included
-      addStroke(L.seam, buildNetPath(shape), !!shape.closed); // net/stitch line, no seam allowance
-      shape.notches.forEach(nt=>{
-        const {point, nx, ny} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
-        const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
-        addStroke(L.notch, [point, {x:point.x+inx*nt.depth, y:point.y+iny*nt.depth}], false);
+    state.shapes.forEach(s=>{
+      emitPoly(L.cut, buildCutPath(s), !!s.closed);
+      emitPoly(L.seam, buildNetPath(s), !!s.closed);
+      s.notches.forEach(nt=>{
+        const {point, nx, ny} = edgePointAndNormal(s, nt.edgeIndex, nt.t);
+        const {nx:inx, ny:iny} = notchInwardNormal(s, nt.edgeIndex, nt.t, nx, ny);
+        emitPoly(L.notch, [point, {x:point.x+inx*nt.depth, y:point.y+iny*nt.depth}], false);
       });
-      if(shape.grainline) addStroke(L.grain, [shape.grainline.a, shape.grainline.b], false);
-      if(shape.points.length && L.text!==0){
-        const cx = shape.points.reduce((s,p)=>s+p.x,0)/shape.points.length;
-        const cy = shape.points.reduce((s,p)=>s+p.y,0)/shape.points.length;
-        const lineStepPx = cmToPxAbs(0.7); // same vertical spacing convention as the DXF text export
-        const labelLines = [(shape.label||('Piece '+shape.id)).replace(/[\r\n;]/g,' ')];
-        if(shape.pieceInfo){
-          const info = [shape.pieceInfo.fabric, shape.pieceInfo.cutQty>1?('Cut '+shape.pieceInfo.cutQty):'', shape.pieceInfo.ply>1?('Ply '+shape.pieceInfo.ply):'']
-            .filter(Boolean).join(' \u00b7 ').replace(/[\r\n;]/g,' ');
-          if(info) labelLines.push(info);
+      if(s.grainline) emitPoly(L.grain, [s.grainline.a, s.grainline.b], false);
+      if(s.points.length && L.text!==0){
+        const cx = s.points.reduce((a,p)=>a+p.x,0)/s.points.length;
+        const cy = s.points.reduce((a,p)=>a+p.y,0)/s.points.length;
+        const step = cmToPxAbs(0.7);
+        const lines = [(s.label||('Piece '+s.id)).replace(/[\r\n;]/g,' ')];
+        if(s.pieceInfo){
+          const info = [s.pieceInfo.fabric, s.pieceInfo.cutQty>1?('Cut '+s.pieceInfo.cutQty):'', s.pieceInfo.ply>1?('Ply '+s.pieceInfo.ply):'']
+            .filter(Boolean).join(' · ').replace(/[\r\n;]/g,' ');
+          if(info) lines.push(info);
         }
-        labelLines.forEach((line, li)=> addLabel(L.text, cx, cy+li*lineStepPx, line));
+        lines.forEach((line, li)=> emitLabel(L.text, cx, cy+li*step, line));
       }
-      (shape.internalLines||[]).forEach(l=> addStroke(L.internal, sampleInternalLine(l), false));
-      (shape.buttonPoints||[]).forEach(bp=>{
+      (s.internalLines||[]).forEach(l=> emitPoly(L.internal, sampleInternalLine(l), false));
+      (s.buttonPoints||[]).forEach(bp=>{
         const r = cmToPxAbs(0.3);
-        addStroke(L.button, [{x:bp.x-r,y:bp.y-r},{x:bp.x+r,y:bp.y+r}], false);
-        addStroke(L.button, [{x:bp.x+r,y:bp.y-r},{x:bp.x-r,y:bp.y+r}], false);
+        emitPoly(L.button, [{x:bp.x-r,y:bp.y-r},{x:bp.x+r,y:bp.y+r}], false);
+        emitPoly(L.button, [{x:bp.x+r,y:bp.y-r},{x:bp.x-r,y:bp.y+r}], false);
       });
     });
     let out = 'IN;';
     Object.keys(byPen).sort((a,b)=>a-b).forEach(pen=>{ out += 'SP'+pen+';\n'+byPen[pen].join('\n')+'\n'; });
     out += 'PU;SP0;\n';
-    const blob = new Blob([out], {type:'text/plain'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = 'pattern-cut-path.plt';
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    saveFileViaHost({
+      title: 'Export Cut Path (.plt / HPGL)',
+      filter: 'HPGL Cut Path (*.plt)|*.plt|HPGL (*.hpgl)|*.hpgl|All files (*.*)|*.*',
+      defaultExt: '.plt',
+      suggestedName: projectFileBaseName()+'-cut-path.plt',
+      mime: 'text/plain',
+      content: out,
+      isBase64: false
+    });
   }
-
-  // Generic ASCII DXF (R12-style ENTITIES only). Layer numbers below were reverse-engineered from
-  // a real export out of the user's own Auto Marker software (polo_t_shirt.dxf, Aug 2026):
-  //   layer 1  = cut line (outer boundary, with seam allowance) + all TEXT labels
-  //   layer 14 = net/sew line (piece boundary, no seam allowance)
-  //   layer 7  = grainline
-  //   layer 8  = notch tick marks (short line, starting on the net line, pointing outward)
-  // This is inferred from that one sample, not from official documentation — if pieces, notches,
-  // or labels don't show up right after importing, tell me exactly what's missing/wrong on which
-  // layer and I'll adjust the mapping.
-  function dxfPolyline(points, layer, closed){
+  function dxfPolyline(ptsMm, layer, closed){
     let s = '0\nPOLYLINE\n8\n'+layer+'\n66\n1\n70\n'+(closed?1:0)+'\n';
-    points.forEach(p=>{ s += '0\nVERTEX\n8\n'+layer+'\n10\n'+p.x.toFixed(3)+'\n20\n'+p.y.toFixed(3)+'\n30\n0.0\n'; });
+    ptsMm.forEach(p=>{ s += '0\nVERTEX\n8\n'+layer+'\n10\n'+p.x.toFixed(3)+'\n20\n'+p.y.toFixed(3)+'\n'; });
     s += '0\nSEQEND\n';
     return s;
   }
-  function dxfLine(a, b, layer){
-    return '0\nLINE\n8\n'+layer+'\n10\n'+a.x.toFixed(3)+'\n20\n'+a.y.toFixed(3)+'\n30\n0.0\n11\n'+b.x.toFixed(3)+'\n21\n'+b.y.toFixed(3)+'\n31\n0.0\n';
+  function dxfLine(aMm, bMm, layer){
+    return '0\nLINE\n8\n'+layer+'\n10\n'+aMm.x.toFixed(3)+'\n20\n'+aMm.y.toFixed(3)+'\n11\n'+bMm.x.toFixed(3)+'\n21\n'+bMm.y.toFixed(3)+'\n';
   }
-  function dxfText(pos, str, layer, heightMm){
-    return '0\nTEXT\n8\n'+layer+'\n10\n'+pos.x.toFixed(3)+'\n20\n'+pos.y.toFixed(3)+'\n30\n0.0\n40\n'+(heightMm||5).toFixed(2)+'\n50\n0.0\n51\n0.0\n71\n0\n1\n'+str+'\n';
+  function dxfText(ptMm, text, layer, heightMm){
+    return '0\nTEXT\n8\n'+layer+'\n10\n'+ptMm.x.toFixed(3)+'\n20\n'+ptMm.y.toFixed(3)+'\n30\n0.0\n40\n'+heightMm.toFixed(2)+'\n50\n0.0\n51\n0.0\n71\n0\n1\n'+text+'\n';
   }
   function exportDxf(){
     if(!state.shapes.length){ alert('No pattern pieces to export.'); return; }
-    const toMM = (px)=> pxToCmAbs(px)*10;
-    const P = (px,py)=>({x:toMM(px), y:-toMM(py)}); // flip Y: canvas is Y-down, DXF is Y-up
-    let ents = '';
-    state.shapes.forEach(shape=>{
-      // cut line — outer boundary including seam allowance and notch nicks, on layer 1
-      const cutPath = buildCutPath(shape);
-      if(cutPath.length>=2) ents += dxfPolyline(cutPath.map(p=>P(p.x,p.y)), '1', !!shape.closed);
-
-      // net/sew line — the piece as drawn, no seam allowance, on layer 14
-      const netPts = buildNetPath(shape);
-      if(netPts.length>=2) ents += dxfPolyline(netPts.map(p=>P(p.x,p.y)), '14', !!shape.closed);
-
-      // grainline, on layer 7
-      if(shape.grainline){
-        ents += dxfLine(P(shape.grainline.a.x,shape.grainline.a.y), P(shape.grainline.b.x,shape.grainline.b.y), '7');
-      }
-
-      // notch tick marks, on layer 8 — from net line inward into the piece
-      shape.notches.forEach(nt=>{
-        const {point, nx, ny} = edgePointAndNormal(shape, nt.edgeIndex, nt.t);
-        const {nx:inx, ny:iny} = notchInwardNormal(shape, nt.edgeIndex, nt.t, nx, ny);
+    const toMm = px => pxToCmAbs(px)*10;
+    const pt = (x,y)=>({x:toMm(x), y:-toMm(y)});
+    let entities = '';
+    state.shapes.forEach(s=>{
+      const cut = buildCutPath(s);
+      if(cut.length>=2) entities += dxfPolyline(cut.map(p=>pt(p.x,p.y)), '1', !!s.closed);
+      const net = buildNetPath(s);
+      if(net.length>=2) entities += dxfPolyline(net.map(p=>pt(p.x,p.y)), '14', !!s.closed);
+      if(s.grainline) entities += dxfLine(pt(s.grainline.a.x,s.grainline.a.y), pt(s.grainline.b.x,s.grainline.b.y), '7');
+      s.notches.forEach(nt=>{
+        const {point, nx, ny} = edgePointAndNormal(s, nt.edgeIndex, nt.t);
+        const {nx:inx, ny:iny} = notchInwardNormal(s, nt.edgeIndex, nt.t, nx, ny);
         const tip = {x:point.x+inx*nt.depth, y:point.y+iny*nt.depth};
-        ents += dxfLine(P(point.x,point.y), P(tip.x,tip.y), '8');
+        entities += dxfLine(pt(point.x,point.y), pt(tip.x,tip.y), '8');
       });
-
-      // text labels, on layer 1 (matches the sample: TEXT entities share the cut-line layer)
-      if(shape.points.length){
-        const cx = shape.points.reduce((s,p)=>s+p.x,0)/shape.points.length;
-        const cy = shape.points.reduce((s,p)=>s+p.y,0)/shape.points.length;
-        const label = (shape.label||('Piece '+shape.id)).replace(/[\r\n]/g,' ');
-        const lines = ['Piece Name: '+label];
-        if(shape.pieceInfo){
-          if(shape.pieceInfo.fabric) lines.push('Material: '+shape.pieceInfo.fabric);
-          if(shape.pieceInfo.cutQty>1) lines.push('Quantity: '+shape.pieceInfo.cutQty);
-          if(shape.pieceInfo.ply>1) lines.push('Ply: '+shape.pieceInfo.ply);
+      if(s.points.length){
+        const cx = s.points.reduce((a,p)=>a+p.x,0)/s.points.length;
+        const cy = s.points.reduce((a,p)=>a+p.y,0)/s.points.length;
+        const lines = ['Piece Name: '+(s.label||('Piece '+s.id)).replace(/[\r\n]/g,' ')];
+        if(s.pieceInfo){
+          if(s.pieceInfo.fabric) lines.push('Material: '+s.pieceInfo.fabric);
+          if(s.pieceInfo.cutQty>1) lines.push('Quantity: '+s.pieceInfo.cutQty);
+          if(s.pieceInfo.ply>1) lines.push('Ply: '+s.pieceInfo.ply);
         }
-        lines.forEach((line,li)=>{
-          const p = P(cx, cy - li*(toMM(cmToPxAbs(0.7))));
-          ents += dxfText(p, line, '1', 5);
+        lines.forEach((line, li)=>{
+          const p = pt(cx, cy - li*toMm(cmToPxAbs(0.7)));
+          entities += dxfText(p, line, '1', 5);
         });
       }
     });
-    const dxf = '0\nSECTION\n2\nENTITIES\n'+ents+'0\nENDSEC\n0\nEOF\n';
-    const blob = new Blob([dxf], {type:'application/dxf'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = 'pattern-export.dxf';
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    const dxf = '0\nSECTION\n2\nENTITIES\n'+entities+'0\nENDSEC\n0\nEOF\n';
+    saveFileViaHost({
+      title: 'Export DXF',
+      filter: 'AutoCAD DXF (*.dxf)|*.dxf|All files (*.*)|*.*',
+      defaultExt: '.dxf',
+      suggestedName: projectFileBaseName()+'.dxf',
+      mime: 'application/dxf',
+      content: dxf,
+      isBase64: false
+    });
   }
 
   const exportBtn = document.getElementById('exportPdfBtn');
@@ -17329,7 +18024,6 @@
   const exportDxfBtn = document.getElementById('exportDxfBtn');
   if(exportDxfBtn) exportDxfBtn.addEventListener('click', exportDxf);
 
-  // ---------- save / open project (.wcs — this tool's own project file) ----------
   function buildWcsProject(){
     return {
       wcsVersion: 1,
@@ -17342,21 +18036,24 @@
       traceImage: state.traceImage,
     };
   }
-  function applyWcsProject(project){
+  function applyWcsProject(project, meta){
+    const name = meta && meta.fileName ? meta.fileName : 'Opened.wcs';
     if(project.format==='wcs-pattern-tracer' || Array.isArray(project.contours)){
       loadTracerProject(project);
+      setDocumentTitle(name);
       render();
-      return;
+      return true;
     }
-    if(!project.shapes){ alert('This does not look like a valid .wcs project file.'); return; }
+    if(!project.shapes){ alert('This does not look like a valid .wcs project file.'); return false; }
+    migrateLegacyGradeProject(project);
     state.shapes = project.shapes;
+    state.gradeSizes = project.gradeSizes || makeDefaultGradeSizes();
+    state.baseSizeIndex = project.baseSizeIndex != null ? project.baseSizeIndex : DEFAULT_BASE_SIZE_INDEX;
     state.shapes.forEach(s=>{
       if(!s.buttonPoints) s.buttonPoints = [];
       if(s.fillOpacity == null) s.fillOpacity = 0.13;
       ensureShapeFeatureGrades(s);
     });
-    state.gradeSizes = project.gradeSizes || state.gradeSizes;
-    state.baseSizeIndex = project.baseSizeIndex || 0;
     state.nextId = project.nextId || (Math.max(0,...state.shapes.map(s=>s.id))+1);
     state.unit = project.unit || 'cm';
     state.guides = project.guides || [];
@@ -17364,32 +18061,52 @@
     state.traceImage = project.traceImage || null;
     state.selectedShapeId = null; state.selectedPointIndex = null; state.selectedEdge = null;
     document.querySelectorAll('#unitToggle button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-u')===state.unit));
-    setDocumentTitle('Opened.wcs');
+    setDocumentTitle(name);
     render();
+    return true;
   }
   function saveWcs(){
-    const json = JSON.stringify(buildWcsProject(), null, 2);
+    const proj = buildWcsProject();
+    const json = JSON.stringify(proj, null, 2);
+    const kb = Math.max(1, Math.round(json.length/1024));
+    const el = document.getElementById('appDocTitle');
+    const rawTitle = (el && el.textContent.trim()) || 'pattern.wcs';
+    const suggested = rawTitle.endsWith('.wcs') ? rawTitle : 'pattern.wcs';
     if(window.chrome && window.chrome.webview){
-      window.chrome.webview.postMessage({type:'saveWcs', content: json, suggestedName: 'pattern.wcs'});
+      touchHomeRecent(suggested, 'Documents\\WinCAD\\Projects\\', kb+' KB', proj);
+      window.chrome.webview.postMessage({type:'saveWcs', content: json, suggestedName: suggested});
       return;
     }
     const blob = new Blob([json], {type:'application/octet-stream'});
     const url = URL.createObjectURL(blob);
-    const name = prompt('File name:', 'pattern.wcs') || 'pattern.wcs';
+    const name = prompt('File name:', suggested) || suggested;
     const a = document.createElement('a');
     a.href = url; a.download = name.endsWith('.wcs') ? name : name+'.wcs';
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     URL.revokeObjectURL(url);
     setDocumentTitle(a.download);
-    const kb = Math.max(1, Math.round(json.length/1024));
-    touchHomeRecent(a.download, 'C:\\WinCAD\\Projects\\', kb+' KB');
+    touchHomeRecent(a.download, 'Documents\\WinCAD\\Projects\\', kb+' KB', proj);
   }
-  // Converts a Pattern Tracer project (photo + traced contours in image-pixel space, calibrated
-  // by a reference square) into native shapes on the draft canvas. Each contour's cubic-bezier
-  // segments map directly onto our two-handle curve format, and the traced photo is kept as a
-  // low-opacity background image at the correct scale so the traced lines still line up with it.
+  function openWcsProjectAndShowHome(project, meta){
+    meta = meta || {};
+    if(!applyWcsProject(project, meta)) return;
+    const name = meta.fileName || documentName || 'Opened.wcs';
+    setDocumentTitle(name);
+    const proj = buildWcsProject();
+    let sizeLabel = meta.sizeLabel;
+    if(!sizeLabel && typeof meta.sizeBytes === 'number'){
+      sizeLabel = Math.max(1, Math.round(meta.sizeBytes/1024))+' KB';
+    }
+    touchHomeRecent(name, meta.filePath || 'Documents\\WinCAD\\Projects\\', sizeLabel, proj, meta.desc);
+    workspaceScreen = 'canvas';
+    ribbonTab = 'home';
+    applyWorkspaceScreen();
+    syncRibbonTabUi();
+    renderChrome();
+    zoomFitAll();
+  }
   function loadTracerProject(project){
-    const scalePxPerCm = project.scale || 1; // image px per cm, from the tracer's calibration square
+    const scalePxPerCm = project.scale || 1;
     function conv(p){ return {x: cmToPxAbs((p.x||0)/scalePxPerCm), y: cmToPxAbs((p.y||0)/scalePxPerCm)}; }
     const shapes = [];
     (project.contours||[]).forEach(c=>{
@@ -17400,18 +18117,14 @@
       const xs = rawPts.map(p=>p.x), ys = rawPts.map(p=>p.y);
       const diag = Math.hypot(Math.max(...xs)-Math.min(...xs), Math.max(...ys)-Math.min(...ys)) || 1;
       const gapDist = Math.hypot(first.x-last.x, first.y-last.y);
-      // The tracer closes a loop by repeating the first point at the end of the array — detect
-      // that and drop the duplicate so it becomes a proper closed piece. A real gap between the
-      // ends means it's a genuinely open reference line, so it stays open.
       const isClosed = n0>2 && gapDist < diag*0.02;
       const pts = isClosed ? rawPts.slice(0, n0-1) : rawPts;
       const shape = newShape(pts.map(conv), isClosed);
-      const sc = segCount(shape); // number of real edges to draw
+      const sc = segCount(shape);
       for(let i=0;i<sc;i++){
-        const s = segsRaw[i]; // segs[k] is always the segment FROM point k TO point k+1
+        const s = segsRaw[i];
         if(s && s.type==='curve' && s.cp1 && s.cp2){
           shape.segCurve[i] = true;
-          // Precision (2-handle) control — keeps the curve exactly as traced from the photo.
           shape.segControl[i] = [conv(s.cp1), conv(s.cp2)];
         }
       }
@@ -17423,7 +18136,7 @@
     state.guides = []; state.selectedGuideId = null;
     state.selectedShapeId = shapes.length ? shapes[0].id : null;
     state.selectedPointIndex = null; state.selectedEdge = null; state.multiSelect = [];
-    state.traceImage = null; // only the traced line pieces are imported, not the reference photo
+    state.traceImage = null;
     state.unit = 'cm';
     document.querySelectorAll('#unitToggle button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-u')===state.unit));
   }
@@ -17431,16 +18144,17 @@
     const reader = new FileReader();
     reader.onload = ()=>{
       try{
-        applyWcsProject(JSON.parse(reader.result));
+        const szLbl = file && typeof file.size === 'number' ? Math.max(1, Math.round(file.size/1024))+' KB' : null;
+        openWcsProjectAndShowHome(JSON.parse(reader.result), {fileName: (file && file.name) || 'Opened.wcs', sizeLabel: szLbl});
       } catch(err){
         alert('Could not open this file: '+err.message);
       }
     };
     reader.readAsText(file);
   }
-  function openWcsFromHost(text){
+  function openWcsFromHost(text, meta){
     try{
-      applyWcsProject(JSON.parse(text));
+      openWcsProjectAndShowHome(JSON.parse(text), meta);
     }catch(err){
       alert('Could not open this file: '+err.message);
     }
@@ -17492,111 +18206,84 @@
     document.querySelectorAll('#snapToggleBtn').forEach(b=>b.classList.toggle('active', state.snapEnabled));
   }
 
-  // ---------- settings (real popup window, not an in-page modal) ----------
-  function openSettingsPopup(){
-    const w = window.open('', 'patternToolSettings', 'width=440,height=640,resizable=yes,scrollbars=yes');
-    if(!w){
-      alert('Your browser blocked the settings popup. Please allow popups for this page, then click Settings again.');
-      return;
+  // ---------- settings (in-page modal) ----------
+  let settingsModalWired = false;
+  function syncSettingsModal(){
+    const overlay = document.getElementById('settingsOverlay');
+    if(!overlay) return;
+    overlay.querySelectorAll('#settingsUnitToggle button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-u')===state.unit));
+    const snapBtn = document.getElementById('settingsSnapBtn');
+    if(snapBtn){
+      snapBtn.classList.toggle('active', state.snapEnabled);
+      snapBtn.textContent = state.snapEnabled ? 'On' : 'Off';
     }
-    const css = `
-      ${popupThemeCss()}
-      *{box-sizing:border-box;}
-      body{margin:0;background:var(--bg);color:var(--text);font-family:'Space Grotesk',system-ui,sans-serif;font-size:12px;}
-      h2{margin:0;font-size:14px;font-weight:600;padding:14px 16px;border-bottom:1px solid var(--line);background:var(--panel-2);}
-      .sw-body{padding:16px;display:flex;flex-direction:column;gap:16px;}
-      .sw-section h3{margin:0 0 8px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:600;}
-      .sw-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--line);}
-      .sw-row:first-of-type{border-top:none;}
-      .sw-row label{font-size:12px;color:var(--text);display:block;}
-      .sw-hint{font-size:10.5px;color:var(--muted);margin-top:2px;}
-      input[type=number]{width:80px;background:var(--panel-2);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:5px 8px;font-family:inherit;font-size:12px;}
-      .unit-toggle{display:inline-flex;border:1px solid var(--line-major);border-radius:6px;overflow:hidden;}
-      .unit-toggle button{background:var(--panel-2);color:var(--muted);border:none;padding:5px 12px;font-family:inherit;font-size:11px;cursor:pointer;}
-      .unit-toggle button.active{background:var(--accent);color:var(--on-accent);}
-      select{background:var(--panel-2);border:1px solid var(--line-major);color:var(--text);border-radius:6px;padding:5px 8px;font-family:inherit;font-size:11px;}
-    `;
-    w.document.write('<!DOCTYPE html><html><head><title>Settings \u2014 Pattern Tool</title><style>'+css+'</style></head><body>'+
-      '<h2>\u2699 Settings</h2>'+
-      '<div class="sw-body">'+
-        '<div class="sw-section"><h3>Workspace</h3>'+
-          '<div class="sw-row"><div><label>Measurement unit</label><div class="sw-hint">Applies to every field in the tool</div></div>'+
-            '<div class="unit-toggle" id="pUnit"><button data-u="cm">cm</button><button data-u="in">in</button></div></div>'+
-          '<div class="sw-row"><div><label>Snap to grid/points</label><div class="sw-hint">Toggle while drawing or editing</div></div>'+
-            '<div class="unit-toggle" id="pSnap"><button id="pSnapBtn">On</button></div></div>'+
-        '</div>'+
-        '<div class="sw-section"><h3>New notch defaults</h3>'+
-          '<div class="sw-row"><div><label>Default shape</label><div class="sw-hint">Used when you open the Notch tool</div></div>'+
-            '<div class="unit-toggle" id="pNotchType"><button data-nt="v">V</button><button data-nt="i">I</button></div></div>'+
-          '<div class="sw-row"><div><label>Default depth</label><div class="sw-hint" id="pNotchDepthUnit">cm</div></div>'+
-            '<input type="number" step="0.01" min="0.01" id="pNotchDepth"></div>'+
-        '</div>'+
-        '<div class="sw-section"><h3>Export layer settings</h3>'+
-          '<div class="sw-hint" style="margin-bottom:8px">Which HPGL pen number each element type is written on when exporting (Export Cut Path .plt/HPGL).</div>'+
-          ['cut:Cut line','seam:Internal seam line','notch:Notches','grain:Grain axis','text:Piece text','internal:Internal lines','button:Button points']
-            .map(pair=>{ const [key,label]=pair.split(':');
-              return '<div class="sw-row"><label>'+label+'</label><select data-pen="'+key+'">'+
-                [0,1,2,3,4,5,6,7,8].map(p=>'<option value="'+p+'">'+(p===0?'Off (not exported)':'Layer '+p)+'</option>').join('')+
+    overlay.querySelectorAll('#settingsNotchTypeToggle button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-nt')===(state.notchForm.type||'v')));
+    const ndUnit = document.getElementById('settingsNotchDepthUnit');
+    if(ndUnit) ndUnit.textContent = state.unit;
+    const ndInput = document.getElementById('settingsNotchDepth');
+    if(ndInput) ndInput.value = state.notchForm.depth;
+    overlay.querySelectorAll('[data-settings-pen]').forEach(sel=>{
+      sel.value = state.hpglLayers[sel.getAttribute('data-settings-pen')];
+    });
+  }
+  function closeSettingsModal(){
+    const overlay = document.getElementById('settingsOverlay');
+    if(overlay) overlay.classList.remove('open');
+  }
+  function openSettingsPopup(){
+    const overlay = document.getElementById('settingsOverlay');
+    if(!overlay) return;
+    if(!settingsModalWired){
+      settingsModalWired = true;
+      const layersEl = document.getElementById('settingsExportLayers');
+      if(layersEl && !layersEl.children.length){
+        layersEl.innerHTML = ['cut:Cut line','seam:Internal seam line','notch:Notches','grain:Grain axis','text:Piece text','internal:Internal lines','button:Button points']
+          .map(pair=>{
+            const [key,label] = pair.split(':');
+            return '<div class="sw-row"><label>'+label+'</label><select data-settings-pen="'+key+'">'+
+              [0,1,2,3,4,5,6,7,8].map(p=>'<option value="'+p+'">'+(p===0?'Off (not exported)':'Machine '+p)+'</option>').join('')+
               '</select></div>';
-            }).join('')+
-          '<div class="sw-hint" style="margin-top:8px">Matching points, auxiliary pieces, and text-axis lines aren\u2019t in this format\u2019s data model \u2014 there\u2019s nothing to export for them, so they\u2019re left out rather than shown as settings that wouldn\u2019t do anything.</div>'+
-          '<button class="unit-toggle" id="pResetPens" style="margin-top:10px;padding:5px 12px;cursor:pointer;border:1px solid var(--line-major);background:var(--panel-2);color:var(--muted);border-radius:6px;font-family:inherit;font-size:11px;">Reset to defaults</button>'+
-        '</div>'+
-        '<div class="sw-section"><h3>About</h3>'+
-          '<div class="sw-row" style="border-top:none"><div class="sw-hint">DRAFT \u2014 pattern geometry workspace. A local, in-browser pattern drafting tool: pieces, grading, seams, notches, mirroring, and PDF/DXF/HPGL export.</div></div>'+
-        '</div>'+
-      '</div></body></html>');
-    w.document.close();
-
-    // This popup shares the opener's JS context directly (same window.open() call), so we bind
-    // its controls straight to the main tool's `state` and `render` from here — no postMessage
-    // or duplicated logic needed, and changes made in the popup apply immediately in the main window.
-    const syncFromState = ()=>{
-      if(w.closed) return;
-      w.document.querySelectorAll('#pUnit button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-u')===state.unit));
-      const pSnapBtn = w.document.getElementById('pSnapBtn');
-      pSnapBtn.classList.toggle('active', state.snapEnabled);
-      pSnapBtn.textContent = state.snapEnabled ? 'On' : 'Off';
-      w.document.querySelectorAll('#pNotchType button').forEach(b=>b.classList.toggle('active', b.getAttribute('data-nt')===(state.notchForm.type||'v')));
-      w.document.getElementById('pNotchDepthUnit').textContent = state.unit;
-      w.document.getElementById('pNotchDepth').value = state.notchForm.depth;
-      w.document.querySelectorAll('[data-pen]').forEach(sel=>{
-        sel.value = state.hpglLayers[sel.getAttribute('data-pen')];
+          }).join('')+
+          '<div class="sw-hint" style="margin-top:8px">Matching points, auxiliary pieces, and text-axis lines aren’t in this format’s data model — there’s nothing to export for them, so they’re left out rather than shown as settings that wouldn’t do anything.</div>';
+      }
+      document.getElementById('settingsCloseBtn')?.addEventListener('click', closeSettingsModal);
+      overlay.addEventListener('click', (e)=>{ if(e.target === overlay) closeSettingsModal(); });
+      window.addEventListener('keydown', (e)=>{
+        if(e.key === 'Escape' && overlay.classList.contains('open')){ e.stopPropagation(); closeSettingsModal(); }
       });
-    };
-    syncFromState();
-    w.document.querySelectorAll('#pUnit button').forEach(b=>b.addEventListener('click', ()=>{
-      state.unit = b.getAttribute('data-u');
-      document.querySelectorAll('#unitToggle button').forEach(mb=>mb.classList.toggle('active', mb.getAttribute('data-u')===state.unit));
-      render(); syncFromState();
-    }));
-    w.document.getElementById('pSnapBtn').addEventListener('click', ()=>{
-      state.snapEnabled = !state.snapEnabled;
-      document.querySelectorAll('#snapToggleBtn').forEach(b=>b.classList.toggle('active', state.snapEnabled));
-      syncFromState();
-    });
-    w.document.querySelectorAll('#pNotchType button').forEach(b=>b.addEventListener('click', ()=>{
-      state.notchForm.type = b.getAttribute('data-nt');
-      syncFromState();
-    }));
-    w.document.getElementById('pNotchDepth').addEventListener('change', (ev)=>{
-      const v = parseFloat(ev.target.value);
-      if(!isNaN(v) && v>0) state.notchForm.depth = v;
-      syncFromState();
-    });
-    w.document.querySelectorAll('[data-pen]').forEach(sel=>sel.addEventListener('change', ()=>{
-      state.hpglLayers[sel.getAttribute('data-pen')] = +sel.value;
-    }));
-    w.document.getElementById('pResetPens').addEventListener('click', ()=>{
-      state.hpglLayers = {cut:1, seam:2, notch:1, grain:1, text:1, internal:0, button:1};
-      syncFromState();
-    });
-    // keep the popup's display in sync if the main window's unit/snap change elsewhere while it's open
-    const poll = setInterval(()=>{ if(w.closed){ clearInterval(poll); return; } syncFromState(); }, 500);
+      overlay.querySelectorAll('#settingsUnitToggle button').forEach(b=>b.addEventListener('click', ()=>{
+        state.unit = b.getAttribute('data-u');
+        document.querySelectorAll('#unitToggle button').forEach(mb=>mb.classList.toggle('active', mb.getAttribute('data-u')===state.unit));
+        render(); syncSettingsModal();
+      }));
+      document.getElementById('settingsSnapBtn')?.addEventListener('click', ()=>{
+        state.snapEnabled = !state.snapEnabled;
+        if(state.view) state.view.showSnap = state.snapEnabled;
+        document.querySelectorAll('#snapToggleBtn').forEach(b=>b.classList.toggle('active', state.snapEnabled));
+        render(); syncSettingsModal();
+      });
+      overlay.querySelectorAll('#settingsNotchTypeToggle button').forEach(b=>b.addEventListener('click', ()=>{
+        state.notchForm.type = b.getAttribute('data-nt');
+        render(); syncSettingsModal();
+      }));
+      document.getElementById('settingsNotchDepth')?.addEventListener('change', (ev)=>{
+        const v = parseFloat(ev.target.value);
+        if(!isNaN(v) && v>0) state.notchForm.depth = v;
+        render(); syncSettingsModal();
+      });
+      overlay.querySelectorAll('[data-settings-pen]').forEach(sel=>sel.addEventListener('change', ()=>{
+        state.hpglLayers[sel.getAttribute('data-settings-pen')] = +sel.value;
+      }));
+      document.getElementById('settingsResetPens')?.addEventListener('click', ()=>{
+        state.hpglLayers = {cut:1, seam:2, notch:1, grain:1, text:1, internal:0, button:1};
+        syncSettingsModal();
+      });
+    }
+    syncSettingsModal();
+    overlay.classList.add('open');
   }
   const settingsBtn = document.getElementById('settingsBtn');
   if(settingsBtn) settingsBtn.addEventListener('click', openSettingsPopup);
-
   // ---------- title bar window controls ----------
   // This runs in a browser tab, not a real OS window, so these are best-effort:
   // maximize toggles the Fullscreen API, minimize/close have no real browser equivalent
@@ -17660,7 +18347,7 @@
     redo: ()=> document.getElementById('redoBtn')?.click(),
     zoomIn: ()=> zoomBy(1/1.25),
     zoomOut: ()=> zoomBy(1.25),
-    zoomReset: ()=>{ view={x:0,y:0,w:VIEW_W,h:VIEW_H}; applyView(); },
+    zoomReset: ()=> viewFromOriginCm(42, 28),
     zoomFit: ()=> zoomFitAll(),
     toggleSnap: ()=> toggleSnap(),
     newProject: ()=> openBlankProjectWorkspace(),
@@ -17922,7 +18609,11 @@
       } else if(state.multiSelect && state.multiSelect.length){
         state.shapes = state.shapes.filter(s=>!state.multiSelect.includes(s.id));
         state.multiSelect=[]; render();
-      } else if(state.selectedShapeId!==null && state.selectedPointIndex===null){
+      } else if(state.selectedShapeId!==null && state.selectedPointIndex!==null){
+        const shape = shapeById(state.selectedShapeId);
+        if(shape) deletePointAt(shape, state.selectedPointIndex);
+        render();
+      } else if(state.selectedShapeId!==null){
         state.shapes = state.shapes.filter(s=>s.id!==state.selectedShapeId);
         state.selectedShapeId=null; render();
       }
@@ -18003,6 +18694,278 @@
   }
   initResizer(document.getElementById('toolbarResizer'), sideToolbarEl, {min:96, max:160, grow:'right'});
   initResizer(document.getElementById('panelResizer'), panelEl, {min:220, max:640, grow:'left'});
+
+  (function(){
+    let pending = null;
+    let active = null;
+    let blockClickUntil = 0;
+
+    function clearDropMarkers(){
+      const grid = document.getElementById('sideToolbarGrid');
+      if(!grid) return;
+      grid.querySelectorAll('.is-drop-before,.is-drop-after,.is-drop-section').forEach(el=>{
+        el.classList.remove('is-drop-before','is-drop-after','is-drop-section');
+      });
+    }
+    function makeGhost(payload){
+      const g = document.createElement('div');
+      g.id = 'dndDragGhost';
+      g.className = 'dnd-drag-ghost';
+      if(payload.source === 'ribbon-group' || payload.source === 'side-group'){
+        const cnt = payload.items ? payload.items.length : (sideToolGroups[payload.fromGi]?.items.length || 0);
+        g.innerHTML = '<span class="dnd-ghost-grp">⊞</span><span class="dnd-ghost-lbl">'+payload.label+'</span><span class="dnd-ghost-cnt">'+cnt+'</span>';
+      } else {
+        g.innerHTML = (payload.iconHtml || '') + '<span class="dnd-ghost-lbl">'+payload.label+'</span>';
+      }
+      document.body.appendChild(g);
+      return g;
+    }
+    function cleanupDnd(){
+      clearDropMarkers();
+      if(active && active.ghost && active.ghost.parentNode) active.ghost.parentNode.removeChild(active.ghost);
+      document.body.classList.remove('is-side-dnd-active');
+      const st = document.getElementById('sideToolbar');
+      if(st) st.classList.remove('is-dnd-target');
+      pending = null;
+      active = null;
+    }
+
+    document.addEventListener('click', (e)=>{
+      if(Date.now() < blockClickUntil){ e.preventDefault(); e.stopPropagation(); }
+    }, true);
+
+    document.addEventListener('pointerdown', (e)=>{
+      if(e.button !== 0 || workspaceScreen !== 'canvas') return;
+      if(e.target.closest('.side-item-rm,.side-sec-rm,.ribbon-shape-menu-toggle,input,select,textarea')) return;
+
+      const rBtn = e.target.closest('#toolbar .ribbon-btn:not(.ribbon-btn--soon), #ribbonShapeMenuPortal .ribbon-btn:not(.ribbon-btn--soon), #ribbonMarkerMenuPortal .ribbon-btn:not(.ribbon-btn--soon), #ribbonExportMenuPortal .ribbon-btn:not(.ribbon-btn--soon)');
+      if(rBtn && (rBtn.dataset.tool || rBtn.dataset.act)){
+        const isTool = !!rBtn.dataset.tool;
+        const id = isTool ? rBtn.dataset.tool : rBtn.dataset.act;
+        const def = isTool ? TOOL_BY_ID[id] : RIBBON_ACTS[id];
+        if(!def) return;
+        const iconFile = isTool ? toolIconFile(def) : actIconFile(id, def);
+        pending = {
+          startX: e.clientX, startY: e.clientY,
+          payload: {source:'ribbon-item', kind: isTool?'tool':'act', id, label: def.label, iconHtml: uiIconMarkup(iconFile, def.icon)}
+        };
+        return;
+      }
+
+      const rGrpLbl = e.target.closest('#toolbar .ribbon-group-label.is-draggable');
+      if(rGrpLbl){
+        const rGrp = rGrpLbl.closest('.ribbon-group');
+        const items = rGrp && rGrp._sideGroupItems;
+        if(items && items.length){
+          pending = {
+            startX: e.clientX, startY: e.clientY,
+            payload: {source:'ribbon-group', label: rGrp.dataset.ribbonGroupLabel || rGrpLbl.textContent, items: items.map(it=>({...it}))}
+          };
+          return;
+        }
+      }
+
+      const sBtn = e.target.closest('#sideToolbarGrid .tool-btn[data-side-gi]:not(.tool-btn--soon)');
+      if(sBtn){
+        const gi = +sBtn.dataset.sideGi, ii = +sBtn.dataset.sideIi;
+        const kind = sBtn.dataset.sideKind, id = sBtn.dataset.sideId;
+        const def = kind === 'tool' ? TOOL_BY_ID[id] : RIBBON_ACTS[id];
+        if(!def) return;
+        const iconFile = kind === 'tool' ? toolIconFile(def) : actIconFile(id, def);
+        pending = {
+          startX: e.clientX, startY: e.clientY,
+          payload: {source:'side-item', fromGi: gi, fromIi: ii, kind, id, label: def.label, iconHtml: uiIconMarkup(iconFile, def.icon)}
+        };
+        return;
+      }
+
+      const sLbl = e.target.closest('#sideToolbarGrid .side-tool-section-label[data-side-group-idx]');
+      if(sLbl){
+        const gi = +sLbl.dataset.sideGroupIdx;
+        const grp = sideToolGroups[gi];
+        if(grp){
+          pending = {
+            startX: e.clientX, startY: e.clientY,
+            payload: {source:'side-group', fromGi: gi, label: grp.label}
+          };
+        }
+      }
+    });
+
+    document.addEventListener('pointermove', (e)=>{
+      if(pending && !active){
+        if((e.clientX - pending.startX)**2 + (e.clientY - pending.startY)**2 < 36) return;
+        if(state.shapeMenuOpen || state.markerMenuOpen || state.exportMenuOpen){
+          state.shapeMenuOpen = false;
+          state.markerMenuOpen = false;
+          state.exportMenuOpen = false;
+          renderRibbon();
+        }
+        active = {
+          payload: pending.payload,
+          ghost: makeGhost(pending.payload),
+          target: null,
+          overSide: false,
+          removeZone: false
+        };
+        document.body.classList.add('is-side-dnd-active');
+        const st = document.getElementById('sideToolbar');
+        if(st) st.classList.add('is-dnd-target');
+      }
+      if(!active) return;
+
+      active.ghost.style.left = (e.clientX + 12) + 'px';
+      active.ghost.style.top = (e.clientY + 12) + 'px';
+      if(state.view && !state.view.showLeftToolbar && e.clientX < 48){
+        state.view.showLeftToolbar = true;
+        applyViewDisplay();
+      }
+
+      const st = document.getElementById('sideToolbar');
+      const rect = st && !st.classList.contains('collapsed') ? st.getBoundingClientRect() : null;
+      const overSide = !!(rect && e.clientX >= rect.left - 8 && e.clientX <= rect.right + 16 && e.clientY >= rect.top - 12 && e.clientY <= rect.bottom + 12);
+      active.overSide = overSide;
+      active.removeZone = !overSide && active.payload.source === 'side-item' && !!rect && e.clientX > rect.right + 28;
+      active.ghost.classList.toggle('is-valid', overSide);
+      active.ghost.classList.toggle('is-remove', active.removeZone);
+      clearDropMarkers();
+
+      if(!overSide){
+        active.target = null;
+        return;
+      }
+
+      if(rect && e.clientY < rect.top + 28) st.scrollTop -= 8;
+      else if(rect && e.clientY > rect.bottom - 28) st.scrollTop += 8;
+
+      if(active.payload.source === 'ribbon-group' || active.payload.source === 'side-group'){
+        const tgt = (function(clientY){
+          const grid = document.getElementById('sideToolbarGrid');
+          if(!grid) return {gi:0, el:null};
+          const labels = Array.from(grid.querySelectorAll('.side-tool-section-label[data-side-group-idx]'));
+          if(!labels.length) return {gi:0, el:null};
+          for(let i=0; i<labels.length; i++){
+            const r = labels[i].getBoundingClientRect();
+            if(clientY < r.top + 0.65 * r.height) return {gi: +labels[i].dataset.sideGroupIdx, el: labels[i]};
+          }
+          return {gi: sideToolGroups.length, el: null};
+        })(e.clientY);
+        active.target = tgt;
+        if(tgt.el) tgt.el.classList.add('is-drop-before');
+      } else {
+        const tgt = (function(clientX, clientY){
+          const grid = document.getElementById('sideToolbarGrid');
+          if(!grid) return {gi:0, ii:0, el:null, mode:'end'};
+          const btns = Array.from(grid.querySelectorAll('.tool-btn[data-side-gi]'));
+          const labels = Array.from(grid.querySelectorAll('.side-tool-section-label[data-side-group-idx]'));
+          for(const lbl of labels){
+            const r = lbl.getBoundingClientRect();
+            if(clientY >= r.top - 4 && clientY <= r.bottom + 4){
+              const gi = +lbl.dataset.sideGroupIdx;
+              return {gi, ii: sideToolGroups[gi] ? sideToolGroups[gi].items.length : 0, el: lbl, mode:'section'};
+            }
+          }
+          if(!btns.length) return {gi:0, ii:0, el: labels[0] || grid, mode:'end'};
+          let best = null, bestScore = Infinity;
+          for(const b of btns){
+            const r = b.getBoundingClientRect();
+            const dx = clientX - (r.left + r.width/2);
+            const dy = clientY - (r.top + r.height/2);
+            const score = dy*dy*2.2 + dx*dx;
+            if(score < bestScore){ bestScore = score; best = {b, r}; }
+          }
+          if(!best) return {gi: Math.max(0, sideToolGroups.length-1), ii:0, el:null, mode:'end'};
+          const gi = +best.b.dataset.sideGi, ii = +best.b.dataset.sideIi, r = best.r;
+          const after = clientY > r.bottom + 4 || (clientY >= r.top - 4 && clientX > r.left + r.width/2);
+          return {gi, ii: after ? ii+1 : ii, el: best.b, mode: after ? 'after' : 'before'};
+        })(e.clientX, e.clientY);
+        active.target = tgt;
+        if(tgt.el){
+          if(tgt.mode === 'section') tgt.el.classList.add('is-drop-section');
+          else if(tgt.mode === 'before') tgt.el.classList.add('is-drop-before');
+          else if(tgt.mode === 'after') tgt.el.classList.add('is-drop-after');
+        }
+      }
+    });
+
+    document.addEventListener('pointerup', ()=>{
+      if(!active){ pending = null; return; }
+      blockClickUntil = Date.now() + 260;
+      const {payload, overSide, removeZone, target} = active;
+      if(overSide && target){
+        if(payload.source === 'ribbon-item'){
+          if(!sideToolGroups.length) sideToolGroups.push({label:'Custom', items:[]});
+          const gi = Math.max(0, Math.min(sideToolGroups.length - 1, target.gi));
+          let ii = Math.max(0, target.ii);
+          for(let g=0; g<sideToolGroups.length; g++){
+            const idx = sideToolGroups[g].items.findIndex(it=>it.kind===payload.kind && it.id===payload.id);
+            if(idx !== -1){
+              sideToolGroups[g].items.splice(idx, 1);
+              if(g === gi && idx < ii) ii = Math.max(0, ii - 1);
+            }
+          }
+          const grp = sideToolGroups[gi];
+          ii = Math.min(grp.items.length, ii);
+          grp.items.splice(ii, 0, {kind: payload.kind, id: payload.id});
+          sideLastDroppedKey = payload.kind + ':' + payload.id;
+          sideToolGroups = sideToolGroups.filter(g=>g.items.length > 0);
+          saveSideToolGroups();
+          renderSideToolbar();
+        } else if(payload.source === 'ribbon-group'){
+          let gi = Math.max(0, Math.min(sideToolGroups.length, target.gi));
+          const existingIdx = sideToolGroups.findIndex(g=>g.label.toLowerCase() === payload.label.toLowerCase());
+          if(existingIdx !== -1){
+            const grp = sideToolGroups[existingIdx];
+            payload.items.forEach(it=>{
+              if(!grp.items.some(x=>x.kind===it.kind && x.id===it.id)) grp.items.push({...it});
+            });
+            const [moved] = sideToolGroups.splice(existingIdx, 1);
+            if(existingIdx < gi) gi = Math.max(0, gi - 1);
+            sideToolGroups.splice(Math.min(sideToolGroups.length, gi), 0, moved);
+          } else {
+            sideToolGroups.splice(gi, 0, {label: payload.label, items: payload.items.map(it=>({...it}))});
+          }
+          if(payload.items[0]) sideLastDroppedKey = payload.items[0].kind + ':' + payload.items[0].id;
+          saveSideToolGroups();
+          renderSideToolbar();
+        } else if(payload.source === 'side-item'){
+          const fromGrp = sideToolGroups[payload.fromGi];
+          if(fromGrp && fromGrp.items[payload.fromIi]){
+            const [moved] = fromGrp.items.splice(payload.fromIi, 1);
+            const gi = Math.max(0, Math.min(sideToolGroups.length - 1, target.gi));
+            let ii = Math.max(0, target.ii);
+            if(payload.fromGi === gi && payload.fromIi < ii) ii = Math.max(0, ii - 1);
+            const dstGrp = sideToolGroups[gi];
+            dstGrp.items.splice(Math.min(dstGrp.items.length, ii), 0, moved);
+            sideLastDroppedKey = moved.kind + ':' + moved.id;
+            sideToolGroups = sideToolGroups.filter(g=>g.items.length > 0);
+            saveSideToolGroups();
+            renderSideToolbar();
+          }
+        } else if(payload.source === 'side-group'){
+          const fromGi = payload.fromGi;
+          let toGi = Math.max(0, Math.min(sideToolGroups.length, target.gi));
+          if(fromGi >= 0 && fromGi < sideToolGroups.length){
+            const [moved] = sideToolGroups.splice(fromGi, 1);
+            if(fromGi < toGi) toGi = Math.max(0, toGi - 1);
+            sideToolGroups.splice(Math.min(sideToolGroups.length, toGi), 0, moved);
+            saveSideToolGroups();
+            renderSideToolbar();
+          }
+        }
+      } else if(removeZone && payload.source === 'side-item'){
+        const fromGrp = sideToolGroups[payload.fromGi];
+        if(fromGrp && fromGrp.items[payload.fromIi]){
+          fromGrp.items.splice(payload.fromIi, 1);
+          sideToolGroups = sideToolGroups.filter(g=>g.items.length > 0);
+          saveSideToolGroups();
+          renderSideToolbar();
+        }
+      }
+      cleanupDnd();
+    });
+    document.addEventListener('pointercancel', cleanupDnd);
+  })();
 
   // ---------- pop the workspace (toolbar + canvas + marker panel) out into its own window ----------
   // The app looks elements up with document.getElementById()/querySelectorAll() throughout, so once
@@ -18088,355 +19051,52 @@
     if(popupWin && !popupWin.closed) bringWorkspaceBack(); else openWorkspacePopup();
   });
 
-  // ---------- Supabase auth (register → email confirm → admin approve → sign in) ----------
-  // Set to false when you are ready to require login again.
-  const SKIP_LOGIN = true;
-  const SUPABASE_CFG = window.WIN_CAD_SUPABASE || {};
-  let supabaseClient = null;
-  let currentAuthProfile = null;
-  // Must be reachable in Chrome when user clicks the Supabase email link (not draft.local).
-  const AUTH_EMAIL_REDIRECT = 'http://127.0.0.1:8765/email-confirmed.html';
-  function authRedirectUrl(){
-    if(window.chrome && window.chrome.webview) return AUTH_EMAIL_REDIRECT;
-    const origin = window.location.origin;
-    if(!origin || origin === 'null' || origin.startsWith('file:')) return AUTH_EMAIL_REDIRECT;
-    return AUTH_EMAIL_REDIRECT;
+  let currentAuthUser = null;
+  function finishAuth(){
+    const ov = document.getElementById('loginOverlay');
+    if(ov) ov.classList.remove('open');
+    const app = document.getElementById('app');
+    if(app) app.style.display = '';
+    setTimeout(()=> applyView({refreshCanvas:false}), 0);
   }
-
-  function authAllowPublicRegistration(){
-    return SUPABASE_CFG.allowPublicRegistration !== false;
-  }
-  function authRequireInviteCode(){
-    return SUPABASE_CFG.requireInviteCode === true;
-  }
-  function applyAuthRegistrationPolicy(){
-    const tabReg = document.getElementById('authTabRegister');
-    const closed = document.getElementById('registrationClosedNote');
-    const intro = document.getElementById('registerIntro');
-    const inviteField = document.getElementById('regInviteField');
-    if(!authAllowPublicRegistration()){
-      if(tabReg) tabReg.style.display = 'none';
-      if(closed) closed.style.display = '';
-      if(intro) intro.style.display = 'none';
-      showAuthTab('signin');
-      return;
-    }
-    if(tabReg) tabReg.style.display = '';
-    if(closed) closed.style.display = 'none';
-    if(intro) intro.style.display = '';
-    if(inviteField) inviteField.style.display = authRequireInviteCode() ? '' : 'none';
-  }
-  function supabaseConfigured(){
-    return SUPABASE_CFG.url && SUPABASE_CFG.anonKey
-      && !String(SUPABASE_CFG.url).includes('YOUR_PROJECT')
-      && !String(SUPABASE_CFG.anonKey).includes('YOUR_SUPABASE');
-  }
-  function getSupabase(){
-    if(!supabaseConfigured()) return null;
-    if(!supabaseClient && window.supabase){
-      supabaseClient = window.supabase.createClient(SUPABASE_CFG.url, SUPABASE_CFG.anonKey, {
-        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
-      });
-    }
-    return supabaseClient;
-  }
-  function setLoginError(msg){
-    const el = document.getElementById('loginError');
-    if(el) el.textContent = msg || '';
-  }
-  function showConfigError(msg){
-    const el = document.getElementById('loginConfigError');
-    if(!el) return;
-    el.textContent = msg;
-    el.style.display = msg ? 'block' : 'none';
-  }
-  function hideAllLoginPanels(){
-    ['loginAuthView','loginPendingView','loginWelcomeView'].forEach(id=>{
-      const el = document.getElementById(id);
-      if(el) el.style.display = 'none';
-    });
-  }
-  function showApp(){
-    document.getElementById('loginOverlay').classList.remove('open');
-    document.getElementById('app').style.display = '';
-  }
-  function showAuthOverlay(){
-    document.getElementById('app').style.display = 'none';
-    hideAllLoginPanels();
-    document.getElementById('loginAuthView').style.display = '';
-    const adminPanel = document.getElementById('loginAdminPanel');
-    if(adminPanel) adminPanel.style.display = 'none';
-    document.getElementById('loginOverlay').classList.add('open');
-    setLoginError('');
-  }
-  function showPendingOverlay(message){
-    document.getElementById('app').style.display = 'none';
-    hideAllLoginPanels();
-    const t = document.getElementById('pendingStatusText');
-    if(t && message) t.textContent = message;
-    document.getElementById('loginPendingView').style.display = '';
-    document.getElementById('loginOverlay').classList.add('open');
-  }
-  function showWelcomeView(profile){
-    document.getElementById('app').style.display = 'none';
-    hideAllLoginPanels();
-    document.getElementById('welcomeCompany').textContent = profile.company || '—';
-    document.getElementById('welcomeEmail').textContent = profile.email || '—';
-    document.getElementById('welcomeContact').textContent = profile.contact || '—';
-    document.getElementById('loginWelcomeView').style.display = '';
-    document.getElementById('loginOverlay').classList.add('open');
-  }
-  function isEmailConfirmed(user){
-    return !!(user && (user.email_confirmed_at || user.confirmed_at));
-  }
-  async function fetchProfile(userId){
-    const sb = getSupabase();
-    if(!sb) return null;
-    const { data, error } = await sb.from('profiles').select('*').eq('id', userId).maybeSingle();
-    if(error){ console.warn('profile fetch', error.message); return null; }
-    return data;
-  }
-  async function evaluateSession(session){
-    if(!session?.user){
-      currentAuthProfile = null;
-      showAuthOverlay();
-      return;
-    }
-    const user = session.user;
-    const profile = await fetchProfile(user.id);
-    currentAuthProfile = profile;
-    if(!isEmailConfirmed(user)){
-      await getSupabase().auth.signOut();
-      showAuthOverlay();
-      setLoginError('Please confirm your email using the link we sent, then sign in again.');
-      return;
-    }
-    if(!profile){
-      showAuthOverlay();
-      setLoginError('Your profile is not set up yet. Contact support or try registering again.');
-      return;
-    }
-    if(profile.approval_status === 'rejected'){
-      await getSupabase().auth.signOut();
-      showAuthOverlay();
-      setLoginError('Your registration was not approved. Contact your administrator.');
-      return;
-    }
-    if(profile.approval_status !== 'approved'){
-      showPendingOverlay('Your account is waiting for administrator approval. You will receive an email when approved, then sign in again.');
-      return;
-    }
-    showWelcomeView(profile);
-  }
-  async function decideInitialView(){
-    applyAuthRegistrationPolicy();
-    if(!supabaseConfigured()){
-      showConfigError('Supabase is not configured. Edit wwwroot/supabase-config.js with your project URL and anon key (see supabase/README.md).');
-      showAuthOverlay();
-      return;
-    }
-    showConfigError('');
-    const sb = getSupabase();
-    const { data: { session } } = await sb.auth.getSession();
-    await evaluateSession(session);
-    if(session?.user && currentAuthProfile?.is_admin){
-      document.getElementById('loginAdminPanel').style.display = '';
-      await loadPendingUsers();
-    }
-  }
-  async function loadPendingUsers(){
-    const sb = getSupabase();
-    const list = document.getElementById('pendingUsersList');
-    if(!sb || !list) return;
-    const { data, error } = await sb.from('profiles').select('id,email,company,contact,created_at')
-      .eq('approval_status', 'pending').order('created_at', { ascending: true });
-    if(error){
-      list.innerHTML = '<div class="auth-hint">Could not load pending users: '+error.message+'</div>';
-      return;
-    }
-    if(!data.length){
-      list.innerHTML = '<div class="auth-hint">No pending registrations.</div>';
-      return;
-    }
-    list.innerHTML = '';
-    data.forEach(row=>{
-      const div = document.createElement('div');
-      div.className = 'pending-row';
-      const info = document.createElement('div');
-      info.className = 'info';
-      info.innerHTML = '<strong>'+escapeHtml(row.email)+'</strong>'+escapeHtml(row.company||'')+(row.contact ? ' · '+escapeHtml(row.contact) : '');
-      const actions = document.createElement('div');
-      actions.className = 'actions';
-      const approveBtn = document.createElement('button');
-      approveBtn.type = 'button';
-      approveBtn.className = 'btn primary';
-      approveBtn.textContent = 'Approve';
-      approveBtn.addEventListener('click', ()=> approveUser(row.id, row.email));
-      const rejectBtn = document.createElement('button');
-      rejectBtn.type = 'button';
-      rejectBtn.className = 'btn';
-      rejectBtn.textContent = 'Reject';
-      rejectBtn.addEventListener('click', ()=> rejectUser(row.id));
-      actions.append(approveBtn, rejectBtn);
-      div.append(info, actions);
-      list.appendChild(div);
-    });
-  }
-  function escapeHtml(s){
-    return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
-  }
-  async function notifyAdminNewUser(payload){
-    const sb = getSupabase();
-    if(!sb) return;
-    try{
-      await sb.functions.invoke('notify-admin-new-user', { body: payload });
-    }catch(e){ console.warn('admin notify', e); }
-  }
-  async function notifyUserApproved(email){
-    const sb = getSupabase();
-    if(!sb) return;
-    try{
-      await sb.functions.invoke('notify-user-approved', { body: { target_email: email } });
-    }catch(e){ console.warn('user notify', e); }
-  }
-  async function approveUser(userId, email){
-    const sb = getSupabase();
-    const { error } = await sb.rpc('approve_user', { target_user_id: userId });
-    if(error){ alert('Approve failed: '+error.message); return; }
-    await notifyUserApproved(email);
-    await loadPendingUsers();
-  }
-  async function rejectUser(userId){
-    const sb = getSupabase();
-    const { error } = await sb.rpc('reject_user', { target_user_id: userId });
-    if(error){ alert('Reject failed: '+error.message); return; }
-    await loadPendingUsers();
-  }
-
-  const authTabSignIn = document.getElementById('authTabSignIn');
-  const authTabRegister = document.getElementById('authTabRegister');
-  const authSignInPanel = document.getElementById('authSignInPanel');
-  const authRegisterPanel = document.getElementById('authRegisterPanel');
-  function showAuthTab(tab){
-    const signIn = tab === 'signin';
-    if(authTabSignIn) authTabSignIn.classList.toggle('active', signIn);
-    if(authTabRegister) authTabRegister.classList.toggle('active', !signIn);
-    if(authSignInPanel) authSignInPanel.style.display = signIn ? '' : 'none';
-    if(authRegisterPanel) authRegisterPanel.style.display = signIn ? 'none' : '';
-    setLoginError('');
-    const rm = document.getElementById('registerMessage');
-    if(rm) rm.textContent = '';
-  }
-  if(authTabSignIn) authTabSignIn.addEventListener('click', ()=> showAuthTab('signin'));
-  if(authTabRegister) authTabRegister.addEventListener('click', ()=> showAuthTab('register'));
-
-  const signInBtn = document.getElementById('signInBtn');
-  if(signInBtn) signInBtn.addEventListener('click', async ()=>{
-    setLoginError('');
-    const sb = getSupabase();
-    if(!sb){ setLoginError('Supabase is not configured.'); return; }
-    const email = document.getElementById('signInEmail').value.trim();
-    const password = document.getElementById('signInPassword').value;
-    const { data, error } = await sb.auth.signInWithPassword({ email, password });
-    if(error){ setLoginError(error.message); return; }
-    await evaluateSession(data.session);
-    if(data.session?.user && currentAuthProfile?.is_admin){
-      document.getElementById('loginAdminPanel').style.display = '';
-      await loadPendingUsers();
+  window.addEventListener('message', (e)=>{
+    const msg = e && e.data;
+    if(msg && typeof msg === 'object' && msg.type === 'wcsAuthSuccess' && msg.user){
+      currentAuthUser = msg.user || null;
+      const nameEl = document.querySelector('#appHeader .hdr-user-name');
+      const avatarEl = document.querySelector('#appHeader .hdr-avatar');
+      const userBtn = document.querySelector('#appHeader .hdr-user');
+      const label = (msg.user && (msg.user.fullName || msg.user.email)) || 'Designer';
+      if(nameEl) nameEl.textContent = label;
+      if(avatarEl) avatarEl.textContent = label.trim().charAt(0).toUpperCase() || 'D';
+      if(userBtn) userBtn.title = (msg.user && msg.user.role === 'ADMIN') ? label+' (Admin) — Click for Admin Portal / Sign Out' : label+' — Click to Sign Out';
+      finishAuth();
     }
   });
-
-  const registerBtn = document.getElementById('registerBtn');
-  if(registerBtn) registerBtn.addEventListener('click', async ()=>{
-    const msg = document.getElementById('registerMessage');
-    if(msg) msg.textContent = '';
-    setLoginError('');
-    const sb = getSupabase();
-    if(!sb){ if(msg) msg.textContent = 'Supabase is not configured.'; return; }
-    const company = document.getElementById('regCompany').value.trim();
-    const email = document.getElementById('regEmail').value.trim();
-    const contact = document.getElementById('regContact').value.trim();
-    const password = document.getElementById('regPassword').value;
-    if(!company || !email || !contact || !password){
-      if(msg) msg.textContent = 'All fields are required.';
-      return;
-    }
-    if(password.length < 8){
-      if(msg) msg.textContent = 'Password must be at least 8 characters.';
-      return;
-    }
-    if(!authAllowPublicRegistration()){
-      if(msg) msg.textContent = 'Registration is disabled. Contact your software provider.';
-      return;
-    }
-    if(authRequireInviteCode()){
-      const invite = document.getElementById('regInviteCode').value.trim();
-      if(!invite){ if(msg) msg.textContent = 'Invitation code is required.'; return; }
-      const { data: ok, error: invErr } = await sb.rpc('redeem_invite_code', { invite_code: invite });
-      if(invErr){ if(msg) msg.textContent = 'Could not verify invitation code. Ask your provider to run invite_codes setup.'; return; }
-      if(!ok){ if(msg) msg.textContent = 'Invalid or expired invitation code.'; return; }
-    }
-    const { data, error } = await sb.auth.signUp({
-      email,
-      password,
-      options: {
-        data: { company, contact },
-        emailRedirectTo: authRedirectUrl()
-      }
-    });
-    if(error){ if(msg) msg.textContent = error.message; return; }
-    await notifyAdminNewUser({ email, company, contact });
-    if(msg){
-      msg.textContent = 'Account created. Check your email to confirm your address. After confirming, wait for admin approval before signing in.';
-    }
-    showAuthTab('signin');
-    document.getElementById('signInEmail').value = email;
-  });
-
-  const refreshPendingBtn = document.getElementById('refreshPendingBtn');
-  if(refreshPendingBtn) refreshPendingBtn.addEventListener('click', ()=> loadPendingUsers());
-
-  const pendingSignOutBtn = document.getElementById('pendingSignOutBtn');
-  if(pendingSignOutBtn) pendingSignOutBtn.addEventListener('click', async ()=>{
-    const sb = getSupabase();
-    if(sb) await sb.auth.signOut();
-    showAuthOverlay();
-  });
-
-  const welcomeLoginBtn = document.getElementById('welcomeLoginBtn');
-  if(welcomeLoginBtn) welcomeLoginBtn.addEventListener('click', ()=>{
-    if(!currentAuthProfile || currentAuthProfile.approval_status !== 'approved'){ decideInitialView(); return; }
-    showApp();
-  });
-  const welcomeLogoutBtn = document.getElementById('welcomeLogoutBtn');
-  if(welcomeLogoutBtn) welcomeLogoutBtn.addEventListener('click', async ()=>{
-    const sb = getSupabase();
-    if(sb) await sb.auth.signOut();
-    currentAuthProfile = null;
-    document.getElementById('loginAdminPanel').style.display = 'none';
-    showAuthOverlay();
-  });
-
-  const sbInit = getSupabase();
-  if(sbInit){
-    sbInit.auth.onAuthStateChange((_event, session)=>{
-      if(_event === 'SIGNED_OUT') currentAuthProfile = null;
-    });
-  }
+  const hdrUserBtn = document.querySelector('#appHeader .hdr-user');
+  if(hdrUserBtn) hdrUserBtn.addEventListener('click', ()=>{});
 
   if(typeof ResizeObserver !== 'undefined'){
     const ro = new ResizeObserver(()=> applyView({refreshCanvas:false}));
-    const canvasWrap = document.getElementById('canvas-wrap');
-    if(canvasWrap) ro.observe(canvasWrap);
+    const cw = document.getElementById('canvas-wrap');
+    if(cw) ro.observe(cw);
   } else {
     window.addEventListener('resize', ()=> applyView({refreshCanvas:false}));
   }
 
   if(window.chrome && window.chrome.webview){
-    window.chrome.webview.addEventListener('message', (ev)=>{
-      const msg = ev.data;
+    window.chrome.webview.addEventListener('message', (e)=>{
+      const msg = e.data;
       if(!msg || typeof msg !== 'object') return;
-      if(msg.type === 'openWcsContent' && typeof msg.content === 'string') openWcsFromHost(msg.content);
+      if(msg.type === 'openWcsContent' && typeof msg.content === 'string'){
+        openWcsFromHost(msg.content, {fileName: msg.fileName, filePath: msg.filePath, sizeBytes: msg.sizeBytes});
+      }
+      if(msg.type === 'wcsSaved' && msg.fileName){
+        setDocumentTitle(msg.fileName);
+        const sizeLabel = typeof msg.sizeBytes === 'number' ? Math.max(1, Math.round(msg.sizeBytes/1024))+' KB' : null;
+        touchHomeRecent(msg.fileName, msg.filePath || 'Documents\\WinCAD\\Projects\\', sizeLabel, buildWcsProject());
+        if(workspaceScreen === 'hub') renderHomeHub();
+      }
       if(msg.type === 'windowStateChanged') setWinMaxButton(!!msg.maximized);
       if(msg.type === 'hostResize') applyView({refreshCanvas:false});
     });
@@ -18541,6 +19201,5 @@
     else if(typeof syncCanvas === 'function') syncCanvas();
   };
 
-  if(SKIP_LOGIN) showApp();
-  else decideInitialView();
+  finishAuth();
 })();

@@ -81,7 +81,7 @@ Inno Setup → WcsCadSetup-1.0.0-win-x64.exe
 File: `src\WinCadSolution.App\Properties\PublishProfiles\win-x64-release.pubxml`
 
 - `Release`, `win-x64`
-- **Framework-dependent** (not self-contained) — customers need **.NET 8 Desktop Runtime**
+- **Self-contained** — bundles the **.NET 8 Desktop Runtime** so customers do not need to install .NET separately
 - **Not** single-file (WebView2 + WPF work reliably as a folder)
 - ReadyToRun enabled; no PDB in publish
 
@@ -127,8 +127,8 @@ dotnet publish src\WinCadSolution.App\WinCadSolution.App.csproj -c Release -p:Pu
 
 ## Customer PC requirements
 
-- **.NET 8 Desktop Runtime** (x64)
-- **Microsoft Edge WebView2 Runtime** (usually present on Windows 11)
+- **Windows 10 / 11 (x64)** (.NET 8 Desktop Runtime is bundled in the installer)
+- **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and updated Windows 10 PCs)
 
 ---
 

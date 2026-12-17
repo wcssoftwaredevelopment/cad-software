@@ -6,85 +6,11 @@
 <script>if(window.chrome&&window.chrome.webview)document.documentElement.classList.add("host-desktop");</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/app.css?v=20261202gridfill">
+<link rel="stylesheet" href="css/app.css?v=20261215icons">
 </head>
 <body>
 <div id="loginOverlay">
-  <div id="loginWindow">
-    <div class="login-hero">
-      <div class="login-hero-top">
-        <div class="login-mark" aria-hidden="true"><span class="dot"></span></div>
-        <div>
-          <h2>Sign in to Win CAD Solution</h2>
-          <p>Create an account with your work email. Confirm your email, then wait for an administrator to approve access before you can open the workspace.</p>
-        </div>
-      </div>
-    </div>
-    <div class="login-scroll">
-      <div id="loginConfigError"></div>
-      <div id="loginAuthView">
-        <div class="auth-tabs">
-          <button type="button" id="authTabSignIn" class="active">Sign in</button>
-          <button type="button" id="authTabRegister">Register</button>
-        </div>
-        <div id="authSignInPanel">
-          <p class="auth-hint">Use the email and password you registered with. You must confirm your email and be approved by an admin.</p>
-          <div class="login-card">
-            <div class="field"><label>Email</label><input type="email" id="signInEmail" autocomplete="email" placeholder="you@company.com"></div>
-            <div class="field"><label>Password</label><input type="password" id="signInPassword" autocomplete="current-password" placeholder="••••••••"></div>
-            <button class="btn primary" type="button" id="signInBtn">Sign in</button>
-            <div id="loginError"></div>
-          </div>
-        </div>
-        <div id="authRegisterPanel" style="display:none">
-          <p class="auth-hint" id="registerIntro">We will send a confirmation link to your email. An administrator must approve your account before you can sign in.</p>
-          <p class="auth-hint" id="registrationClosedNote" style="display:none;color:var(--warn);">New registrations are closed. Ask your software provider for an account.</p>
-          <div class="login-card">
-            <div class="field"><label>Company name</label><input type="text" id="regCompany" autocomplete="organization" placeholder="Acme Apparel Co."></div>
-            <div class="field"><label>Email</label><input type="email" id="regEmail" autocomplete="email" placeholder="you@company.com"></div>
-            <div class="field"><label>Contact number</label><input type="text" id="regContact" autocomplete="tel" placeholder="+1 555 0100"></div>
-            <div class="field" id="regInviteField"><label>Invitation code</label><input type="text" id="regInviteCode" autocomplete="off" placeholder="From your software provider"></div>
-            <div class="field"><label>Password</label><input type="password" id="regPassword" autocomplete="new-password" placeholder="At least 8 characters"></div>
-            <button class="btn primary" type="button" id="registerBtn">Create account</button>
-            <div id="registerMessage" class="auth-hint" style="margin-top:10px"></div>
-          </div>
-        </div>
-        <div id="loginAdminPanel" class="login-card" style="display:none">
-          <h3><span class="step-num">A</span> Pending approvals</h3>
-          <p class="auth-hint">New registrations appear here. Approve users to allow them to sign in; they receive an email when approved.</p>
-          <div id="pendingUsersList" class="pending-list"></div>
-          <button class="btn" type="button" id="refreshPendingBtn">Refresh list</button>
-        </div>
-      </div>
-      <div id="loginPendingView" style="display:none">
-        <div class="login-card">
-          <h3>Waiting for approval</h3>
-          <p class="auth-hint" id="pendingStatusText">Your account is pending administrator approval. You will receive an email when you are approved, then sign in again.</p>
-        </div>
-        <button class="btn" type="button" id="pendingSignOutBtn">Sign out</button>
-      </div>
-      <div id="loginWelcomeView" style="display:none">
-        <div class="welcome-badge">Signed in</div>
-        <div class="login-card">
-          <h3>Welcome</h3>
-          <div class="sw-row" style="border-top:none;padding:6px 0">
-            <div><label>Company</label></div>
-            <div id="welcomeCompany"></div>
-          </div>
-          <div class="sw-row">
-            <div><label>Email</label></div>
-            <div id="welcomeEmail"></div>
-          </div>
-          <div class="sw-row">
-            <div><label>Contact</label></div>
-            <div id="welcomeContact"></div>
-          </div>
-        </div>
-        <button class="btn primary" id="welcomeLoginBtn">Open workspace</button>
-        <button class="btn" id="welcomeLogoutBtn">Sign out</button>
-      </div>
-    </div>
-  </div>
+  <iframe id="authPortalFrame" data-src="auth/index.html" title="Win CAD Solution — Sign In &amp; Admin Portal"></iframe>
 </div>
 <div id="app">
   <div id="appChrome">
@@ -99,16 +25,16 @@
           </div>
         </div>
       </div>
-      <div class="app-doc-title" id="appDocTitle">Untitled.wcs</div>
+      <div class="app-doc-title" id="appDocTitle">Untitled.wcsp</div>
       <div class="app-header-side app-header-side--right">
         <div class="app-header-actions">
           <label class="hdr-search" title="Quick search (Ctrl+Q)">
-            <span class="hdr-search-icon" aria-hidden="true">⌕</span>
+            <span class="hdr-search-icon" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg></span>
             <input type="search" id="hdrSearchInput" placeholder="Search…" autocomplete="off">
             <kbd class="hdr-search-kbd">Ctrl+Q</kbd>
           </label>
           <button type="button" class="hdr-btn" id="hdrHelpBtn" title="Help" data-act="about">?</button>
-          <button type="button" class="hdr-btn hdr-bell" title="Notifications" aria-label="Notifications">◌</button>
+          <button type="button" class="hdr-btn hdr-bell" title="Notifications" aria-label="Notifications"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg></button>
           <div class="hdr-user" title="Signed in user"><span class="hdr-avatar">D</span><span class="hdr-user-name">Designer</span></div>
         </div>
         <div class="win-controls" id="titlebar">
@@ -137,9 +63,9 @@
     <button type="button" id="settingsBtn"></button>
     <button id="undoBtn"></button>
     <button id="redoBtn"></button>
-    <button id="saveWcsBtn">Save As (.wcs)</button>
-    <button id="openWcsBtn">Open (.wcs)</button>
-    <input type="file" id="openWcsInput" accept=".wcs,application/json" style="display:none">
+    <button id="saveWcsBtn">Save As (.wcsp)</button>
+    <button id="openWcsBtn">Open (.wcsp / .wcs)</button>
+    <input type="file" id="openWcsInput" accept=".wcsp,.wcs,application/json" style="display:none">
     <button id="clearBgBtn">Clear Background Image</button>
     <button id="exportPdfBtn">Export PDF (to scale)</button>
     <button id="exportPdfTiledBtn">Export PDF (tiled A4)</button>
@@ -182,6 +108,12 @@
           </div>
         </div>
         <div class="sw-section">
+          <h3>Export machine settings</h3>
+          <div class="sw-hint" style="margin-bottom:8px">Which machine / HPGL pen number each element type is written on when exporting (Export Cut Path .plt/HPGL).</div>
+          <div id="settingsExportLayers"></div>
+          <button type="button" class="sw-reset-btn" id="settingsResetPens">Reset to defaults</button>
+        </div>
+        <div class="sw-section">
           <h3>About</h3>
           <div class="sw-row" style="border-top:none">
             <div class="sw-hint">DRAFT — pattern geometry workspace. A local, in-browser pattern drafting tool: pieces, grading, seams, notches, mirroring, and PDF/DXF/HPGL export.</div>
@@ -192,16 +124,16 @@
   </div>
   <div id="workspaceShell">
     <nav id="fileNav" class="file-nav" aria-label="File menu">
-      <button type="button" class="file-nav-item active" data-fnav="home"><span class="file-nav-icon" aria-hidden="true">⌂</span><span>Home</span></button>
-      <button type="button" class="file-nav-item" data-fnav="blankProject"><span class="file-nav-icon" aria-hidden="true">▤</span><span>Blank Project</span></button>
-      <button type="button" class="file-nav-item" data-fnav="open"><span class="file-nav-icon" aria-hidden="true">▣</span><span>Open</span></button>
-      <button type="button" class="file-nav-item" data-fnav="save"><span class="file-nav-icon" aria-hidden="true">▥</span><span>Save</span></button>
-      <button type="button" class="file-nav-item" data-fnav="saveAs"><span class="file-nav-icon" aria-hidden="true">▥</span><span>Save As</span></button>
+      <button type="button" class="file-nav-item active" data-fnav="home"><span class="file-nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h5v-6h4v6h5V9.5"/></svg></span><span>Home</span></button>
+      <button type="button" class="file-nav-item" data-fnav="blankProject"><span class="file-nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg></span><span>Blank Project</span></button>
+      <button type="button" class="file-nav-item" data-fnav="open"><span class="file-nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span><span>Open</span></button>
+      <button type="button" class="file-nav-item" data-fnav="save"><span class="file-nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg></span><span>Save</span></button>
+      <button type="button" class="file-nav-item" data-fnav="saveAs"><span class="file-nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9l5 5v4"/><polyline points="7 3 7 8 13 8"/><path d="M14 21v-5a1 1 0 0 1 1-1h5"/><path d="M20 15l2 2-2 2"/><path d="M14 18h8"/></svg></span><span>Save As</span></button>
       <div class="file-nav-divider" role="presentation"></div>
-      <button type="button" class="file-nav-item" data-fnav="import"><span class="file-nav-icon" aria-hidden="true">⇣</span><span>Import</span></button>
-      <button type="button" class="file-nav-item" data-fnav="export"><span class="file-nav-icon" aria-hidden="true">⇡</span><span>Export</span></button>
+      <button type="button" class="file-nav-item" data-fnav="import"><span class="file-nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></span><span>Import</span></button>
+      <button type="button" class="file-nav-item" data-fnav="export"><span class="file-nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></span><span>Export</span></button>
       <div class="file-nav-divider" role="presentation"></div>
-      <button type="button" class="file-nav-item" data-fnav="print"><span class="file-nav-icon" aria-hidden="true">⎙</span><span>Print</span></button>
+      <button type="button" class="file-nav-item" data-fnav="print"><span class="file-nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg></span><span>Print</span></button>
     </nav>
     <div id="workspaceBody" class="workspace-body workspace-body--hub">
       <div id="homeHub" class="home-hub">
@@ -215,7 +147,7 @@
             <div class="home-hub-section-head">
               <h2 class="home-hub-section-title">Recent Files</h2>
               <label class="home-recent-search">
-                <span class="hdr-search-icon" aria-hidden="true">⌕</span>
+                <span class="hdr-search-icon" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg></span>
                 <input type="search" id="homeRecentSearch" placeholder="Search recent files…" autocomplete="off">
               </label>
             </div>
@@ -287,7 +219,7 @@
 <script src="lib/jspdf.umd.min.js" onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js'"></script>
 <script src="supabase-config.js"></script>
 <script src="js/clipper.js"></script>
-<script src="js/draft-app.js?v=20251206-marquee-btn-cutline"></script>
+<script src="js/draft-app.js?v=20261215-small-base-big"></script>
 <script async src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </body>
 </html>
